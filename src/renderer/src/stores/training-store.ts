@@ -19,6 +19,14 @@ import {
 } from '@shared/utils/timeframe'
 import type { DatasetRow } from './download-store'
 import type { Drawing } from '@shared/types/drawing'
+import type { Drawing as LwcDrawing } from 'lightweight-charts-drawing'
+
+/**
+ * 画线持久化的线类型：旧格式（自有 11 种）与新格式（lightweight-charts-drawing）
+ * 并存 —— 旧会话恢复出来是旧条目，打开时由界面层迁移成新条目后再写回。
+ * 只影响「存什么」，不影响任何下单/回放逻辑。
+ */
+export type SavedDrawing = Drawing | LwcDrawing
 import {
   MAX_SUB_PANES,
   makeInstance,
@@ -356,7 +364,7 @@ interface TrainingState {
   closedTrades: ClosedTrade[]
 
   /** 图表画线 */
-  drawings: Drawing[]
+  drawings: SavedDrawing[]
   /** 主图叠加指标（实例列表，同一指标可以有多个实例） */
   overlays: IndicatorInstance[]
   /** 副图指标（实例列表，多选；每个实例独占一个 pane） */
@@ -440,7 +448,7 @@ interface TrainingState {
   /** 重置：回到回测起点 + 清空全部订单 + 余额复位 */
   resetSession: () => Promise<void>
 
-  setDrawings: (next: Drawing[]) => void
+  setDrawings: (next: SavedDrawing[]) => void
   /** 添加一个指标实例（同一指标可重复添加）；副图超过上限时返回 false */
   addIndicator: (kind: IndicatorKind, id: IndicatorId) => boolean
   /** 删掉某个指标实例 */
@@ -561,7 +569,9 @@ function computeInitialCursor(len: number): number {
 const WARMUP_DAYS = 14
 const WARMUP_MIN_BARS = 120
 
-function warmupSeconds(timeframe: string): number {
+/** 「训练前历史」预热段长度（秒）：打开会话时多读这么一段给用户看盘用。
+ *  导出给多窗口快照用：弹窗按同一个口径取数，预热段和主窗一致。 */
+export function warmupSeconds(timeframe: string): number {
   const byDays = WARMUP_DAYS * 86400
   const byBars = WARMUP_MIN_BARS * Math.max(0, timeframeSeconds(timeframe))
   const floor = Math.max(byDays, byBars)
@@ -2007,14 +2017,18 @@ function parseIndicators(json: string | null | undefined): {
   }
 }
 
-function parseDrawings(json: string | null | undefined): Drawing[] {
+function parseDrawings(json: string | null | undefined): SavedDrawing[] {
   if (!json) return []
   try {
     const arr = JSON.parse(json)
     if (!Array.isArray(arr)) return []
+    // 两种格式都认：旧 { id, type, p1 }；新 { id?, kind, points }
     return arr.filter(
-      (d: any) => d && typeof d.id === 'string' && typeof d.type === 'string' && d.p1
-    ) as Drawing[]
+      (d: any) =>
+        d &&
+        ((typeof d.id === 'string' && typeof d.type === 'string' && d.p1) ||
+          (typeof d.kind === 'string' && Array.isArray(d.points)))
+    ) as SavedDrawing[]
   } catch {
     return []
   }

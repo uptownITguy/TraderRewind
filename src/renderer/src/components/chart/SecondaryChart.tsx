@@ -31,7 +31,7 @@ import {
   type UTCTimestamp,
   type WhitespaceData
 } from 'lightweight-charts'
-import { ChevronDown, Link2, Unlink2, X } from 'lucide-react'
+import { ChevronDown, Link2, PictureInPicture2, Unlink2, X } from 'lucide-react'
 import clsx from 'clsx'
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
@@ -58,6 +58,9 @@ import { useTimezoneStore } from '../../stores/timezone-store'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import { useT, translateLabel } from '../../i18n'
 import type { ChartMapping } from './drawings'
+import { DrawingBridge } from './drawing-bridge'
+import type { DrawingKind } from 'lightweight-charts-drawing'
+import type { SavedDrawing } from '../../stores/training-store'
 import { drawTrades, focusLogicalRange } from './trade-lines'
 import {
   ENTRY_BUY_COLOR,
@@ -146,6 +149,19 @@ interface Props {
   onTimeframeChange: (tf: string) => void
   /** 点抬头那个「跟随 / 独立」按钮 */
   onToggleFollow: () => void
+  /**
+   * 点抬头「弹出为独立窗口」按钮（多窗口）；不传就不显示这个按钮。
+   * 弹出后主窗对应格子显示占位，内容由弹窗接手。
+   */
+  onPopout?: (() => void) | null
+  /** 这个格子当前是不是已经弹成独立窗口（按钮高亮用） */
+  popped?: boolean
+  /** 本窗口的画线（TradingView 式绘图，每窗独立一份） */
+  drawings?: SavedDrawing[]
+  /** 画线变化（库 → 宿主，宿主持久化到本窗状态） */
+  onDrawingsChange?: ((list: SavedDrawing[]) => void) | null
+  /** 当前武装的画线工具：只有「选中的那个窗口」响应 */
+  activeTool?: DrawingKind | null
   onClose: () => void
 }
 
@@ -258,6 +274,11 @@ export function SecondaryChart({
   recenterSeq,
   onTimeframeChange,
   onToggleFollow,
+  onPopout = null,
+  popped = false,
+  drawings = [],
+  onDrawingsChange = null,
+  activeTool = null,
   onClose
 }: Props): React.JSX.Element {
   const { t, locale } = useT()
@@ -268,6 +289,12 @@ export function SecondaryChart({
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
+  /** 画线桥：TradingView 式绘图引擎（与主图同一套桥） */
+  const bridgeRef = useRef<DrawingBridge | null>(null)
+  const drawingsRef = useRef<SavedDrawing[]>(drawings)
+  const toolRef = useRef<DrawingKind | null>(activeTool)
+  const onDrawingsChangeRef = useRef(onDrawingsChange)
+  onDrawingsChangeRef.current = onDrawingsChange
   /**
    * 建图后放进 state：IndicatorLegend 需要 IChartApi 实例来订阅十字线、量 pane 高度。
    * 只放 ref 的话建图不会触发重渲染，图例要等下一次别的状态变化才挂得上来。
@@ -452,6 +479,20 @@ export function SecondaryChart({
     seriesRef.current = series
     setChartApi(chart)
 
+    // 画线桥：副窗也能画线（每窗独立一份，存到本窗状态）
+    bridgeRef.current = new DrawingBridge(chart, series, {
+      bars: () => barsRef.current,
+      onChange: (list) => {
+        drawingsRef.current = list as SavedDrawing[]
+        onDrawingsChangeRef.current?.(list as SavedDrawing[])
+      },
+      onTextEdit: () => {
+        /* 副窗文字就地编辑 v1 不弹输入框：到主窗编辑或删了重画 */
+      }
+    })
+    bridgeRef.current.syncFromHost(drawingsRef.current)
+    bridgeRef.current.setTool(toolRef.current)
+
     if (import.meta.env.DEV) {
       ;(window as any).__rw_chart2 = { chart, series }
     }
@@ -459,6 +500,8 @@ export function SecondaryChart({
     return () => {
       chartRef.current = null
       seriesRef.current = null
+      bridgeRef.current?.destroy()
+      bridgeRef.current = null
       setChartApi(null)
       // 图没了，缓存的价格线 / 指标引用也失效；下一张图要靠 effects 重新建
       posLinesRef.current.clear()
@@ -469,6 +512,24 @@ export function SecondaryChart({
       chart.remove()
     }
   }, [])
+
+  // 宿主画线状态 → 画线桥（含旧格式自动迁移；迁移后回写一次宿主）
+  useEffect(() => {
+    const bridge = bridgeRef.current
+    if (!bridge) {
+      drawingsRef.current = drawings
+      return
+    }
+    const migrated = bridge.syncFromHost(drawings)
+    if (migrated) onDrawingsChangeRef.current?.(bridge.export() as SavedDrawing[])
+    drawingsRef.current = bridge.export() as SavedDrawing[]
+  }, [drawings])
+
+  // 工具武装状态 → 画线桥（只有「选中的窗口」能画）
+  useEffect(() => {
+    toolRef.current = activeTool
+    bridgeRef.current?.setTool(activeTool)
+  }, [activeTool])
 
   // 主题变了跟着变
   useEffect(() => {
@@ -1301,6 +1362,9 @@ export function SecondaryChart({
       // 时间轴那一条不算价格区，别把轴上的点当成价格线
       if (y < 0 || y > rect.height - chart.timeScale().height()) return
 
+      // 画线桥活跃（工具已武装 / 悬停在画线上）时，手势让给库的事件流
+      if (bridgeRef.current?.isActive()) return
+
       const hit = hitLine(y)
       if (!hit) return
       const pending = hit.id === PENDING_ID
@@ -1809,6 +1873,22 @@ export function SecondaryChart({
           {follow ? <Link2 size={10} /> : <Unlink2 size={10} />}
           <span>{follow ? t('chart.followOn') : t('chart.followOff')}</span>
         </button>
+        {/* 弹出为独立 OS 窗口：可拖出主窗、拖到副屏；主窗格子显示占位 */}
+        {onPopout && (
+          <button
+            onClick={onPopout}
+            title={popped ? t('chart.popoutRestoreHint') : t('chart.popoutHint')}
+            aria-pressed={popped}
+            className={clsx(
+              'flex h-4 w-4 shrink-0 items-center justify-center rounded transition-colors',
+              popped
+                ? 'bg-[var(--c-accent)] text-white'
+                : 'text-[var(--text-faint)] hover:bg-[var(--surface-3)] hover:text-[var(--c-accent)]'
+            )}
+          >
+            <PictureInPicture2 size={11} />
+          </button>
+        )}
         <button
           onClick={onClose}
           title={t('chart.closeSubPane')}

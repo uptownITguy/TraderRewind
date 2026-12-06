@@ -149,6 +149,50 @@ const api = {
   isMaximized: () => ipcRenderer.invoke(IPC.WINDOW_IS_MAXIMIZED),
   refocusAfterDialog: () => ipcRenderer.invoke(IPC.WINDOW_REFOCUS),
 
+  // ----- 多窗口：弹窗管理 -----
+  popupOpen: (desc: any) => ipcRenderer.invoke(IPC.WINDOW_POPUP_OPEN, desc),
+  popupClose: (paneId: string) => ipcRenderer.invoke(IPC.WINDOW_POPUP_CLOSE, paneId),
+  popupList: () => ipcRenderer.invoke(IPC.WINDOW_POPUP_LIST),
+
+  // ----- 多窗口：回放状态总线 -----
+  /** 主窗口专用：推回放快照（主进程转发给全部弹窗） */
+  pushSyncState: (snapshot: any) => ipcRenderer.invoke(IPC.SYNC_STATE_PUSH, snapshot),
+  /** 弹窗专用：订阅主窗口推来的回放快照 */
+  onSyncState: (callback: (snapshot: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, snapshot: any) => callback(snapshot)
+    ipcRenderer.on(IPC.SYNC_STATE_BROADCAST, sub)
+    return () => ipcRenderer.removeListener(IPC.SYNC_STATE_BROADCAST, sub)
+  },
+
+  // ----- 多窗口：下单意图中继 -----
+  /** 弹窗专用：提交下单意图，返回主窗口的执行结果 */
+  submitOrderIntent: (intent: any) => ipcRenderer.invoke(IPC.ORDER_INTENT_SUBMIT, intent),
+  /** 主窗口专用：接收弹窗转来的下单意图（id 用于回执） */
+  onOrderIntent: (callback: (id: number, intent: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, id: number, intent: any) => callback(id, intent)
+    ipcRenderer.on(IPC.ORDER_INTENT_EXECUTE, sub)
+    return () => ipcRenderer.removeListener(IPC.ORDER_INTENT_EXECUTE, sub)
+  },
+  /** 主窗口专用：回报意图执行结果 */
+  replyOrderIntent: (id: number, result: any) => ipcRenderer.send(IPC.ORDER_INTENT_RESULT, id, result),
+
+  // ----- 多窗口：弹窗格子状态回写 -----
+  /** 弹窗专用：把本地格子状态推回主窗口（周期/指标/画线） */
+  pushPaneState: (paneId: string, state: any) => ipcRenderer.send(IPC.SYNC_PANE_STATE, paneId, state),
+  /** 主窗口专用：接收弹窗回写的格子状态 */
+  onPaneState: (callback: (paneId: string, state: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, paneId: string, state: any) => callback(paneId, state)
+    ipcRenderer.on(IPC.SYNC_PANE_STATE, sub)
+    return () => ipcRenderer.removeListener(IPC.SYNC_PANE_STATE, sub)
+  },
+
+  /** 主窗口专用：弹窗生命周期事件（开/关/几何） */
+  onPopupEvent: (callback: (ev: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, ev: any) => callback(ev)
+    ipcRenderer.on(IPC.WINDOW_POPUP_EVENT, sub)
+    return () => ipcRenderer.removeListener(IPC.WINDOW_POPUP_EVENT, sub)
+  },
+
   // ----- 更新（GitHub Release） -----
   /** 主动检查；`autoDownload` 为 true 时发现新版立刻开始下载 */
   checkUpdate: (opts?: { autoDownload?: boolean }) =>

@@ -38,22 +38,11 @@ import {
 import { IndicatorLegend, type IndicatorRow } from './IndicatorLegend'
 import {
   DRAWING_COLORS,
-  DRAWING_TOOLS,
-  type Drawing,
-  type DrawingPoint,
-  type DrawingType
 } from '@shared/types/drawing'
-import {
-  drawShape,
-  drawPreview,
-  estimateTextWidth,
-  hitTest,
-  inTimeWindow,
-  polyPoints,
-  shapePoints,
-  type ChartMapping,
-  type DrawingHit
-} from './drawings'
+import { estimateTextWidth, type ChartMapping } from './drawings'
+import { DrawingBridge } from './drawing-bridge'
+import type { DrawingKind } from 'lightweight-charts-drawing'
+import type { SavedDrawing } from '../../stores/training-store'
 import { drawTrades, focusLogicalRange } from './trade-lines'
 import {
   ENTRY_BUY_COLOR,
@@ -72,9 +61,10 @@ import { tzPartsFromSec } from '@shared/types/timezone'
 import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
 import { Trash2 } from 'lucide-react'
 import clsx from 'clsx'
-import { useT, translateLabel, type MessageKey, type Translator } from '../../i18n'
+import { useT, type MessageKey, type Translator } from '../../i18n'
+import { translateLabel } from '../../i18n/labels'
 
-/** 右键菜单可选颜色 */
+/** 右键菜单可选颜色（画线桥的选中画线改色用） */
 const DRAWING_PALETTE = [
   '#eab308',
   '#38bdf8',
@@ -85,25 +75,6 @@ const DRAWING_PALETTE = [
   '#22c55e',
   '#e5e7eb'
 ]
-
-/**
- * 右键菜单标题里的画线工具名。
- * DRAWING_TOOLS 里的 label 是共享层的中文常量（还被别的组件引用，不能改形状），
- * 这里按画线类型单独查词典。
- */
-const DRAWING_LABEL_KEYS: Record<DrawingType, MessageKey> = {
-  trend: 'chart.drawingTrend',
-  ray: 'chart.drawingRay',
-  extline: 'chart.drawingExtline',
-  hline: 'chart.drawingHline',
-  vline: 'chart.drawingVline',
-  polyline: 'chart.drawingPolyline',
-  fib: 'chart.drawingFib',
-  rect: 'chart.drawingRect',
-  ellipse: 'chart.drawingEllipse',
-  arrow: 'chart.drawingArrow',
-  text: 'chart.drawingText'
-}
 
 interface ReplayChartProps {
   bars: Bar[]
@@ -158,11 +129,16 @@ interface ReplayChartProps {
   onIndicatorRemove?: (kind: IndicatorKind, uid: string) => void
   /** 图例小眼睛：隐藏 / 重新显示某个指标实例 */
   onIndicatorHidden?: (kind: IndicatorKind, uid: string, hidden: boolean) => void
-  drawings: Drawing[]
-  onDrawingsChange: (next: Drawing[]) => void
-  activeTool: DrawingType | null
+  /**
+   * 本窗画线（旧/新格式并存，进入画线桥时自动迁移旧条目）。
+   * 由 lightweight-charts-drawing 渲染与交互（TradingView 式体验）。
+   */
+  drawings: SavedDrawing[]
+  onDrawingsChange: (next: SavedDrawing[]) => void
+  /** 当前武装的画线工具（null = 光标）；工具全集见 DrawingToolbar */
+  activeTool: DrawingKind | null
   /** 画线完成或取消后通知父级退出画线模式 */
-  onToolChange?: (tool: DrawingType | null) => void
+  onToolChange?: (tool: DrawingKind | null) => void
   /** 图表中央水印文字（标的 · 周期） */
   watermark?: string
   /** 当前显示周期（切周期时用来保留缩放比例，避免视野跳到默认位置） */
@@ -714,18 +690,9 @@ export function ReplayChart({
   const onChartReadyRef = useRef(onChartReady)
   onChartReadyRef.current = onChartReady
 
-  // 文本工具输入态
-  const [textDraft, setTextDraft] = useState<{
-    x: number
-    y: number
-    time: number
-    price: number
-  } | null>(null)
-
   /**
-   * 双击改字：编辑一条**已有**的文本画线。
-   *
-   * 记 id + 输入框该摆哪儿（锚点坐标）+ 进来时的原文 —— 原文用来判断「改没改」，
+   * 画线桥（lightweight-charts-drawing 宿主封装）要求就地编辑文字类画线时，
+   * 记 id + 输入框该摆哪儿 + 进来时的原文 —— 原文用来判断「改没改」，
    * 一个字没动就不必触发一次落库。
    */
   const [textEdit, setTextEdit] = useState<{
@@ -744,10 +711,8 @@ export function ReplayChart({
    */
   const textEditCancelRef = useRef(false)
 
-  // 右键菜单（命中已有画线时出现）
-  const [menu, setMenu] = useState<{ x: number; y: number; id: string; type: DrawingType } | null>(
-    null
-  )
+  // 右键点中画线时弹出的迷你菜单（改色 / 删除）
+  const [drawMenu, setDrawMenu] = useState<{ x: number; y: number; id: string } | null>(null)
 
   /**
    * 右键点开仓线弹出的「调整仓位」面板。
@@ -836,34 +801,15 @@ export function ReplayChart({
   const indicatorRefs = useRef<Map<string, AnySeries>>(new Map())
   const focusLinesRef = useRef<IPriceLine[]>([])
 
-  // 画线状态
-  const drawingsRef = useRef<Drawing[]>(drawings)
-  const selectedRef = useRef<string | null>(null)
-  const toolRef = useRef<DrawingType | null>(activeTool)
-  const drawingDragRef = useRef<{
-    id: string
-    handle: DrawingHit
-    startTime: number
-    startPrice: number
-    origin: Drawing
-  } | null>(null)
-  const previewRef = useRef<{
-    type: DrawingType
-    p1: { x: number; y: number }
-    p2: { x: number; y: number }
-    t1: number
-    v1: number
-    t2: number
-    v2: number
-    /**
-     * 折线专用：已经用左键落下的锚点（存时间/价格而不是屏幕坐标）。
-     *
-     * 画折线的过程中用户可能滚一下图再继续点，存屏幕坐标那一瞬间就错位了；
-     * 存时间/价格每次重绘时重新映射才稳。
-     * 最后那段「跟着鼠标走的」不在这里面，它是 p2 / t2 / v2。
-     */
-    anchors?: DrawingPoint[]
-  } | null>(null)
+  // 画线状态：渲染与交互全部交给画线桥（lightweight-charts-drawing），
+  // 这里只保留宿主侧的最小状态（工具选择、文字编辑、右键小菜单）
+  const drawingsRef = useRef<SavedDrawing[]>(drawings)
+  const toolRef = useRef<DrawingKind | null>(activeTool)
+  const bridgeRef = useRef<DrawingBridge | null>(null)
+  const onDrawingsChangeRef = useRef(onDrawingsChange)
+  onDrawingsChangeRef.current = onDrawingsChange
+  const onToolChangeRef = useRef(onToolChange)
+  onToolChangeRef.current = onToolChange
 
   const positionsRef = useRef<Position[]>(positions)
   useEffect(() => {
@@ -981,16 +927,26 @@ export function ReplayChart({
     return true
   }, [applyFuture])
 
+  // 宿主画线状态 → 画线桥（含旧格式自动迁移；迁移后回写一次宿主）
   useEffect(() => {
-    drawingsRef.current = drawings
+    const bridge = bridgeRef.current
+    if (!bridge) {
+      drawingsRef.current = drawings
+      redrawRef.current()
+      return
+    }
+    const migrated = bridge.syncFromHost(drawings)
+    if (migrated) onDrawingsChangeRef.current(bridge.export() as SavedDrawing[])
+    drawingsRef.current = bridge.export() as SavedDrawing[]
     redrawRef.current()
   }, [drawings])
 
+  // 工具武装状态 → 画线桥
   useEffect(() => {
     toolRef.current = activeTool
-    if (activeTool) selectedRef.current = null
     const el = containerRef.current
     if (el) el.style.cursor = activeTool ? 'crosshair' : ''
+    bridgeRef.current?.setTool(activeTool)
     redrawRef.current()
   }, [activeTool])
 
@@ -1362,39 +1318,18 @@ export function ReplayChart({
     ctx.clip()
 
     /**
-     * 先按时间窗筛一遍再画：看不见的画线一条都不用算坐标。
-     * 画线一多，「算完再交给 canvas 裁掉」的成本就成了拖拽时不跟手的主因。
+     * 画线由 DrawingBridge（lightweight-charts-drawing 库）在 K 线图上方自绘，
+     * 不再经 canvas 这层。这里只画交易 overlay。
      */
-    const win = visibleTimeWindow()
-    for (const d of drawingsRef.current) {
-      if (win && !inTimeWindow(d, win.lo, win.hi)) continue
-      drawShape(ctx, d, map, view, d.id === selectedRef.current)
-    }
 
-    drawTrades(ctx, tradesRef.current, map, view, focusedRef.current?.id ?? null, win)
-
-    const preview = previewRef.current
-    if (preview) {
-      // 折线：已落下的锚点按「时间/价格 → 当前屏幕坐标」重新映射（中途滚图也不会错位）
-      const via =
-        preview.anchors && preview.anchors.length > 0
-          ? preview.anchors
-              .map((a) => {
-                const ax = map.timeToX(a.time)
-                const ay = map.priceToY(a.price)
-                return ax != null && ay != null ? { x: ax, y: ay } : null
-              })
-              .filter((a): a is { x: number; y: number } => a != null)
-          : undefined
-      drawPreview(ctx, preview.type, preview.p1, preview.p2, via)
-    }
+    drawTrades(ctx, tradesRef.current, map, view, focusedRef.current?.id ?? null, null)
 
     ctx.restore()
 
     // 记下这次用的是哪一版价格轴。如果价格轴其实还没算到最终值，
     // 看门狗会在下一帧发现指纹变了，再补一帧（见下面的 watchPriceScale）。
     scaleSigRef.current = priceScaleSignature(series)
-  }, [buildMapping, visibleTimeWindow])
+  }, [buildMapping])
 
   /**
    * 请求重绘 —— 合并到下一帧只画一次。
@@ -1531,6 +1466,27 @@ export function ReplayChart({
     metricsDirtyRef.current = true
     setChartApi(chart)
     onChartReadyRef.current?.(chart, series)
+
+    /**
+     * 画线桥：TradingView 式绘图引擎（lightweight-charts-drawing）。
+     * 挂在 K 线图上自绘，交易 overlay（canvas 层）在上但 pointer-events 穿透；
+     * 指针冲突由 bridge.isActive() 门控（见事件区）。
+     */
+    bridgeRef.current = new DrawingBridge(chart, series, {
+      bars: () => barsRef.current,
+      onChange: (list) => {
+        drawingsRef.current = list as SavedDrawing[]
+        onDrawingsChangeRef.current(list as SavedDrawing[])
+      },
+      onTextEdit: (id, x, y, initial) => {
+        // 上一次若是 Esc 取消的，标记还挂着 —— 打开新的编辑前先清掉
+        textEditCancelRef.current = false
+        setTextEdit({ id, x, y, initial })
+      }
+    })
+    // 把宿主已有的画线（含旧格式，迁移在桥内做）灌进新引擎，并恢复工具状态
+    bridgeRef.current.syncFromHost(drawingsRef.current)
+    bridgeRef.current.setTool(toolRef.current)
 
     if (import.meta.env.DEV) {
       ;(window as any).__rw_chart = { chart, series }
@@ -1677,6 +1633,8 @@ export function ReplayChart({
 
     return () => {
       cancelAnimationFrame(watchRaf)
+      bridgeRef.current?.destroy()
+      bridgeRef.current = null
       ro.disconnect()
       window.removeEventListener('pointerdown', markDown, true)
       window.removeEventListener('pointerup', markUp, true)
@@ -2535,87 +2493,12 @@ export function ReplayChart({
       return best?.id ?? null
     }
 
-    /** 退出画线模式 */
+    /** 退出画线模式（库侧仍在画的，由库自己的 Esc/右键处理兜底） */
     const exitTool = () => {
       toolRef.current = null
       el.style.cursor = ''
+      bridgeRef.current?.setTool(null)
       onToolChange?.(null)
-    }
-
-    /**
-     * 把时间夹到「可画范围」内：已加载的 K 线区间 + 右侧预留的未来空白。
-     *
-     * 上限不是最后一根 —— 允许把锚点落在未来空白里，画预测线 / 趋势线延长用；
-     * 再往右就没有坐标可言（图上根本拖不到那里），夹住免得存下一个看不见的点。
-     */
-    const clampTime = (time: number): number => {
-      const { first, last, step } = rangeRef.current
-      if (!first || !last) return time
-      // 上限用「实际铺了多长」而不是设置值：往右拖过的未来也得能落笔
-      const ahead = Math.max(futureBarsRef.current, futureAheadRef.current)
-      const futureLimit = last + Math.max(0, ahead) * (step || 60)
-      return Math.min(Math.max(time, first), futureLimit)
-    }
-
-    /** 提交当前预览（第二下左键 / 单点工具的第一下 / 折线右键收尾） */
-    const commitPreview = () => {
-      const p = previewRef.current
-      if (!p) return
-      const id = `d_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`
-      let shape: Drawing | null = null
-
-      if (p.type === 'polyline') {
-        /**
-         * 折线：只收「左键点过的锚点」，跟着鼠标走的那一段直接丢掉。
-         * 用户按右键的意思是「就到这里为止」，再把鼠标当前位置塞进去，
-         * 等于在最后一个锚点后面又多出一段他没点过的线。
-         */
-        const pts = (p.anchors ?? []).map((a) => ({ time: clampTime(a.time), price: a.price }))
-        // 少于两个点连不成线，等于什么都没画
-        if (pts.length >= 2) {
-          shape = {
-            id,
-            type: 'polyline',
-            p1: pts[0],
-            p2: pts[pts.length - 1],
-            points: pts,
-            color: DRAWING_COLORS.polyline
-          }
-        }
-      } else if (p.type === 'hline' || p.type === 'vline') {
-        shape = {
-          id,
-          type: p.type,
-          p1: { time: clampTime(p.t1), price: p.v1 },
-          color: DRAWING_COLORS[p.type]
-        }
-      } else if (Math.hypot(p.p2.x - p.p1.x, p.p2.y - p.p1.y) >= 3) {
-        shape = {
-          id,
-          type: p.type,
-          p1: { time: clampTime(p.t1), price: p.v1 },
-          p2: { time: clampTime(p.t2), price: p.v2 },
-          color: DRAWING_COLORS[p.type]
-        }
-      }
-
-      previewRef.current = null
-      if (shape) {
-        // 刚画完就选中它：右键菜单能直接改色 / 删除，不用再点一下
-        selectedRef.current = shape.id
-        const next = [...drawingsRef.current, shape]
-        drawingsRef.current = next
-        onDrawingsChange(next)
-      }
-      exitTool()
-      redrawRef.current()
-    }
-
-    /** 取消进行中的画线 */
-    const cancelPreview = () => {
-      previewRef.current = null
-      exitTool()
-      redrawRef.current()
     }
 
     const onMouseDown = (e: MouseEvent) => {
@@ -2641,93 +2524,11 @@ export function ReplayChart({
       const map = mapping()
       if (!map) return
 
-      // 副图里不起笔（见 paneBottomY 的说明）：画了也看不见，还会挂在那挡住副图
+      // 副图里不起笔（见 paneBottomY 的说明）
       if (y > paneBottomY()) return
 
-      const tool = toolRef.current
-      if (tool) {
-        const time = map.xToTime(x)
-        const v = map.yToPrice(y)
-        if (time == null || v == null) return
-        e.preventDefault()
-        e.stopPropagation()
-
-        // 文本：落点后直接进入输入状态
-        if (tool === 'text') {
-          exitTool()
-          setTextDraft({ x, y, time, price: v })
-          return
-        }
-
-        /**
-         * 折线：左键每点一次落一个锚点，点多少下都行，右键才收尾（见 onContextMenu）。
-         *
-         * 这里刻意不做「第二下就完成」——那和趋势线一样了。折线的整条线在
-         * 右键之前都活在 previewRef 里，画的过程中随时可以 Esc / 右键放弃。
-         */
-        if (tool === 'polyline') {
-          const cur = previewRef.current
-          if (!cur) {
-            previewRef.current = {
-              type: 'polyline',
-              p1: { x, y },
-              p2: { x, y },
-              t1: time,
-              v1: v,
-              t2: time,
-              v2: v,
-              anchors: [{ time, price: v }]
-            }
-          } else {
-            cur.anchors = [...(cur.anchors ?? []), { time, price: v }]
-            // 锚点一动，起点也就不用再指第一根了，但 p1 保持第一个点（绘制用不到，留着不碍事）
-            cur.p2 = { x, y }
-            cur.t2 = time
-            cur.v2 = v
-          }
-          redrawRef.current()
-          return
-        }
-
-        // 已经有第一个锚点 → 这一下左键代表完成
-        if (previewRef.current) {
-          previewRef.current.p2 = { x, y }
-          previewRef.current.t2 = time
-          previewRef.current.v2 = v
-          commitPreview()
-          return
-        }
-
-        // 第一下左键：落下锚点
-        previewRef.current = { type: tool, p1: { x, y }, p2: { x, y }, t1: time, v1: v, t2: time, v2: v }
-        // 水平线 / 垂直线只需一个点，点下即完成
-        if (tool === 'hline' || tool === 'vline') commitPreview()
-        else redrawRef.current()
-        return
-      }
-
-      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-        const d = drawingsRef.current[i]
-        const hit = hitTest(d, x, y, map)
-        if (!hit) continue
-        selectedRef.current = d.id
-        const time = map.xToTime(x)
-        const v = map.yToPrice(y)
-        if (time != null && v != null) {
-          drawingDragRef.current = {
-            id: d.id,
-            handle: hit,
-            startTime: time,
-            startPrice: v,
-            origin: JSON.parse(JSON.stringify(d)) as Drawing
-          }
-          chartRef.current?.applyOptions({ handleScroll: false, handleScale: false })
-          e.preventDefault()
-          e.stopPropagation()
-        }
-        redrawRef.current()
-        return
-      }
+      // 画线桥活跃（工具已武装 / 指针悬停在绘图上）时，整个手势让给库的事件流
+      if (bridgeRef.current?.isActive()) return
 
       const hit = hitLine(y)
       if (hit) {
@@ -2770,11 +2571,6 @@ export function ReplayChart({
         e.stopPropagation()
         return
       }
-
-      if (selectedRef.current) {
-        selectedRef.current = null
-        redrawRef.current()
-      }
     }
 
     const onContextMenu = (e: MouseEvent) => {
@@ -2789,91 +2585,37 @@ export function ReplayChart({
       }
       const { x, y } = localPoint(e)
 
-      // 1) 画到一半：折线右键 = 收尾成形；其它工具右键 = 取消这一次
-      if (previewRef.current) {
+      const bridge = bridgeRef.current
+      const hovered = bridge?.hoveredId()
+      if (bridge && hovered) {
+        // 右键点在画线上：弹改色 / 删除菜单（TradingView 行为）
         e.preventDefault()
         e.stopPropagation()
-        if (previewRef.current.type === 'polyline') commitPreview()
-        else cancelPreview()
+        setLotMenu(null)
+        setDrawMenu({ x, y, id: hovered })
         return
       }
 
-      // 2) 命中已有画线：弹菜单（可删除）
-      const map = mapping()
-      if (map) {
-        for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-          const d = drawingsRef.current[i]
-          if (!hitTest(d, x, y, map)) continue
-          e.preventDefault()
-          e.stopPropagation()
-          selectedRef.current = d.id
-          setLotMenu(null)
-          setMenu({ x, y, id: d.id, type: d.type })
-          redrawRef.current()
-          return
-        }
-      }
-
       /**
-       * 3) 右键点在持仓的开仓线上：弹「调整仓位」面板，只能减仓。
+       * 右键点在持仓的开仓线上：弹「调整仓位」面板，只能减仓。
        *
-       * 画线工具处于激活状态时不抢这个手势 —— 那会儿用户在用十字光标画东西，
-       * 右击突然冒出一个仓位面板会打断他（画线命中已经在上面优先处理）。
+       * 画线桥活跃时不抢这个手势 —— 那会儿用户在用十字光标画东西，
+       * 右击突然冒出一个仓位面板会打断他。
        */
-      if (!toolRef.current) {
+      if (!bridge?.isActive()) {
         const posId = hitEntryLine(y)
         if (posId) {
           e.preventDefault()
           e.stopPropagation()
           // 点谁的开仓线就把焦点挪给谁，面板里显示的手数才会是这一笔
           onSelectPosition?.(posId)
-          setMenu(null)
           setLotMenu({ x, y, id: posId })
           return
         }
       }
 
-      setMenu(null)
+      setDrawMenu(null)
       setLotMenu(null)
-    }
-
-    /**
-     * 双击**文本**画线 → 就地改内容（只有文字是可编辑的，其它图形双击不拦）。
-     *
-     * 双击必然先来两次 mousedown，那两下已经把这条画线选中、并可能把它拖动了一两像素 ——
-     * 这里不做回滚：位置本来就允许拖，改完字接着拖也是正常操作。
-     *
-     * 输入框里的双击要放过去（否则刚敲的字会被重置回原文），
-     * 所以先排除掉输入框和右键菜单内部。
-     */
-    const onDblClick = (e: MouseEvent) => {
-      const node = e.target as HTMLElement | null
-      if (node?.closest('input, textarea, [data-draw-menu]')) return
-
-      const map = mapping()
-      if (!map) return
-      const { x, y } = localPoint(e)
-      // 副图上的双击留给副图自己（那里没有文字，裁过之后也点不到）
-      if (y > paneBottomY()) return
-      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-        const d = drawingsRef.current[i]
-        if (d.type !== 'text') continue
-        if (!hitTest(d, x, y, map)) continue
-        const ax = map.timeToX(d.p1.time)
-        const ay = map.priceToY(d.p1.price)
-        if (!Number.isFinite(ax) || !Number.isFinite(ay)) return
-        e.preventDefault()
-        e.stopPropagation()
-        selectedRef.current = d.id
-        redrawRef.current()
-        // 上一次若是 Esc 取消的，标记还挂着 —— 打开新的编辑前先清掉
-        textEditCancelRef.current = false
-        // 文字工具刚点下的那一刻也在等输入（双击的第一下会开一个空草稿），
-        // 两个输入框叠一起会互相抢焦点，这里把草稿收掉
-        setTextDraft(null)
-        setTextEdit({ id: d.id, x: ax as number, y: ay as number, initial: d.text ?? '' })
-        return
-      }
     }
 
     /** 光标只在真的变了才写（写 style 会让整页样式失效重算） */
@@ -2902,32 +2644,18 @@ export function ReplayChart({
       }
       const map = mapping()
       if (!map) return
-      const win = visibleTimeWindow()
-      let cursor = ''
-      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-        const d = drawingsRef.current[i]
-        // 视野外的画线不用问（见 visibleTimeWindow）
-        if (win && !inTimeWindow(d, win.lo, win.hi)) continue
-        const hit = hitTest(d, hoverX, hoverY, map)
-        if (hit) {
-          cursor = hit === 'body' ? 'move' : 'crosshair'
-          break
-        }
-      }
-      if (!cursor && hitLine(hoverY)) cursor = 'ns-resize'
-      setCursor(cursor)
+      // 画线的悬停光标由画线桥自己的事件流负责（move / 锚点 crosshair），
+      // 这里只判交易线的 ns-resize
+      setCursor(hitLine(hoverY) ? 'ns-resize' : '')
     }
 
     const onMouseMove = (e: MouseEvent) => {
-      const preview = previewRef.current
-      const dd = drawingDragRef.current
-
       /**
        * 没有进行中的交互时，这里只负责悬停反馈 —— 而且只在指针真的落在图上时才算。
        * 鼠标扫过左侧会话列表 / 持仓卡 / 指标图例时，原来也会为每条画线跑一遍命中测试，
        * 完全是白干，还会把主线程占住让图表掉帧。
        */
-      if (!preview && !dd && !dragRef.current) {
+      if (!dragRef.current) {
         const target = e.target as Node | null
         if (!target || !el.contains(target)) return
         // 按住鼠标不放（拖拽 / 长按）期间不用更新光标
@@ -2946,110 +2674,6 @@ export function ReplayChart({
       const { x, y } = localPoint(e)
       const map = mapping()
       if (!map) return
-
-      if (preview) {
-        let px = x
-        let py = y
-        // 与 TradingView 一致：按住 Shift 把方向约束到 45° 的整数倍
-        if (
-          e.shiftKey &&
-          (preview.type === 'trend' ||
-            preview.type === 'ray' ||
-            preview.type === 'extline' ||
-            preview.type === 'arrow')
-        ) {
-          const dx = x - preview.p1.x
-          const dy = y - preview.p1.y
-          const len = Math.hypot(dx, dy)
-          const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4)
-          px = preview.p1.x + Math.cos(ang) * len
-          py = preview.p1.y + Math.sin(ang) * len
-        }
-        const time = map.xToTime(px)
-        const v = map.yToPrice(py)
-        preview.p2 = { x: px, y: py }
-        if (time != null) preview.t2 = time
-        if (v != null) preview.v2 = v
-        redrawRef.current()
-        return
-      }
-
-      if (dd) {
-        const time = map.xToTime(x)
-        const v = map.yToPrice(y)
-        if (time == null || v == null) return
-        if (!Number.isFinite(time) || !Number.isFinite(v)) return
-        const dv = v - dd.startPrice
-        const { first, last } = rangeRef.current
-        let dt = time - dd.startTime
-
-        // 整体拖动：把位移夹到「已加载 K 线 + 未来空白」内。
-        // 落在图上拖不到的地方，坐标映射就返回 null → 整个图形瞬间消失。
-        if (dd.handle === 'body') {
-          const { step } = rangeRef.current
-          // 同 clampTime：可拖到的右界跟着实际铺开的未来走
-          const ahead = Math.max(futureBarsRef.current, futureAheadRef.current)
-          const futureLimit = last
-            ? last + Math.max(0, ahead) * (step || 60)
-            : last
-          if (first && last) {
-            // 折线要按全部锚点算包围盒，只看 p1/p2 会漏掉中间那些点
-            const all = shapePoints(dd.origin)
-            const minT = Math.min(...all.map((pt) => pt.time))
-            const maxT = Math.max(...all.map((pt) => pt.time))
-            const lo = first - minT
-            const hi = futureLimit - maxT
-            if (lo <= hi) dt = Math.min(Math.max(dt, lo), hi)
-          }
-          const target = dd.origin.p1.time + dt
-          // 只有落在真实 K 线区间内才吸附到整根；未来区没有 K 线可吸，得让锚点停在原地
-          if (target <= last) {
-            const snapped = nearestBarTime(barsRef.current, target)
-            if (snapped != null) {
-              const st = first && last ? Math.min(Math.max(snapped, first), last) : snapped
-              dt = st - dd.origin.p1.time
-            }
-          }
-        }
-
-        const tNext = clampTime(time)
-        /** 折线：拖的是第几个锚点（'pt3' → 3），其余手柄是 null */
-        const anchorIdx =
-          dd.handle.startsWith('pt') ? Number(dd.handle.slice(2)) : null
-
-        const next = drawingsRef.current.map((d) => {
-          if (d.id !== dd.id) return d
-          if (dd.handle === 'body') {
-            // 整体平移：折线的所有锚点跟着一起走，p1/p2 同步到新的首尾
-            if (d.type === 'polyline') {
-              const moved = polyPoints(dd.origin).map((pt) => ({
-                time: pt.time + dt,
-                price: pt.price + dv
-              }))
-              return { ...d, p1: moved[0], p2: moved[moved.length - 1], points: moved }
-            }
-            return {
-              ...d,
-              p1: { time: dd.origin.p1.time + dt, price: dd.origin.p1.price + dv },
-              p2: dd.origin.p2
-                ? { time: dd.origin.p2.time + dt, price: dd.origin.p2.price + dv }
-                : undefined
-            }
-          }
-          // 折线的某个中间/端点锚点：只挪这一个，首尾同步
-          if (anchorIdx != null) {
-            const pts = polyPoints(d).map((pt, i) =>
-              i === anchorIdx ? { time: tNext, price: v } : pt
-            )
-            return { ...d, p1: pts[0], p2: pts[pts.length - 1], points: pts }
-          }
-          if (dd.handle === 'p1') return { ...d, p1: { time: tNext, price: v } }
-          return { ...d, p2: { time: tNext, price: v } }
-        })
-        drawingsRef.current = next
-        redrawRef.current()
-        return
-      }
 
       if (dragRef.current) {
         // 点一下线（没有真正拖动）不算数：3px 以内只当点击，避免手抖带出极窄的 SL/TP
@@ -3137,14 +2761,6 @@ export function ReplayChart({
     }
 
     const finish = () => {
-      // 画线由「第二下左键」提交，鼠标抬起只负责结束拖拽
-      if (drawingDragRef.current) {
-        drawingDragRef.current = null
-        chartRef.current?.applyOptions({ handleScroll: true, handleScale: true })
-        onDrawingsChange(drawingsRef.current)
-        return
-      }
-
       if (dragRef.current) {
         dragRef.current = null
         dragPosRef.current = null
@@ -3157,7 +2773,9 @@ export function ReplayChart({
     }
 
     const onKey = (e: KeyboardEvent) => {
-      // 在指标参数输入框里敲键盘（退格 / Esc）不该触发画线的删除或取消
+      // 画线库（window 冒泡 keydown）已消费的按键（Esc 级联 / Delete 删画线）不再插手
+      if (e.defaultPrevented) return
+      // 在指标参数输入框里敲键盘（退格 / Esc）不该触发图表快捷键
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -3167,31 +2785,15 @@ export function ReplayChart({
 
       if (e.key === 'Escape') {
         onClearFocus?.()
-        if (previewRef.current) {
-          cancelPreview()
-        } else if (selectedRef.current) {
-          // 与 TradingView 一致：Esc 取消选中
-          selectedRef.current = null
-          redrawRef.current()
-        }
-        setMenu(null)
+        bridgeRef.current?.cancelPending()
+        setDrawMenu(null)
         setLotMenu(null)
         return
       }
-      if (e.key !== 'Delete' && e.key !== 'Backspace') return
-      const id = selectedRef.current
-      if (!id) return
-      const next = drawingsRef.current.filter((d) => d.id !== id)
-      drawingsRef.current = next
-      selectedRef.current = null
-      onDrawingsChange(next)
-      redrawRef.current()
-      e.preventDefault()
     }
 
     el.addEventListener('mousedown', onMouseDown, true)
     el.addEventListener('contextmenu', onContextMenu, true)
-    el.addEventListener('dblclick', onDblClick, true)
     window.addEventListener('mousemove', onMouseMove)
     window.addEventListener('mouseup', finish)
     window.addEventListener('keydown', onKey)
@@ -3200,7 +2802,6 @@ export function ReplayChart({
       if (hoverRaf) cancelAnimationFrame(hoverRaf)
       el.removeEventListener('mousedown', onMouseDown, true)
       el.removeEventListener('contextmenu', onContextMenu, true)
-      el.removeEventListener('dblclick', onDblClick, true)
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', finish)
       window.removeEventListener('keydown', onKey)
@@ -3209,7 +2810,7 @@ export function ReplayChart({
 
   // 点击空白处关闭右键菜单（画线菜单 / 仓位面板各认自己的 data 标记）
   useEffect(() => {
-    if (!menu && !lotMenu) return
+    if (!drawMenu && !lotMenu) return
     const onDown = (e: MouseEvent) => {
       // 右键不算「点空白」：右键换一条开仓线应该是把面板挪过去，不是先关再开
       // （真的点在空白处时由 onContextMenu 兜底关掉）
@@ -3217,70 +2818,15 @@ export function ReplayChart({
       const node = e.target as HTMLElement | null
       if (node && node.closest('[data-draw-menu]')) return
       if (node && node.closest('[data-lot-menu]')) return
-      setMenu(null)
+      setDrawMenu(null)
       setLotMenu(null)
     }
     window.addEventListener('mousedown', onDown, true)
     return () => window.removeEventListener('mousedown', onDown, true)
-  }, [menu, lotMenu])
-
-  const applyDrawings = useCallback(
-    (next: Drawing[]) => {
-      drawingsRef.current = next
-      onDrawingsChange(next)
-      redrawRef.current()
-    },
-    [onDrawingsChange]
-  )
-
-  const removeDrawing = useCallback(
-    (id: string) => {
-      selectedRef.current = null
-      applyDrawings(drawingsRef.current.filter((d) => d.id !== id))
-      setMenu(null)
-    },
-    [applyDrawings]
-  )
-
-  const recolorDrawing = useCallback(
-    (id: string, color: string) => {
-      applyDrawings(drawingsRef.current.map((d) => (d.id === id ? { ...d, color } : d)))
-    },
-    [applyDrawings]
-  )
-
-  /** 提交文本画线 */
-  const commitText = useCallback(
-    (value: string) => {
-      const draft = textDraft
-      if (!draft) return
-      const label = value.trim()
-      setTextDraft(null)
-      if (!label) return
-      const shape: Drawing = {
-        id: `d_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        type: 'text',
-        p1: {
-          time: (() => {
-            const { first, last, step } = rangeRef.current
-            if (!first || !last) return draft.time
-            // 和画线工具同一套口径：右侧未来空白里也能落字（写「目标位」之类）
-            const ahead = Math.max(futureBarsRef.current, futureAheadRef.current)
-            const futureLimit = last + Math.max(0, ahead) * (step || 60)
-            return Math.min(Math.max(draft.time, first), futureLimit)
-          })(),
-          price: draft.price
-        },
-        color: DRAWING_COLORS.text,
-        text: label
-      }
-      applyDrawings([...drawingsRef.current, shape])
-    },
-    [textDraft, applyDrawings]
-  )
+  }, [drawMenu, lotMenu])
 
   /**
-   * 提交「双击改字」。
+   * 提交「就地改字」（画线桥转发过来的 textEdit 事件）。
    *
    * 清空 = 删掉这条文本（画布上一条空白文字既看不见又挡鼠标，留着没意义）；
    * 内容没变就直接返回，免得白触发一次落库。
@@ -3297,12 +2843,12 @@ export function ReplayChart({
       }
       const label = value.trim()
       if (label === edit.initial) return
-      const next = label
-        ? drawingsRef.current.map((d) => (d.id === edit.id ? { ...d, text: label } : d))
-        : drawingsRef.current.filter((d) => d.id !== edit.id)
-      applyDrawings(next)
+      const bridge = bridgeRef.current
+      if (!bridge) return
+      if (label) bridge.updateText(edit.id, label)
+      else bridge.remove(edit.id)
     },
-    [textEdit, applyDrawings]
+    [textEdit]
   )
 
   /** 放弃这次改字（Esc） */
@@ -3396,20 +2942,6 @@ export function ReplayChart({
         onHidden={onIndicatorHidden}
       />
 
-      {textDraft && (
-        <input
-          data-draw-menu="1"
-          autoFocus
-          placeholder={t('chart.textPlaceholder')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') commitText((e.target as HTMLInputElement).value)
-            if (e.key === 'Escape') setTextDraft(null)
-          }}
-          onBlur={(e) => commitText(e.target.value)}
-          className="absolute z-30 w-[150px] rounded border border-[var(--c-accent)] bg-[var(--surface-1)]/95 px-1.5 py-0.5 text-[11.5px] text-[var(--text-primary)] outline-none"
-          style={{ left: textDraft.x - 2, top: textDraft.y - 14 }}
-        />
-      )}
 
       {/*
         双击已有文本 → 就地改字。
@@ -3439,28 +2971,28 @@ export function ReplayChart({
         />
       )}
 
-      {menu && (
+      {drawMenu && (
         <div
           data-draw-menu="1"
           className="absolute z-30 w-[176px] overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] shadow-2xl"
           style={{
-            left: Math.min(menu.x, Math.max(0, (containerRef.current?.clientWidth ?? 400) - 184)),
-            top: menu.y
+            left: Math.min(drawMenu.x, Math.max(0, (containerRef.current?.clientWidth ?? 400) - 184)),
+            top: drawMenu.y
           }}
           onContextMenu={(e) => e.preventDefault()}
         >
           <div className="px-2.5 pb-1 pt-1.5 text-[10.5px] text-[var(--text-faint)]">
-            {DRAWING_TOOLS.find((tool) => tool.type === menu.type)
-              ? t(DRAWING_LABEL_KEYS[menu.type])
-              : t('chart.menuFallback')}
+            {t('chart.drawingTools')}
           </div>
           <div className="flex flex-wrap gap-1 px-2.5 pb-2 pt-0.5">
             {DRAWING_PALETTE.map((c) => {
-              const active = drawingsRef.current.find((d) => d.id === menu.id)?.color === c
+              const active =
+                (bridgeRef.current?.get(drawMenu.id) as { style?: { color?: string } } | null)
+                  ?.style?.color === c
               return (
                 <button
                   key={c}
-                  onClick={() => recolorDrawing(menu.id, c)}
+                  onClick={() => bridgeRef.current?.setColor(drawMenu.id, c)}
                   title={t('chart.changeColor')}
                   className={clsx(
                     'h-3.5 w-3.5 rounded-full border transition-transform hover:scale-110',
@@ -3473,7 +3005,10 @@ export function ReplayChart({
           </div>
           <div className="border-t border-[var(--border-subtle)]" />
           <button
-            onClick={() => removeDrawing(menu.id)}
+            onClick={() => {
+              bridgeRef.current?.remove(drawMenu.id)
+              setDrawMenu(null)
+            }}
             className="flex w-full items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--color-up)]"
           >
             <Trash2 size={11} />
@@ -3482,7 +3017,6 @@ export function ReplayChart({
           </button>
         </div>
       )}
-
       {/*
         右键开仓线弹出的「调整仓位」面板（只能减仓）。
 

@@ -5,6 +5,7 @@
 import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
+import { IPC } from '@shared/constants/ipc'
 import { registerDbHandlers } from './ipc/db-handlers'
 import { registerFileHandlers } from './ipc/file-handlers'
 import { registerWindowHandlers } from './ipc/window-handlers'
@@ -13,6 +14,8 @@ import { registerSettingsHandlers } from './ipc/settings-handlers'
 import { registerUpdateHandlers } from './ipc/update-handlers'
 import { registerCtraderCredentialHandlers } from './ipc/ctrader-cred-handlers'
 import { registerMcpHandlers } from './ipc/mcp-handlers'
+import { registerPopupHandlers } from './ipc/popup-handlers'
+import { PopupManager } from './windows/popup-manager'
 import { scheduleInstallerCleanup, scheduleStartupCheck } from './services/updater'
 import { initDatabases, closeDatabases } from './db/connection'
 import { sharedCtraderClient } from './services/ctrader-mcp'
@@ -26,6 +29,22 @@ app.setPath(
 )
 
 let mainWindow: BrowserWindow | null = null
+
+/**
+ * 图表弹窗管理器：主窗口关掉 = 会话结束，弹窗全部跟随关闭（TV 语义）。
+ * 弹窗生命周期/几何变化通知主窗口，格子状态回写也经这里转给主窗口。
+ */
+const popupManager = new PopupManager((ev) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(IPC.WINDOW_POPUP_EVENT, ev)
+  }
+})
+// 弹窗格子的周期/指标/画线状态：主进程收到后转给主窗口（同一通道名，方向不同）
+popupManager.notifyMainPaneState = (paneId, state) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(IPC.SYNC_PANE_STATE, paneId, state)
+  }
+}
 
 // 仅当显式设置 TR_DEBUG_PORT 时开启 CDP，便于调试渲染进程
 if (process.env.TR_DEBUG_PORT) {
@@ -77,6 +96,12 @@ function createWindow(): void {
 
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show()
+  })
+
+  // 主窗口关掉 = 会话结束：全部弹窗跟随关闭（TV 语义）
+  mainWindow.on('closed', () => {
+    popupManager.closeAll()
+    mainWindow = null
   })
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
@@ -154,6 +179,7 @@ if (!gotTheLock) {
     registerUpdateHandlers()
     registerCtraderCredentialHandlers()
     registerMcpHandlers()
+    registerPopupHandlers(() => mainWindow, popupManager)
 
     createWindow()
 

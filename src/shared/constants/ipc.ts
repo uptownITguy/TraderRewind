@@ -156,6 +156,34 @@ export const IPC = {
   WINDOW_MAXIMIZED_CHANGED: 'window:maximizedChanged',
   WINDOW_REFOCUS: 'window:refocusAfterDialog',
 
+  // ----- 多窗口：弹窗管理（主进程持有） -----
+  /** 渲染进程请求按描述创建/聚焦弹窗；返回实际窗体信息 */
+  WINDOW_POPUP_OPEN: 'window:popupOpen',
+  WINDOW_POPUP_CLOSE: 'window:popupClose',
+  WINDOW_POPUP_LIST: 'window:popupList',
+  /** 弹窗把自己的几何信息报给主进程持久化 */
+  WINDOW_POPUP_BOUNDS: 'window:popupBounds',
+  /** 主进程 → 主窗口：弹窗开/关/几何变化 */
+  WINDOW_POPUP_EVENT: 'window:popupEvent',
+
+  // ----- 多窗口：回放状态同步总线 -----
+  /** 主窗口 → 主进程（invoke）：推回放快照，主进程转发给全部弹窗 */
+  SYNC_STATE_PUSH: 'sync:statePush',
+  /** 主进程 → 弹窗（send）：回放快照广播 */
+  SYNC_STATE_BROADCAST: 'sync:stateBroadcast',
+
+  // ----- 多窗口：下单意图中继 -----
+  /** 任意窗口 → 主进程（invoke，带回执）：提交下单意图 */
+  ORDER_INTENT_SUBMIT: 'order:intentSubmit',
+  /** 主进程 → 主窗口（send）：请执行意图（带回执 id） */
+  ORDER_INTENT_EXECUTE: 'order:intentExecute',
+  /** 主窗口 → 主进程（send）：意图执行结果（带回执 id） */
+  ORDER_INTENT_RESULT: 'order:intentResult',
+
+  // ----- 多窗口：弹窗格子状态回写 -----
+  /** 弹窗 → 主进程（send）→ 主窗口：格子的周期/指标/画线等本地状态变化 */
+  SYNC_PANE_STATE: 'sync:paneState',
+
   // ----- 图表 -----
   CHART_CAPTURE_COPY: 'chart:capture-copy',
   CHART_CAPTURE_SAVE: 'chart:capture-save',

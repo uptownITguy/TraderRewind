@@ -30,6 +30,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   PanelRight,
+  PictureInPicture2,
   GripVertical,
   ChevronDown,
   ChevronUp
@@ -46,8 +47,10 @@ import {
   MAX_TRADE_TAGS,
   MAX_TRADE_TAG_LEN,
   revealIndexOf,
+  warmupSeconds,
   type ClosedTrade,
-  type Position
+  type Position,
+  type SavedDrawing
 } from '../../stores/training-store'
 import { ReplayChart, type PendingOrderView } from '../chart/ReplayChart'
 import { SecondaryChart } from '../chart/SecondaryChart'
@@ -79,7 +82,9 @@ import {
   normalizeIndicatorList,
   type IndicatorSet
 } from '@shared/types/indicator-prefs'
-import { DRAWING_TOOLS, type DrawingType } from '@shared/types/drawing'
+import type { DrawingKind } from 'lightweight-charts-drawing'
+import { DrawingToolbar } from '../chart/DrawingToolbar'
+import { isLegacyDrawing } from '../chart/drawing-migrate'
 import { formatNumber, formatPrice, formatSigned } from '../../utils/format'
 import { ExecutionCostCard } from '../common/ExecutionCostCard'
 import { getContractSize } from '@shared/constants/catalog'
@@ -87,6 +92,9 @@ import { describeContract, pointValuePerLot, rateSourceLabel } from '@shared/uti
 import { closeBreakdown, commissionPerSide, slippagePrice } from '@shared/types/execution-cost'
 import { useTimezoneStore } from '../../stores/timezone-store'
 import { useT, translateLabel, type MessageKey } from '../../i18n'
+import { useSyncPublisher } from '../../sync/use-sync-publisher'
+import { useOrderIngress } from '../../sync/use-order-ingress'
+import type { GridLayout, ReplaySnapshot } from '@shared/types/multi-window'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import {
   fmtTradeWindow,
@@ -145,17 +153,11 @@ const DEFAULT_TRADE_PANEL_H = 172
 const MIN_TRADE_PANEL_H = 96
 /** 收起后只留拖动条 + 标题栏 */
 const COLLAPSED_TRADE_PANEL_H = 38
-/** 副周期窗默认宽度 / 拖动下限 —— 再窄连一根 K 线都摆不下 */
-const DEFAULT_SECONDARY_W = 400
-const MIN_SECONDARY_W = 180
-/** 主图至少留这么宽，副窗不能把它挤没（左右分屏裁的是宽度，跟上下分割裁高度不一样） */
-const MIN_MAIN_W = 300
-/** 副周期窗最多开两个 —— 加上主图正好三窗 */
-const MAX_SUB_CHARTS = 2
-/** 两个副窗上下分割的默认位置 / 拖动上下限（百分比） */
-const DEFAULT_SUB_SPLIT = 50
-const MIN_SUB_SPLIT = 18
-const MAX_SUB_SPLIT = 82
+/** 2x2 网格需要主图 + 3 个副图；超出布局容量的副窗保留状态但不显示 */
+const MAX_SUB_CHARTS = 3
+
+/** 图表网格布局循环顺序（TV Multiple Charts 四档） */
+const LAYOUT_CYCLE: GridLayout[] = ['1x1', '1x2', '2x1', '2x2']
 
 /** 一个副周期窗的持久化状态 */
 interface SubChartState extends IndicatorSet {
@@ -164,6 +166,8 @@ interface SubChartState extends IndicatorSet {
   tf: string
   /** 要不要跟随主图的时间范围 */
   follow: boolean
+  /** 本窗口自己的画线（TradingView 式绘图，每窗独立一份） */
+  drawings?: SavedDrawing[]
 }
 
 /**
@@ -205,6 +209,7 @@ function loadSubCharts(): SubChartState[] {
             follow?: unknown
             overlays?: unknown
             subPanes?: unknown
+            drawings?: unknown
           }
           const tf =
             typeof o.tf === 'string' && BASE_TIMEFRAMES.some((x) => x.id === o.tf)
@@ -216,7 +221,9 @@ function loadSubCharts(): SubChartState[] {
             follow: o.follow !== false,
             // 老版本没有这个字段：读成空数组，不要凭空把主图那套指标复制过来
             overlays: normalizeIndicatorList(o.overlays, 'overlay'),
-            subPanes: normalizeIndicatorList(o.subPanes, 'sub')
+            subPanes: normalizeIndicatorList(o.subPanes, 'sub'),
+            // 画线透传：旧格式条目由画线桥在入库时自动迁移
+            drawings: Array.isArray(o.drawings) ? (o.drawings as SavedDrawing[]) : []
           }
         })
       }
@@ -382,6 +389,30 @@ export function TrainingPane(): React.JSX.Element {
   // 实际回测用时：会话开着就自动计时（停表规则见 useTrainingClock）
   useTrainingClock(activeSession?.id ?? null, playing)
 
+  /**
+   * 画线旧格式备份（自动迁移的安全网）。
+   *
+   * 会话打开时若画线里还混着旧版自有格式（type/p1/p2），画线桥会在首次同步时
+   * 把它们迁成库的新格式（kind/points）并经 onDrawingsChange 回写落库 —— 这是一次
+   * 不可逆的改写。这里在迁移发生前把会话里原始 JSON 原文备份到 localStorage，
+   * 每个会话只备一次，后续迁移回写不会再碰备份。
+   */
+  useEffect(() => {
+    if (!activeSession?.id) return
+    const key = `tr:drawings-backup:${activeSession.id}`
+    if (localStorage.getItem(key) != null) return
+    const s = useTrainingStore.getState()
+    if (!s.drawings.some((d) => isLegacyDrawing(d))) return
+    const raw = activeSession.drawings_json
+    if (raw) {
+      try {
+        localStorage.setItem(key, raw)
+      } catch {
+        // 备份写不进（容量满等）不阻塞迁移，只是少了安全网
+      }
+    }
+  }, [activeSession?.id, activeSession?.drawings_json])
+
   const loadDatasets = useTrainingStore((s) => s.loadDatasets)
   const loadSessions = useTrainingStore((s) => s.loadSessions)
   const createSession = useTrainingStore((s) => s.createSession)
@@ -475,7 +506,7 @@ export function TrainingPane(): React.JSX.Element {
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
   /** 重置确认浮窗 */
   const [confirmReset, setConfirmReset] = useState(false)
-  const [tool, setTool] = useState<DrawingType | null>(null)
+  const [tool, setTool] = useState<DrawingKind | null>(null)
   const [indicatorMenu, setIndicatorMenu] = useState(false)
   // 工具栏显示的周期（可配置）
   const [toolbarTfs, setToolbarTfs] = useState<string[]>(() => {
@@ -980,78 +1011,75 @@ export function TrainingPane(): React.JSX.Element {
     localStorage.setItem('tr:activePane', activePane)
   }, [activePane])
 
-  const [secondaryW, setSecondaryW] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('tr:secondaryW'))
-    return Number.isFinite(saved) && saved >= MIN_SECONDARY_W ? saved : DEFAULT_SECONDARY_W
+  /**
+   * 图表网格布局（参照 TradingView Multiple Charts）：1x1 只留主图，
+   * 1x2 主副左右、2x1 上下、2x2 四格。超出布局容量的副窗保留状态但不显示。
+   */
+  const [chartLayout, setChartLayout] = useState<GridLayout>(() => {
+    const saved = localStorage.getItem('tr:chartGrid')
+    return saved === '1x2' || saved === '2x1' || saved === '2x2' ? saved : '1x1'
   })
   useEffect(() => {
-    localStorage.setItem('tr:secondaryW', String(secondaryW))
-  }, [secondaryW])
+    localStorage.setItem('tr:chartGrid', chartLayout)
+  }, [chartLayout])
+  /** 每个布局能容纳的副窗数量（主图固定占第一格） */
+  const layoutSubSlots = chartLayout === '1x1' ? 0 : chartLayout === '2x2' ? 3 : 1
 
-  const secResizeRef = useRef<{ startX: number; startW: number } | null>(null)
-  const beginSecondaryResize = (e: React.MouseEvent): void => {
-    e.preventDefault()
-    secResizeRef.current = { startX: e.clientX, startW: secondaryW }
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
-  }
+  /**
+   * 已弹出为独立 OS 窗口的格子（TradingView「pop out」）。
+   * 弹出的格子在主窗网格里显示占位，内容由弹窗接手；关弹窗即收回。
+   */
+  const [poppedPanes, setPoppedPanes] = useState<string[]>([])
 
-  /** 实际宽度：窗口窄的时候按比例让步，别让副窗把主图挤到没法看 */
-  const effectiveSecondaryW = Math.max(
-    MIN_SECONDARY_W,
-    Math.min(secondaryW, (colW || 1200) - MIN_MAIN_W)
-  )
-
-  /** 两个副窗上下分割的位置（百分比），拖中间那条横线改 */
-  const [subSplit, setSubSplit] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('tr:subSplit'))
-    return Number.isFinite(saved) && saved >= MIN_SUB_SPLIT && saved <= MAX_SUB_SPLIT
-      ? saved
-      : DEFAULT_SUB_SPLIT
-  })
+  // 弹窗生命周期：关了就把格子收回网格（格子状态一直留在 subCharts 里）
   useEffect(() => {
-    localStorage.setItem('tr:subSplit', String(subSplit))
-  }, [subSplit])
-  const subColRef = useRef<HTMLDivElement | null>(null)
-  const splitDragRef = useRef<{ startY: number; startPct: number; h: number } | null>(null)
-  const beginSplitDrag = (e: React.MouseEvent): void => {
-    const h = subColRef.current?.getBoundingClientRect().height ?? 0
-    if (h <= 0) return
-    e.preventDefault()
-    splitDragRef.current = { startY: e.clientY, startPct: subSplit, h }
-    document.body.style.cursor = 'row-resize'
-    document.body.style.userSelect = 'none'
-  }
+    return window.api.onPopupEvent((ev: { kind: string; paneId: string }) => {
+      if (ev.kind === 'closed') {
+        setPoppedPanes((prev) => prev.filter((id) => id !== ev.paneId))
+      }
+    })
+  }, [])
 
+  // 弹窗回写的格子状态（周期/指标）：合并回 subCharts，持久化仍在主窗
   useEffect(() => {
-    const onMove = (e: MouseEvent): void => {
-      const st = secResizeRef.current
-      if (st) {
-        // 分隔条往左拖 = 副窗变宽（副窗在右边，拖的是它的左边界）
-        const next = st.startW - (e.clientX - st.startX)
-        setSecondaryW(Math.max(MIN_SECONDARY_W, Math.min((colW || 1200) - MIN_MAIN_W, next)))
+    return window.api.onPaneState(
+      (paneId: string, state: { tf?: string; follow?: boolean; overlays?: unknown; subPanes?: unknown }) => {
+        setSubCharts((prev) =>
+          prev.map((sub) =>
+            sub.id === paneId
+              ? {
+                  ...sub,
+                  ...(typeof state.tf === 'string' ? { tf: state.tf } : {}),
+                  ...(state.follow !== undefined ? { follow: state.follow } : {}),
+                  ...(Array.isArray(state.overlays) ? { overlays: state.overlays as typeof sub.overlays } : {}),
+                  ...(Array.isArray(state.subPanes) ? { subPanes: state.subPanes as typeof sub.subPanes } : {})
+                }
+              : sub
+          )
+        )
+      }
+    )
+  }, [])
+
+  /** 弹出/收回某个副窗格子 */
+  const togglePopout = useCallback(
+    (sub: SubChartState, label: string) => {
+      if (poppedPanes.includes(sub.id)) {
+        void window.api.popupClose(sub.id)
         return
       }
-      const sp = splitDragRef.current
-      if (!sp) return
-      const next = sp.startPct + ((e.clientY - sp.startY) / sp.h) * 100
-      setSubSplit(Math.max(MIN_SUB_SPLIT, Math.min(MAX_SUB_SPLIT, next)))
-    }
-    const onUp = (): void => {
-      if (secResizeRef.current || splitDragRef.current) {
-        secResizeRef.current = null
-        splitDragRef.current = null
-        document.body.style.cursor = ''
-        document.body.style.userSelect = ''
-      }
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-    return () => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-  }, [colW])
+      void window.api
+        .popupOpen({ paneId: sub.id, label, timeframe: sub.tf })
+        .then((r: { ok: boolean; error?: string }) => {
+          if (r?.ok) {
+            setPoppedPanes((prev) => (prev.includes(sub.id) ? prev : [...prev, sub.id]))
+          } else {
+            flash(r?.error || '弹窗打开失败')
+          }
+        })
+    },
+    [poppedPanes]
+  )
 
   const addSubChart = useCallback((): void => {
     setSubCharts((prev) => {
@@ -1081,19 +1109,24 @@ export function TrainingPane(): React.JSX.Element {
     setSubCharts((prev) => prev.map((s) => (s.id === id ? { ...s, tf } : s)))
   }, [])
 
+  /** 本窗口画线变化（库 → 宿主），持久化到该窗状态 */
+  const setSubDrawings = useCallback((id: string, list: SavedDrawing[]): void => {
+    setSubCharts((prev) => prev.map((s) => (s.id === id ? { ...s, drawings: list } : s)))
+  }, [])
+
   const toggleSubFollow = useCallback((id: string): void => {
     setSubCharts((prev) => prev.map((s) => (s.id === id ? { ...s, follow: !s.follow } : s)))
   }, [])
 
   /** 工具栏那个按钮：单图 → 双图 → 三图 → 单图 循环 */
+  /** 图表网格布局循环：1x1 → 1x2 → 2x1 → 2x2（TV Multiple Charts 四档） */
   const cyclePanes = useCallback((): void => {
-    if (subCharts.length >= MAX_SUB_CHARTS) {
-      setSubCharts([])
-      setActivePane('main')
-      return
-    }
-    addSubChart()
-  }, [addSubChart, subCharts.length])
+    const next = LAYOUT_CYCLE[(LAYOUT_CYCLE.indexOf(chartLayout) + 1) % LAYOUT_CYCLE.length]
+    setChartLayout(next)
+    // 布局升级时自动补一个副窗，降级不删（副窗状态保留，再升回来还在）
+    const slots = next === '1x1' ? 0 : next === '2x2' ? 3 : 1
+    if (subCharts.length < slots) addSubChart()
+  }, [addSubChart, subCharts.length, chartLayout])
 
   /** 窗口总数（1 主图 + N 副窗） */
   const paneCount = 1 + subCharts.length
@@ -1695,6 +1728,78 @@ export function TrainingPane(): React.JSX.Element {
     },
     [priceDigits]
   )
+
+  /**
+   * 下单意图入口（多窗口·意图中继的执行端）。
+   * 弹窗来的每个 OrderIntent 在这里映射成 training-store 的既有 action —
+   * store 本身一行不动，执行语义与主窗口本地操作完全同一条路。
+   */
+  useOrderIngress({
+    armDraft: (side) => {
+      beginOrder(side)
+      const st = useTrainingStore.getState()
+      const ok = !tradeWindowBlock() && !!(st.partialBar ?? st.bars[st.cursor])
+      return { ok }
+    },
+    adjustDraft: (kind, price) => setPendingRisk(kind, price),
+    confirmDraft: () => {
+      // 与票面上「确认」完全同一条路：交给主窗口的备注浮窗，成交仍发生在那里
+      if (!orderDraft) return { ok: false, error: '没有待确认单' }
+      setOrderSide(orderDraft.side)
+      return { ok: true }
+    },
+    cancelDraft: () => setOrderDraft(null),
+    focusTradeByRef: (trade) => {
+      if (trade) setFocusedTrade(trade as ClosedTrade)
+    }
+  })
+
+  /**
+   * 回放快照发布器（多窗口）。
+   * 有弹窗开着时把回放状态推给主进程转发；弹窗的票面金额、持仓线标签
+   * 都由主窗口算好再发，各窗口看到的数字永远同一口径。
+   */
+  useSyncPublisher(() => {
+    const st = useTrainingStore.getState()
+    const s = st.activeSession
+    const block = tradeWindowBlock()
+    const labels: Record<string, { sl: string; tp: string }> = {}
+    for (const p of st.positions) {
+      labels[p.id] = { sl: riskPnlLabel(p, 'sl'), tp: riskPnlLabel(p, 'tp') }
+    }
+    const snap: ReplaySnapshot = {
+      v: 1,
+      sessionActive: !!s,
+      sessionId: s?.id ?? null,
+      datasetId: s?.dataset_id ?? null,
+      symbol: s?.dataset_symbol ?? st.symbol ?? '',
+      mainTimeframe: st.timeframe,
+      digits: st.digits,
+      sessionStart: s?.start_time ?? 0,
+      sessionEnd: s?.end_time ?? 0,
+      fetchStart: s?.start_time ? Math.max(0, s.start_time - warmupSeconds(st.timeframe)) : 0,
+      cursorTime: st.cursorTime,
+      playing: st.playing,
+      revealTime: st.cursorTime || 0,
+      positions: st.positions,
+      positionLabels: labels,
+      closedTrades: st.closedTrades,
+      activePositionId: st.activePositionId,
+      pendingView: pendingView ?? null,
+      lot: st.lot,
+      balance: st.balance,
+      riskPerTrade: st.riskPerTrade,
+      canTrade: !block && !!(st.partialBar ?? st.bars[st.cursor]),
+      tradeBlockReason: block ? translateLabel(locale, block) : null,
+      focusedTrade: st.focusedTrade ?? null,
+      focusSeq: st.focusSeq,
+      recenterSeq,
+      timezone: useTimezoneStore.getState().effective,
+      locale,
+      paneStates: Object.fromEntries(subCharts.map((sub) => [sub.id, sub]))
+    }
+    return snap
+  })
 
   /**
    * 浮动盈亏 = 所有持仓各自的净浮动之和。
@@ -2700,55 +2805,9 @@ export function TrainingPane(): React.JSX.Element {
             </IconButton>
           </div>
 
-          {/* 图表区：左侧固定画图工具栏 */}
+          {/* 图表区：左侧固定画图工具栏（TradingView 式：光标 / 工具浮层 / 清空） */}
           <div className="flex min-h-0 flex-1">
-            <div className="flex w-11 shrink-0 flex-col items-center gap-0.5 border-r border-[var(--border-subtle)] bg-[var(--surface-1)] py-2">
-              {DRAWING_TOOLS.map((toolDef, i) => (
-                <React.Fragment key={toolDef.type}>
-                  {i > 0 && DRAWING_TOOLS[i - 1].group !== toolDef.group && (
-                    <div className="my-1 h-px w-6 bg-[var(--border-subtle)]" />
-                  )}
-                  <button
-                    onClick={() => setTool(tool === toolDef.type ? null : toolDef.type)}
-                    title={t('training.drawingToolHint', {
-                      label: translateLabel(locale, toolDef.label),
-                      hint: translateLabel(locale, toolDef.hint),
-                      cancel: t(
-                        toolDef.multi ? 'training.drawingCancelMulti' : 'training.drawingCancel'
-                      )
-                    })}
-                    className={clsx(
-                      'flex h-7 w-7 items-center justify-center rounded transition-colors',
-                      tool === toolDef.type
-                        ? 'bg-[var(--c-accent)] text-white'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
-                    )}
-                  >
-                    {toolDef.type === 'trend' && <PenLine size={14} />}
-                    {toolDef.type === 'ray' && <MoveUpRight size={14} />}
-                    {toolDef.type === 'extline' && <MoveHorizontal size={14} />}
-                    {toolDef.type === 'hline' && <Minus size={14} />}
-                    {toolDef.type === 'vline' && <Minus size={14} className="rotate-90" />}
-                    {toolDef.type === 'polyline' && <Waypoints size={14} />}
-                    {toolDef.type === 'fib' && <Ruler size={14} />}
-                    {toolDef.type === 'rect' && <Square size={14} />}
-                    {toolDef.type === 'ellipse' && <Circle size={14} />}
-                    {toolDef.type === 'arrow' && <ArrowUpRight size={14} />}
-                    {toolDef.type === 'text' && <Type size={14} />}
-                  </button>
-                </React.Fragment>
-              ))}
-
-              <div className="my-1.5 h-px w-6 bg-[var(--border-subtle)]" />
-
-              <button
-                onClick={() => setDrawings([])}
-                title={t('training.clearDrawings')}
-                className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-faint)] transition-colors hover:bg-[var(--c-neg-tint)] hover:text-[var(--c-neg)]"
-              >
-                <Trash2 size={14} />
-              </button>
-            </div>
+            <DrawingToolbar tool={tool} onToolChange={setTool} onClearAll={() => setDrawings([])} />
 
             {/*
               图表容器必须加 min-w-0。
@@ -2796,37 +2855,12 @@ export function TrainingPane(): React.JSX.Element {
                   <MousePointer2 size={12} />
                 </button>
                 <div className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
-                {(['trend', 'polyline', 'rect', 'fib', 'arrow', 'text'] as DrawingType[]).map((id) => {
-                  const meta = DRAWING_TOOLS.find((toolDef) => toolDef.type === id)
-                  return (
-                    <button
-                      key={id}
-                      onClick={() => setTool(tool === id ? null : id)}
-                      title={`${translateLabel(locale, meta?.label ?? id)} · ${translateLabel(locale, meta?.hint ?? '')}`}
-                      className={clsx(
-                        'flex h-6 w-6 items-center justify-center rounded transition-colors',
-                        tool === id
-                          ? 'bg-[var(--c-accent)] text-white'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
-                      )}
-                    >
-                      {id === 'trend' && <PenLine size={12} />}
-                      {id === 'polyline' && <Waypoints size={12} />}
-                      {id === 'rect' && <Square size={12} />}
-                      {id === 'fib' && <Ruler size={12} />}
-                      {id === 'arrow' && <ArrowUpRight size={12} />}
-                      {id === 'text' && <Type size={12} />}
-                    </button>
-                  )
-                })}
-                <div className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
-                <button
-                  onClick={() => setDrawings([])}
-                  title={t('training.clearDrawings')}
-                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-faint)] transition-colors hover:bg-[var(--c-neg-tint)] hover:text-[var(--c-neg)]"
-                >
-                  <Trash2 size={12} />
-                </button>
+                <DrawingToolbar
+                  compact
+                  tool={tool}
+                  onToolChange={setTool}
+                  onClearAll={() => setDrawings([])}
+                />
               </div>
 
               {/* 一闪而过的提示（交易时段外点买入/卖出时用） */}
@@ -2839,183 +2873,184 @@ export function TrainingPane(): React.JSX.Element {
                 </div>
               )}
 
-              {/* 主图占掉余下宽度（min-w-0 让它在窗口变窄时肯压缩，否则 lightweight-charts 的
-                  width table 会把容器撑住不缩）
-                  点一下 / 滚一下滚轮 = 选中主图，之后方向键和同步都由它说了算 */}
-              <div
-                className="relative min-h-0 min-w-0 flex-1"
-                onMouseDownCapture={() => setActivePane('main')}
-                onWheelCapture={() => setActivePane('main')}
-              >
-                {paneCount > 1 && !activeSub && (
-                  <div className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]" />
-                )}
-              {loading ? (
-                <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-muted)]">
-                  {t('ds.loading')}
-                </div>
-              ) : bars.length === 0 ? (
-                <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-muted)]">
-                  {t('training.noBarsInRange')}
-                </div>
-              ) : (
-                <ReplayChart
-                  bars={bars}
-                  cursor={cursor}
-                  active={!activeSub}
-                  // 主图实例递出去，副周期窗要靠它同步时间范围
-                  onChartReady={onMainChartReady}
-                  // 最后一根只画到已揭示的分钟，别把这一格的收盘价提前露出来
-                  partialBar={partialBar}
-                  revealIndex={revealIndex}
-                  positions={positions}
-                  activePositionId={activePosition?.id ?? null}
-                  onSelectPosition={selectPosition}
-                  digits={priceDigits}
-                  onSlChange={setSl}
-                  onTpChange={setTp}
-                  riskPnlLabel={riskPnlLabel}
-                  onReducePosition={reducePosition}
-                  lotPnlLabel={lotPnlLabel}
-                  overlays={overlays}
-                  subPanes={subPanes}
-                  onIndicatorParams={setIndicatorParams}
-                  onIndicatorColor={setIndicatorColor}
-                  onIndicatorReset={resetIndicatorParams}
-                  onIndicatorRemove={removeIndicator}
-                  onIndicatorHidden={setIndicatorHidden}
-                  drawings={drawings}
-                  onDrawingsChange={setDrawings}
-                  activeTool={tool}
-                  onToolChange={setTool}
-                  watermark={`${activeSession.dataset_symbol ?? ''} · ${timeframeCode(timeframe)}`}
-                  timeframe={timeframe}
-                  trades={closedTrades}
-                  focusedTrade={focusedTrade}
-                  focusSeq={focusSeq}
-                  onClearFocus={() => setFocusedTrade(null)}
-                  // 待确认单只画在“当前选中的窗口”：选中副窗时主图不再显示票面
-                  pendingOrder={activeSub ? null : pendingView}
-                  onPendingSlChange={(price) => setPendingRisk('sl', price)}
-                  onPendingTpChange={(price) => setPendingRisk('tp', price)}
-                  onPendingConfirm={() => {
-                    // 票面上的「确认」只是把这张单子交给备注浮窗，
-                    // 真正的成交发生在浮窗里点「确认下单」的那一刻
-                    if (orderDraft) setOrderSide(orderDraft.side)
-                  }}
-                  onPendingCancel={() => setOrderDraft(null)}
-                />
-              )}
-              </div>
-
-              {/*
-                副周期窗（最多两个）：每个都是独立的一个 chart 实例，上下叠在右列里。
-                lightweight-charts 一个图里所有 pane 共用同一条时间轴，同一个 x 只能
-                对应一个时刻 —— 想同时看 M5 和 H1，只能开两个图再互相同步视野。
-                每个窗口的抬头上有自己的「跟随 / 独立」开关。
-              */}
-              {subCharts.length > 0 && bars.length > 0 && (
-                <>
-                  {/* 分隔条：左右拖动改整列宽度，双击回到默认 */}
+              {/* 图表网格：主图 + 副图按所选布局平铺（参照 TradingView Multiple Charts）。
+                  弹出的格子在主窗里显示占位，内容由独立 OS 窗口接手，可拖到副屏。 */}
+              {(() => {
+                const visibleSubs = subCharts.slice(0, layoutSubSlots)
+                const gridCols =
+                  chartLayout === '1x1' || chartLayout === '2x1' ? '1fr' : '1fr 1fr'
+                const gridRows =
+                  chartLayout === '1x1' || chartLayout === '1x2' ? '1fr' : '1fr 1fr'
+                return (
                   <div
-                    onMouseDown={beginSecondaryResize}
-                    onDoubleClick={() => setSecondaryW(DEFAULT_SECONDARY_W)}
-                    title={t('chart.subColumn')}
-                    className="group relative h-full w-1.5 shrink-0 cursor-col-resize border-x border-[var(--border-subtle)] bg-[var(--surface-1)] transition-colors hover:bg-[var(--c-accent-tint)]"
+                    className="grid min-h-0 min-w-0 flex-1 gap-px bg-[var(--border-subtle)]"
+                    style={{ gridTemplateColumns: gridCols, gridTemplateRows: gridRows }}
                   >
-                    <div className="pointer-events-none absolute left-1/2 top-1/2 h-8 w-[2px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--border-strong)] group-hover:bg-[var(--c-accent)]" />
-                  </div>
+                    {/* 主图永远占第一格 */}
+                    <div
+                      className="relative min-h-0 min-w-0 bg-[#0b0b0b]"
+                      onMouseDownCapture={() => setActivePane('main')}
+                      onWheelCapture={() => setActivePane('main')}
+                    >
+                      {visibleSubs.length > 0 && activePane === 'main' && (
+                        <div className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]" />
+                      )}
+                      {loading ? (
+                        <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-muted)]">
+                          {t('ds.loading')}
+                        </div>
+                      ) : bars.length === 0 ? (
+                        <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-muted)]">
+                          {t('training.noBarsInRange')}
+                        </div>
+                      ) : (
+                        <ReplayChart
+                          bars={bars}
+                          cursor={cursor}
+                          active={activePane === 'main'}
+                          // 主图实例递出去，跟随中的副窗要靠它同步时间范围
+                          onChartReady={onMainChartReady}
+                          // 最后一根只画到已揭示的分钟，别把这一格的收盘价提前露出来
+                          partialBar={partialBar}
+                          revealIndex={revealIndex}
+                          positions={positions}
+                          activePositionId={activePosition?.id ?? null}
+                          onSelectPosition={selectPosition}
+                          digits={priceDigits}
+                          onSlChange={setSl}
+                          onTpChange={setTp}
+                          riskPnlLabel={riskPnlLabel}
+                          onReducePosition={reducePosition}
+                          lotPnlLabel={lotPnlLabel}
+                          overlays={overlays}
+                          subPanes={subPanes}
+                          onIndicatorParams={setIndicatorParams}
+                          onIndicatorColor={setIndicatorColor}
+                          onIndicatorReset={resetIndicatorParams}
+                          onIndicatorRemove={removeIndicator}
+                          onIndicatorHidden={setIndicatorHidden}
+                          drawings={drawings}
+                          onDrawingsChange={setDrawings}
+                          activeTool={tool}
+                          onToolChange={setTool}
+                          watermark={`${activeSession.dataset_symbol ?? ''} · ${timeframeCode(timeframe)}`}
+                          timeframe={timeframe}
+                          trades={closedTrades}
+                          focusedTrade={focusedTrade}
+                          focusSeq={focusSeq}
+                          onClearFocus={() => setFocusedTrade(null)}
+                          // 待确认单只画在“当前选中的窗口”：选中副窗时主图不再显示票面
+                          pendingOrder={activeSub ? null : pendingView}
+                          onPendingSlChange={(price) => setPendingRisk('sl', price)}
+                          onPendingTpChange={(price) => setPendingRisk('tp', price)}
+                          onPendingConfirm={() => {
+                            // 票面上的「确认」只是把这张单子交给备注浮窗，
+                            // 真正的成交发生在浮窗里点「确认下单」的那一刻
+                            if (orderDraft) setOrderSide(orderDraft.side)
+                          }}
+                          onPendingCancel={() => setOrderDraft(null)}
+                        />
+                      )}
+                    </div>
 
-                  <div
-                    ref={subColRef}
-                    style={{ width: effectiveSecondaryW }}
-                    className="flex min-h-0 min-w-0 shrink-0 flex-col"
-                  >
-                    {subCharts.map((sub, i) => (
-                      <React.Fragment key={sub.id}>
-                        {/* 两个副窗之间那条横线：上下拖动改高度，双击回到对半开 */}
-                        {i > 0 && (
-                          <div
-                            onMouseDown={beginSplitDrag}
-                            onDoubleClick={() => setSubSplit(DEFAULT_SUB_SPLIT)}
-                            title={t('chart.subSplit')}
-                            className="group relative h-1.5 w-full shrink-0 cursor-row-resize border-y border-[var(--border-subtle)] bg-[var(--surface-1)] transition-colors hover:bg-[var(--c-accent-tint)]"
-                          >
-                            <div className="pointer-events-none absolute left-1/2 top-1/2 h-[2px] w-8 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--border-strong)] group-hover:bg-[var(--c-accent)]" />
-                          </div>
-                        )}
+                    {/* 副图格：超出布局容量的副窗保留状态但不显示 */}
+                    {bars.length > 0 &&
+                      visibleSubs.map((sub, i) => (
                         <div
-                          // 两个副窗按 subSplit 分高度；只有一个时铺满整列
-                          style={
-                            subCharts.length > 1 && i === 0
-                              ? { flex: `0 0 ${subSplit}%`, minHeight: 0 }
-                              : { flex: '1 1 0%', minHeight: 0 }
-                          }
-                          className="relative min-w-0"
+                          key={sub.id}
+                          className="relative min-h-0 min-w-0 bg-[#0b0b0b]"
                           onMouseDownCapture={() => setActivePane(sub.id)}
                           onWheelCapture={() => setActivePane(sub.id)}
                         >
-                          <SecondaryChart
-                            rawBars={rawBars}
-                            // 只画到当前回放进度，别把以后的 K 线漏出来
-                            revealTime={cursorTime}
-                            timeframe={sub.tf}
-                            digits={priceDigits}
-                            symbol={activeSession.dataset_symbol ?? ''}
-                            mainChart={mainChart}
-                            mainSeries={mainSeries}
-                            active={activePane === sub.id}
-                            // 副窗自己驱动播放时，主图保持独立，不跟它的时间范围
-                            playing={playing && activePane === sub.id}
-                            // 跟随主图时间范围（每个窗口单独设）
-                            follow={sub.follow}
-                            // 指标也按窗口分开：在哪个窗口加的，只画在哪个窗口
-                            overlays={sub.overlays}
-                            subPanes={sub.subPanes}
-                            onIndicatorParams={(kind, uid, key, value) =>
-                              setSubIndicatorParams(sub.id, kind, uid, key, value)
-                            }
-                            onIndicatorColor={(kind, uid, slot, color) =>
-                              setSubIndicatorColor(sub.id, kind, uid, slot, color)
-                            }
-                            onIndicatorReset={(kind, uid) => resetSubIndicator(sub.id, kind, uid)}
-                            onIndicatorRemove={(kind, uid) =>
-                              removeSubIndicator(sub.id, kind, uid)
-                            }
-                            onIndicatorHidden={(kind, uid, hidden) =>
-                              hideSubIndicator(sub.id, kind, uid, hidden)
-                            }
-                            label={t('chart.subPaneLabel', { n: i + 2 })}
-                            // 订单历史线每个窗口都画；点订单时每个窗口也各自定位过去
-                            trades={closedTrades}
-                            // 持仓（开仓 / 止损 / 止盈）三个窗口都画，也都能拖
-                            positions={positions}
-                            activePositionId={activePosition?.id ?? null}
-                            onSelectPosition={selectPosition}
-                            onSlChange={setSl}
-                            onTpChange={setTp}
-                            riskPnlLabel={riskPnlLabel}
-                            // 待确认单跟着当前选中的窗口走：在副窗按 B/S 就在副窗画票面和价格线
-                            pendingOrder={activePane === sub.id ? pendingView : null}
-                            onPendingSlChange={(price) => setPendingRisk('sl', price)}
-                            onPendingTpChange={(price) => setPendingRisk('tp', price)}
-                            onPendingConfirm={() => {
-                              if (orderDraft) setOrderSide(orderDraft.side)
-                            }}
-                            onPendingCancel={() => setOrderDraft(null)}
-                            focusedTrade={focusedTrade}
-                            focusSeq={focusSeq}
-                            recenterSeq={recenterSeq}
-                            onTimeframeChange={(tf) => setSubTf(sub.id, tf)}
-                            onToggleFollow={() => toggleSubFollow(sub.id)}
-                            onClose={() => removeSubChart(sub.id)}
-                          />
+                          {activePane === sub.id && (
+                            <div className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]" />
+                          )}
+                          {poppedPanes.includes(sub.id) ? (
+                            /* 已弹出：内容由独立 OS 窗口接手，这里只留占位 */
+                            <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
+                              <PictureInPicture2 size={16} className="text-[var(--text-faint)]" />
+                              <span>{t('chart.poppedPlaceholder', { n: i + 2 })}</span>
+                              <button
+                                onClick={() => void window.api.popupClose(sub.id)}
+                                className="rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]"
+                              >
+                                {t('chart.popoutRestore')}
+                              </button>
+                            </div>
+                          ) : (
+                            <SecondaryChart
+                              rawBars={rawBars}
+                              // 只画到当前回放进度，别把以后的 K 线漏出来
+                              revealTime={cursorTime}
+                              timeframe={sub.tf}
+                              digits={priceDigits}
+                              symbol={activeSession.dataset_symbol ?? ''}
+                              mainChart={mainChart}
+                              mainSeries={mainSeries}
+                              active={activePane === sub.id}
+                              // 副窗自己驱动播放时，主图保持独立，不跟它的时间范围
+                              playing={playing && activePane === sub.id}
+                              // 跟随主图时间范围（每个窗口单独设）
+                              follow={sub.follow}
+                              // 指标也按窗口分开：在哪个窗口加的，只画在哪个窗口
+                              overlays={sub.overlays}
+                              subPanes={sub.subPanes}
+                              onIndicatorParams={(kind, uid, key, value) =>
+                                setSubIndicatorParams(sub.id, kind, uid, key, value)
+                              }
+                              onIndicatorColor={(kind, uid, slot, color) =>
+                                setSubIndicatorColor(sub.id, kind, uid, slot, color)
+                              }
+                              onIndicatorReset={(kind, uid) => resetSubIndicator(sub.id, kind, uid)}
+                              onIndicatorRemove={(kind, uid) =>
+                                removeSubIndicator(sub.id, kind, uid)
+                              }
+                              onIndicatorHidden={(kind, uid, hidden) =>
+                                hideSubIndicator(sub.id, kind, uid, hidden)
+                              }
+                              label={t('chart.subPaneLabel', { n: i + 2 })}
+                              // 订单历史线每个窗口都画；点订单时每个窗口也各自定位过去
+                              trades={closedTrades}
+                              // 持仓（开仓 / 止损 / 止盈）所有窗口都画，也都能拖
+                              positions={positions}
+                              activePositionId={activePosition?.id ?? null}
+                              onSelectPosition={selectPosition}
+                              onSlChange={setSl}
+                              onTpChange={setTp}
+                              riskPnlLabel={riskPnlLabel}
+                              // 待确认单跟着当前选中的窗口走：在副窗按 B/S 就在副窗画票面和价格线
+                              pendingOrder={activePane === sub.id ? pendingView : null}
+                              onPendingSlChange={(price) => setPendingRisk('sl', price)}
+                              onPendingTpChange={(price) => setPendingRisk('tp', price)}
+                              onPendingConfirm={() => {
+                                if (orderDraft) setOrderSide(orderDraft.side)
+                              }}
+                              onPendingCancel={() => setOrderDraft(null)}
+                              focusedTrade={focusedTrade}
+                              focusSeq={focusSeq}
+                              recenterSeq={recenterSeq}
+                              onTimeframeChange={(tf) => setSubTf(sub.id, tf)}
+                              onToggleFollow={() => toggleSubFollow(sub.id)}
+                              onPopout={() =>
+                                togglePopout(sub, t('chart.subPaneLabel', { n: i + 2 }))
+                              }
+                              popped={poppedPanes.includes(sub.id)}
+                              // 画线：每窗独立一份，只有「选中的窗口」响应画线工具
+                              drawings={sub.drawings ?? []}
+                              onDrawingsChange={(list) => setSubDrawings(sub.id, list)}
+                              activeTool={activePane === sub.id ? tool : null}
+                              onClose={() => {
+                                // 收格子时顺手关掉它的弹窗（若有），占位不会悬空
+                                if (poppedPanes.includes(sub.id)) void window.api.popupClose(sub.id)
+                                removeSubChart(sub.id)
+                              }}
+                            />
+                          )}
                         </div>
-                      </React.Fragment>
-                    ))}
+                      ))}
                   </div>
-                </>
-              )}
+                )
+              })()}
             </div>
 
           </div>

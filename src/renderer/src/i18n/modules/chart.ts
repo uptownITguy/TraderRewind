@@ -96,7 +96,12 @@ export const zh = {
   'chart.followOff': '独立',
   'chart.followOnHint': '这个窗口跟随主窗口的时间范围：拖动/缩放会同步到主图，主图动它也跟着动',
   'chart.followOffHint': '这个窗口已与主图脱钩：可以自己缩放/平移，主图怎么动都不影响它',
-  'chart.closeSubPane': '关闭这个窗口'
+  'chart.closeSubPane': '关闭这个窗口',
+  'chart.popoutHint': '弹出为独立窗口：可以拖出主程序、拖到另一块屏幕，与主窗同时看不同周期',
+  'chart.popoutRestoreHint': '这个窗口已在独立窗口显示；点按收回主窗网格',
+  'chart.popoutRestore': '收回主窗',
+  'chart.poppedPlaceholder': '窗口 {n} 已在独立窗口显示',
+  'chart.drawingTools': '画线工具'
 }
 
 export const en: Record<keyof typeof zh, string> = {
@@ -190,5 +195,11 @@ export const en: Record<keyof typeof zh, string> = {
     'This window follows the main window’s time range — panning or zooming here moves the main chart too',
   'chart.followOffHint':
     'Detached from the main chart — zoom and pan freely here; the main chart will not drag it around',
-  'chart.closeSubPane': 'Close this window'
+  'chart.closeSubPane': 'Close this window',
+  'chart.popoutHint':
+    'Pop out into a standalone window — drag it onto another screen and watch different timeframes side by side',
+  'chart.popoutRestoreHint': 'This pane is already showing in a standalone window; click to bring it back',
+  'chart.popoutRestore': 'Restore to grid',
+  'chart.poppedPlaceholder': 'Window {n} is displayed in a standalone window',
+  'chart.drawingTools': 'Drawing tools'
 }
