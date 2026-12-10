@@ -26,7 +26,16 @@ const api = {
   saveSessionState: (id: number, state: any) => ipcRenderer.invoke(IPC.DB_SAVE_SESSION_STATE, id, state),
   completeSession: (id: number) => ipcRenderer.invoke(IPC.DB_COMPLETE_SESSION, id),
   resetSession: (id: number, state: any) => ipcRenderer.invoke(IPC.DB_RESET_SESSION, id, state),
+  /** 「上一个」K 线：按明确清单回滚一段回放（删平仓记录+截图、更新余额/游标、可清完成标记） */
+  rollbackSession: (payload: import('../shared/types/multi-window').RollbackSessionPayload) =>
+    ipcRenderer.invoke(IPC.DB_ROLLBACK_SESSION, payload),
   listCompletedSessions: () => ipcRenderer.invoke(IPC.DB_LIST_COMPLETED_SESSIONS),
+  /** 统计页「进行中回测」：未完成的回测集列表（行结构与 listCompletedSessions 一致） */
+  listActiveSessions: () => ipcRenderer.invoke(IPC.DB_LIST_ACTIVE_SESSIONS),
+
+  // ----- 临时诊断（定位后退 K 线问题，定位后移除）-----
+  /** 把一条回退诊断日志追加到主进程 userData/replay-retreat-diagnostic.log */
+  diagReplay: (scope: string, msg: string) => ipcRenderer.invoke(IPC.DIAG_REPLAY_LOG, scope, msg),
 
   // ----- 数据库: 交易 -----
   appendClosedTrade: (trade: any) => ipcRenderer.invoke(IPC.DB_APPEND_CLOSED_TRADE, trade),
@@ -163,6 +172,8 @@ const api = {
     ipcRenderer.on(IPC.SYNC_STATE_BROADCAST, sub)
     return () => ipcRenderer.removeListener(IPC.SYNC_STATE_BROADCAST, sub)
   },
+  /** F5：弹窗 mount 后主动拉取最近一帧快照（首帧唯一可靠路径） */
+  getSyncState: () => ipcRenderer.invoke(IPC.SYNC_STATE_GET),
 
   // ----- 多窗口：下单意图中继 -----
   /** 弹窗专用：提交下单意图，返回主窗口的执行结果 */
@@ -176,6 +187,78 @@ const api = {
   /** 主窗口专用：回报意图执行结果 */
   replyOrderIntent: (id: number, result: any) => ipcRenderer.send(IPC.ORDER_INTENT_RESULT, id, result),
 
+  // ----- 多窗口：回放指令中继（V25，三段式） -----
+  /** 浮窗专用：提交回放指令，返回主窗口的执行结果 */
+  submitReplayCommand: (cmd: import('@shared/types/multi-window').ReplayCommand) =>
+    ipcRenderer.invoke(IPC.REPLAY_COMMAND_SUBMIT, cmd),
+  /** 主窗口专用：接收浮窗转来的回放指令（id 用于回执） */
+  onReplayCommand: (
+    callback: (id: number, cmd: import('@shared/types/multi-window').ReplayCommand) => void
+  ) => {
+    const sub = (
+      _e: Electron.IpcRendererEvent,
+      id: number,
+      cmd: import('@shared/types/multi-window').ReplayCommand
+    ) => callback(id, cmd)
+    ipcRenderer.on(IPC.REPLAY_COMMAND_EXECUTE, sub)
+    return () => ipcRenderer.removeListener(IPC.REPLAY_COMMAND_EXECUTE, sub)
+  },
+  /** 主窗口专用：回报回放指令执行结果 */
+  replyReplayCommand: (
+    id: number,
+    result: import('@shared/types/multi-window').ReplayCommandResult
+  ) => ipcRenderer.send(IPC.REPLAY_COMMAND_RESULT, id, result),
+
+  // ----- 多窗口：指标操作中继（三段式） -----
+  /** 主窗口专用：把指标增删改发给指定浮窗执行，返回是否成功（上限满为 false） */
+  sendIndicatorCommand: (payload: { paneId: string; kind: 'overlay' | 'sub'; cmd: any }) =>
+    ipcRenderer.invoke(IPC.INDICATOR_COMMAND, payload),
+  /** 浮窗专用：接收主窗口转来的指标操作（id 用于回执） */
+  onIndicatorCommand: (callback: (id: number, payload: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, id: number, payload: any) => callback(id, payload)
+    ipcRenderer.on(IPC.INDICATOR_COMMAND_EXEC, sub)
+    return () => ipcRenderer.removeListener(IPC.INDICATOR_COMMAND_EXEC, sub)
+  },
+  /** 浮窗专用：回报指标操作结果 */
+  replyIndicatorCommand: (id: number, result: { ok: boolean }) =>
+    ipcRenderer.send(IPC.INDICATOR_COMMAND_RESULT, id, result),
+
+  // ----- 多窗口：画线同步开关三段式（浮窗请求 → 主窗执行 → 回执） -----
+  /**
+   * 浮窗专用：请求切换同步。bug7 B3 废弃 bug5 D4，不再随请求带画线快照：
+   * 开关切换不回溯改变任何已有线的归属，私有线永不并入共享池。
+   */
+  requestSyncToggle: (payload: { paneId: string }) =>
+    ipcRenderer.invoke(IPC.SYNC_TOGGLE_REQUEST, payload),
+  /** 主窗口专用：接收浮窗转来的切换请求（id 用于回执） */
+  onSyncToggleExecute: (callback: (id: number, payload: { paneId: string }) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, id: number, payload: { paneId: string }) =>
+      callback(id, payload)
+    ipcRenderer.on(IPC.SYNC_TOGGLE_EXECUTE, sub)
+    return () => ipcRenderer.removeListener(IPC.SYNC_TOGGLE_EXECUTE, sub)
+  },
+  /** 主窗口专用：回报切换结果 */
+  replySyncToggle: (id: number, result: { ok: boolean }) =>
+    ipcRenderer.send(IPC.SYNC_TOGGLE_RESULT, id, result),
+
+  // ----- 显示器变化通知（工具栏响应式缩放） -----
+  /** 任意窗：接收本窗所在显示器的尺寸/缩放变化，重算工具栏比例 */
+  onDisplayMetricsChanged: (
+    callback: (metrics: import('@shared/types/multi-window').DisplayMetrics) => void
+  ) => {
+    const sub = (
+      _e: Electron.IpcRendererEvent,
+      metrics: import('@shared/types/multi-window').DisplayMetrics
+    ) => callback(metrics)
+    ipcRenderer.on(IPC.DISPLAY_METRICS_CHANGED, sub)
+    return () => ipcRenderer.removeListener(IPC.DISPLAY_METRICS_CHANGED, sub)
+  },
+  /** 任意窗：主动拉取本窗所在显示器度量（首帧可靠路径） */
+  getDisplayMetrics: () =>
+    ipcRenderer.invoke(IPC.DISPLAY_METRICS_GET) as Promise<
+      import('@shared/types/multi-window').DisplayMetrics | null
+    >,
+
   // ----- 多窗口：弹窗格子状态回写 -----
   /** 弹窗专用：把本地格子状态推回主窗口（周期/指标/画线） */
   pushPaneState: (paneId: string, state: any) => ipcRenderer.send(IPC.SYNC_PANE_STATE, paneId, state),
@@ -184,6 +267,54 @@ const api = {
     const sub = (_e: Electron.IpcRendererEvent, paneId: string, state: any) => callback(paneId, state)
     ipcRenderer.on(IPC.SYNC_PANE_STATE, sub)
     return () => ipcRenderer.removeListener(IPC.SYNC_PANE_STATE, sub)
+  },
+
+  // ----- 多窗口：画线增量同步 -----
+  /** 发布画线补丁（主窗/弹窗通用）；主进程转发并广播 */
+  publishDrawingsPatch: (patch: any) => ipcRenderer.invoke(IPC.DRAWINGS_PATCH, patch),
+  /** 订阅画线补丁广播（主窗/弹窗通用）；按 patch.sourcePaneId 自行防回环 */
+  onDrawingsPatch: (callback: (patch: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, patch: any) => callback(patch)
+    ipcRenderer.on(IPC.DRAWINGS_PATCH_BROADCAST, sub)
+    return () => ipcRenderer.removeListener(IPC.DRAWINGS_PATCH_BROADCAST, sub)
+  },
+  /** 按版本号取画线全量（新窗口/版本落后时用） */
+  getDrawings: () => ipcRenderer.invoke(IPC.DRAWINGS_GET),
+
+  // ----- 多窗口：画线工具全局武装态 -----
+  /** 浮窗专用：点工具/落笔结束后上报主窗，主窗更新全局状态并经快照下发 */
+  reportDrawingTool: (tool: string | null) => ipcRenderer.send(IPC.DRAWING_TOOL_REPORT, tool),
+  /** 主窗专用：接收浮窗上报的工具变化 */
+  onDrawingToolReport: (callback: (tool: string | null) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, tool: string | null) => callback(tool)
+    ipcRenderer.on(IPC.DRAWING_TOOL_REPORT, sub)
+    return () => ipcRenderer.removeListener(IPC.DRAWING_TOOL_REPORT, sub)
+  },
+
+  // ----- 多窗口：焦点窗上报（焦点即画线广播源） -----
+  /** 任意窗 → 主进程：上报本窗取得焦点 */
+  reportFocus: (paneId: string) => ipcRenderer.send(IPC.FOCUS_PANE_REPORT, paneId),
+  /** 主进程 → 所有窗：当前焦点窗变化 */
+  onFocusPane: (callback: (state: { focusedPaneId: string | null; windowCount: number }) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, state: { focusedPaneId: string | null; windowCount: number }) => callback(state)
+    ipcRenderer.on(IPC.FOCUS_PANE_BROADCAST, sub)
+    return () => ipcRenderer.removeListener(IPC.FOCUS_PANE_BROADCAST, sub)
+  },
+
+  // ----- 原生标题栏主题跟随 -----
+  /** 主题变化后同步原生标题栏/弹窗底色（主进程会广播给所有窗口） */
+  updateNativeTheme: (theme: any) => ipcRenderer.send(IPC.THEME_UPDATE, theme),
+  /** 主进程 → 各窗：主题更新通知 */
+  onNativeTheme: (callback: (theme: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, theme: any) => callback(theme)
+    ipcRenderer.on(IPC.THEME_UPDATE, sub)
+    return () => ipcRenderer.removeListener(IPC.THEME_UPDATE, sub)
+  },
+  /** 主进程 → 浮窗：主窗写盘成功后的最新图表主题（浮窗据此换 K 线 + UI 配色） */
+  onChartThemeBroadcast: (callback: (theme: any) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, theme: any) => callback(theme)
+    ipcRenderer.on(IPC.CHART_THEME_BROADCAST, sub)
+    return () => ipcRenderer.removeListener(IPC.CHART_THEME_BROADCAST, sub)
   },
 
   /** 主窗口专用：弹窗生命周期事件（开/关/几何） */

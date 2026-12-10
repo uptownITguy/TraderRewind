@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import {
-  BookOpen,
+  BarChart3,
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
@@ -84,14 +84,26 @@ const MIN_LIST_W = 280
 const MAX_LIST_W = 620
 
 /**
+ * bug14⑤：统计页子页签（已完成回测 / 进行中回测），一套页面两种数据源。
+ * 记忆在 localStorage，下次进页接着上次的页签。
+ */
+type StatsMode = 'completed' | 'active'
+const STATS_TAB_KEY = 'tr:statsTab'
+function loadStatsMode(): StatsMode {
+  return localStorage.getItem(STATS_TAB_KEY) === 'active' ? 'active' : 'completed'
+}
+
+/**
  * 切到 K 线图再回来时，得站在「原来那一集、原来那一笔」上。
  *
  * 面板是按 activePane 条件渲染的，去训练页就等于把 JournalPane 卸载掉，
  * useState 全丢。所以把「看到哪了」放在模块作用域里带过去 —— 只活在这次运行里，
- * 不落盘：下次启动重新从头看是合理的。
+ * 不落盘：下次启动重新从头看是合理的。两个子页签分开记，互不干扰。
  */
-let lastSelectedId: number | null = null
-let lastTradeId: string | null = null
+const lastSeen: Record<StatsMode, { sessionId: number | null; tradeId: string | null }> = {
+  completed: { sessionId: null, tradeId: null },
+  active: { sessionId: null, tradeId: null }
+}
 
 export function JournalPane(): React.JSX.Element {
   const { t, locale } = useT()
@@ -101,13 +113,17 @@ export function JournalPane(): React.JSX.Element {
   const executionCost = useTrainingStore((s) => s.executionCost)
   const [rows, setRows] = useState<CompletedRow[]>([])
   const [loading, setLoading] = useState(true)
-  const [selectedId, setSelectedId] = useState<number | null>(lastSelectedId)
+  /** 当前子页签：已完成回测 / 进行中回测（bug14⑤） */
+  const [mode, setMode] = useState<StatsMode>(loadStatsMode)
+  const [selectedId, setSelectedId] = useState<number | null>(() => lastSeen[mode].sessionId)
   const [trades, setTrades] = useState<ClosedTrade[]>([])
   const [tradeLoading, setTradeLoading] = useState(false)
   /** 正在编辑思路 / 标签的那一笔（null = 没开编辑框） */
   const [editing, setEditing] = useState<ClosedTrade | null>(null)
   /** 刚从图表跳回来的那一笔，表格里留个高亮，方便接着往下看 */
-  const highlightId = lastTradeId
+  const highlightId = lastSeen[mode].tradeId
+  /** 当前正打开训练的会话 id（进行中页签里给「当前打开」标记） */
+  const activeSessionId = useTrainingStore((s) => s.activeSession?.id ?? null)
 
   // 左侧列表是否显示（记住状态，和训练页的会话列表一个套路）
   const [listOpen, setListOpen] = useState<boolean>(
@@ -163,7 +179,11 @@ export function JournalPane(): React.JSX.Element {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const list = (await window.api.listCompletedSessions()) as CompletedRow[]
+      // bug14⑤：同一套页面，数据源按子页签分流（行结构完全一致）
+      const list =
+        mode === 'completed'
+          ? ((await window.api.listCompletedSessions()) as CompletedRow[])
+          : ((await window.api.listActiveSessions()) as CompletedRow[])
       setRows(list)
       setSelectedId((prev) => {
         if (prev != null && list.some((r) => r.id === prev)) return prev
@@ -174,16 +194,49 @@ export function JournalPane(): React.JSX.Element {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [mode])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  // 记住「看的是哪一集」，切到图表再回来能接着看
+  /**
+   * 进行中页签的实时刷新：训练 store 一有变化（平仓落库、后退回滚余额）
+   * 就节流重拉列表与当前明细。DB 是唯一真源，500ms 节流顶住回放期间的高频
+   * store 更新（每 150ms 一次游标推进），不叠加排队，最多 2 次/秒。
+   */
   useEffect(() => {
-    lastSelectedId = selectedId
-  }, [selectedId])
+    if (mode !== 'active') return
+    let timer: number | null = null
+    const unsub = useTrainingStore.subscribe(() => {
+      if (timer != null) return
+      timer = window.setTimeout(() => {
+        timer = null
+        void load()
+      }, 500)
+    })
+    return () => {
+      unsub()
+      if (timer != null) window.clearTimeout(timer)
+    }
+  }, [mode, load])
+
+  // 记住「看的是哪一集」，切到图表再回来能接着看（按子页签分开记）
+  useEffect(() => {
+    lastSeen[mode].sessionId = selectedId
+  }, [selectedId, mode])
+
+  // 页签选择也记下来，下次进页接着上次的
+  useEffect(() => {
+    localStorage.setItem(STATS_TAB_KEY, mode)
+  }, [mode])
+
+  /** 切子页签：带着上次在该页签看到的那一集过去 */
+  const switchMode = (m: StatsMode): void => {
+    if (m === mode) return
+    setMode(m)
+    setSelectedId(lastSeen[m].sessionId)
+  }
 
   /**
    * 从图表回来时，把刚才那一笔滚到视野中间。
@@ -239,7 +292,7 @@ export function JournalPane(): React.JSX.Element {
     if (useTrainingStore.getState().activeSession?.id !== selectedId) return
     useTrainingStore.getState().focusTrade(trade)
     // 记下这一笔：回来时表格里高亮它，接着往下看不用重新找
-    lastTradeId = trade.id
+    lastSeen[mode].tradeId = trade.id
     // 告诉训练页「你是从日志点进来的」，那边会挂一个高亮的返回按钮
     useAppStore.getState().setJournalReturn(true)
     useAppStore.getState().setActivePane('training')
@@ -382,7 +435,7 @@ export function JournalPane(): React.JSX.Element {
         style={{ width: listW }}
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
-          <BookOpen size={14} className="text-[var(--text-muted)]" />
+          <BarChart3 size={14} className="text-[var(--text-muted)]" />
           <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
             {t('journal.title')}
           </span>
@@ -405,14 +458,53 @@ export function JournalPane(): React.JSX.Element {
           </button>
         </div>
 
+        {/* 子页签：已完成回测 / 进行中回测（bug14⑤，一套页面两种数据源） */}
+        <div className="flex shrink-0 gap-1 border-b border-[var(--border-subtle)] px-3 py-1.5">
+          <button
+            onClick={() => switchMode('completed')}
+            className={clsx(
+              'rounded px-2 py-1 text-[12px] transition-colors',
+              mode === 'completed'
+                ? 'bg-[var(--c-accent-tint)] font-medium text-[var(--c-accent)]'
+                : 'text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
+            )}
+          >
+            {t('journal.tabCompleted')}
+          </button>
+          <button
+            onClick={() => switchMode('active')}
+            className={clsx(
+              'rounded px-2 py-1 text-[12px] transition-colors',
+              mode === 'active'
+                ? 'bg-[var(--c-accent-tint)] font-medium text-[var(--c-accent)]'
+                : 'text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
+            )}
+          >
+            {t('journal.tabActive')}
+          </button>
+        </div>
+
         <div className="min-h-0 flex-1 overflow-y-auto">
           {rows.length === 0 && !loading && (
             <div className="px-4 py-10 text-center">
               <CheckCircle2 size={28} className="mx-auto mb-2 text-[var(--text-faint)] opacity-40" />
-              <p className="text-[13px] text-[var(--text-muted)]">{t('journal.empty.title')}</p>
-              <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-faint)]">
-                {t('journal.empty.desc')}
-              </p>
+              {mode === 'completed' ? (
+                <>
+                  <p className="text-[13px] text-[var(--text-muted)]">{t('journal.empty.title')}</p>
+                  <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-faint)]">
+                    {t('journal.empty.desc')}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-[13px] text-[var(--text-muted)]">
+                    {t('journal.emptyActive.title')}
+                  </p>
+                  <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-faint)]">
+                    {t('journal.emptyActive.desc')}
+                  </p>
+                </>
+              )}
             </div>
           )}
 
@@ -467,6 +559,7 @@ export function JournalPane(): React.JSX.Element {
                 {/* 第 1 行：训练集名称（太长就省略，hover 看全称）+ 时区 */}
                 <div className="flex w-full items-center gap-1.5">
                   <span
+                    title={title}
                     className={clsx(
                       'min-w-0 flex-1 truncate text-[13.5px] font-medium',
                       active ? 'text-[var(--c-accent)]' : 'text-[var(--text-primary)]'
@@ -474,6 +567,11 @@ export function JournalPane(): React.JSX.Element {
                   >
                     {title}
                   </span>
+                  {mode === 'active' && r.id === activeSessionId && (
+                    <span className="shrink-0 rounded bg-[var(--c-accent-tint)] px-1 py-[1px] text-[10px] text-[var(--c-accent)]">
+                      {t('journal.currentlyOpen')}
+                    </span>
+                  )}
                   <span
                     className="shrink-0 rounded bg-[var(--surface-3)] px-1 py-[1px] font-mono text-[10px] text-[var(--text-faint)]"
                     title={t('journal.tzHint')}
@@ -484,13 +582,22 @@ export function JournalPane(): React.JSX.Element {
 
                 {/* 第 2 行：时间区间（名字里已含区间时不重复）+ 用时 + 完成时间 */}
                 <div className="flex w-full items-center gap-2 font-mono text-[11px] text-[var(--text-faint)]">
-                  {!nameHasRange && <span className="min-w-0 truncate">{rangeText}</span>}
+                  {!nameHasRange && <span className="min-w-0 truncate" title={rangeText}>{rangeText}</span>}
                   <span className="ml-auto flex shrink-0 items-center gap-1.5">
                     <span>
                       {t('journal.spent', { time: formatSpentTime(r.train_seconds, locale) })}
                     </span>
                     <span className="text-[var(--text-faint)] opacity-50">·</span>
-                    <span>{t('journal.completedAt', { time: fmtDateTime(r.completed_at, timezone) })}</span>
+                    {mode === 'active' ? (
+                      <span className="flex items-center gap-1 text-[var(--c-accent)]">
+                        <Loader2 size={10} className="animate-spin" />
+                        {t('journal.inProgress')}
+                      </span>
+                    ) : (
+                      <span>
+                        {t('journal.completedAt', { time: fmtDateTime(r.completed_at, timezone) })}
+                      </span>
+                    )}
                   </span>
                 </div>
 
@@ -569,7 +676,7 @@ export function JournalPane(): React.JSX.Element {
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <h2
-                    className="min-w-0 truncate text-[16px] font-semibold text-[var(--text-primary)]"
+                    className="min-w-0 break-all text-[16px] font-semibold text-[var(--text-primary)]"
                     title={selected.name ?? undefined}
                   >
                     {(selected.name ?? '').trim() ||
@@ -580,10 +687,17 @@ export function JournalPane(): React.JSX.Element {
                     {selected.dataset_symbol ?? t('common.unknownSymbol')} ·{' '}
                     {selected.display_timeframe ?? 'M1'}
                   </span>
-                  <span className="flex shrink-0 items-center gap-1 rounded bg-[var(--c-pos-tint)] px-1.5 py-[1px] text-[10.5px] text-[var(--c-pos)]">
-                    <CheckCircle2 size={10} />
-                    {t('journal.done')}
-                  </span>
+                  {mode === 'active' ? (
+                    <span className="flex shrink-0 items-center gap-1 rounded bg-[var(--c-accent-tint)] px-1.5 py-[1px] text-[10.5px] text-[var(--c-accent)]">
+                      <Loader2 size={10} className="animate-spin" />
+                      {t('journal.inProgress')}
+                    </span>
+                  ) : (
+                    <span className="flex shrink-0 items-center gap-1 rounded bg-[var(--c-pos-tint)] px-1.5 py-[1px] text-[10.5px] text-[var(--c-pos)]">
+                      <CheckCircle2 size={10} />
+                      {t('journal.done')}
+                    </span>
+                  )}
                 </div>
                 <p className="mt-1 text-[12px] text-[var(--text-muted)]">
                   {fmtDate(selected.start_time, selected.tz ?? timezone)} ~{' '}

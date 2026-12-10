@@ -485,6 +485,73 @@ export function makeInstance(id: IndicatorId, params?: Record<string, number> | 
   return { uid: createInstanceUid(), id, params: params ?? resolveParams(id) }
 }
 
+// ------------------------------------------------------------
+// 指标实例的增删改操作（主图 / 分屏副图 / 浮窗共用）
+//
+// 纯函数：只变换传入的 list，返回新数组；不碰模块级变量、不读 store、
+// 不写 localStorage。各窗传自己的 list，因此天然互不影响。
+// 共享的是「怎么改一条指标」的算法，不是「改哪份数据 / 存到哪里」。
+// ------------------------------------------------------------
+
+export type IndicatorOp =
+  | { op: 'add'; id: IndicatorId }
+  | { op: 'remove'; uid: string }
+  | { op: 'params'; uid: string; key: string; value: number }
+  | { op: 'color'; uid: string; slot: string; color: string }
+  | { op: 'reset'; uid: string }
+  | { op: 'hidden'; uid: string; hidden: boolean }
+
+/**
+ * 对一份指标 list 施加一次操作，返回新 list 与是否成功。
+ * ok:false 只发生在 sub 类指标已达 MAX_SUB_PANES 上限时（不改动原 list）。
+ */
+export function applyIndicatorOp(
+  list: IndicatorInstance[],
+  cmd: IndicatorOp,
+  kind: IndicatorKind
+): { list: IndicatorInstance[]; ok: boolean } {
+  switch (cmd.op) {
+    case 'add':
+      if (kind === 'sub' && list.length >= MAX_SUB_PANES) return { list, ok: false }
+      return { list: [...list, makeInstance(cmd.id)], ok: true }
+    case 'remove':
+      return { list: list.filter((x) => x.uid !== cmd.uid), ok: true }
+    case 'params':
+      return {
+        list: list.map((x) =>
+          x.uid === cmd.uid ? { ...x, params: { ...x.params, [cmd.key]: cmd.value } } : x
+        ),
+        ok: true
+      }
+    case 'color':
+      return {
+        list: list.map((x) =>
+          x.uid === cmd.uid ? { ...x, colors: { ...(x.colors ?? {}), [cmd.slot]: cmd.color } } : x
+        ),
+        ok: true
+      }
+    case 'reset':
+      // 参数按 id 取默认，colors 整体清掉（不是逐 slot 还原）
+      return {
+        list: list.map((x) =>
+          x.uid === cmd.uid ? { ...x, params: resolveParams(x.id), colors: undefined } : x
+        ),
+        ok: true
+      }
+    case 'hidden':
+      return {
+        list: list.map((x) => {
+          if (x.uid !== cmd.uid) return x
+          if (cmd.hidden) return { ...x, hidden: true }
+          const next = { ...x }
+          delete next.hidden // 删除字段而非置 false，隐藏实例仍留在 list 里
+          return next
+        }),
+        ok: true
+      }
+  }
+}
+
 /** 指标在菜单 / 图例里的原始名字（不带参数） */
 export function indicatorLabel(id: IndicatorId): string {
   return findDef(id).label

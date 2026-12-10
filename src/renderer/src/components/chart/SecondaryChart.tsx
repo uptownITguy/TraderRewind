@@ -37,7 +37,9 @@ import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
   BASE_TIMEFRAMES,
   aggregateBars,
+  closedRevealCut,
   indexAtTime,
+  isPeriodLarger,
   timeframeCode,
   timeframeName,
   timeframeSeconds
@@ -57,11 +59,21 @@ import { useChartThemeStore } from '../../stores/chart-theme-store'
 import { useTimezoneStore } from '../../stores/timezone-store'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import { useT, translateLabel } from '../../i18n'
-import type { ChartMapping } from './drawings'
 import { DrawingBridge } from './drawing-bridge'
+import { HANDLE_SCALE_NORMAL } from './chart-scale-options'
+import {
+  TIME_AXIS_HIT_BAND_PX,
+  PRICE_AXIS_STUB_PX,
+  computeTimeAxisResetSpan
+} from './chart-axis-reset'
+import { AutoScaleButton } from './AutoScaleButton'
+import { followPriceOnReveal } from '../../hooks/usePriceAxisZoom'
+import { useDrawingProperties } from './drawing-properties/useDrawingProperties'
+import { normalizeInterval } from './drawing-properties/visibility-meta'
 import type { DrawingKind } from 'lightweight-charts-drawing'
 import type { SavedDrawing } from '../../stores/training-store'
 import { drawTrades, focusLogicalRange } from './trade-lines'
+import { buildTradeMapping } from './trade-mapping'
 import {
   ENTRY_BUY_COLOR,
   ENTRY_SELL_COLOR,
@@ -73,6 +85,7 @@ import {
 } from './position-lines'
 import { PendingTicket, type PendingOrderView } from './pending-ticket'
 import { IndicatorLegend, type IndicatorRow } from './IndicatorLegend'
+import { usePriceAxisZoom } from '../../hooks/usePriceAxisZoom'
 
 interface Props {
   /** 1 分钟原始 K 线（本会话全量） */
@@ -81,6 +94,11 @@ interface Props {
   revealTime: number
   /** 这个窗口要显示的周期 */
   timeframe: string
+  /**
+   * V4：当前回放步长周期（焦点窗周期），null=主图整根口径（消费方回退为 mainTimeframe）。
+   * 本窗周期 T > stepTf 时最后一根是进行中；T <= stepTf 时只画已收盘。
+   */
+  stepTf?: string | null
   digits: number
   symbol: string
   /** 主图实例：用来双向同步时间范围 */
@@ -101,6 +119,13 @@ interface Props {
    * 关：这个窗口脱钩，主图怎么动都不碰它，它自己也能随便缩放/平移。
    */
   follow: boolean
+  /**
+   * 「跟随最新 K 线」开关，与 follow 完全解耦。
+   * 给没有主图实例可跟随的窗口用（浮窗）：开启后，只要本窗视野还贴着最新一根，
+   * 回放推进新根到达时就按新增根数平移；用户已经翻到历史区则一步不动。
+   * 只改本窗视野，不广播、不跨窗同步，遵守「各窗缩放互不影响」。
+   */
+  autoAnchorLatest?: boolean
   /** 本窗口的主图叠加指标（每个窗口各一份，互不影响） */
   overlays: IndicatorInstance[]
   /** 本窗口的副图指标（每个实例独占一块 pane） */
@@ -142,10 +167,19 @@ interface Props {
   /** 定位序号：同一笔被反复点选时用它强制重新定位 */
   focusSeq: number
   /**
+   * V26.2：下单完成序号。变化时无条件强制解锁横向缩放——
+   * 拖风险线期间若 mouseup 恢复链路丢掉，下单完成这个确定节点保证解开。
+   */
+  orderSubmitSeq?: number
+  /**
    * 「归位」信号：主窗口按空格 / 点归位时 +1。
    * 只有收到信号的那个副窗把视野拉回最新一根 —— 播放过程中绝不自己动。
    */
   recenterSeq: number
+  /** V25：本格 id（浮窗传自己的 paneId）；配合 recenterPaneId 做定向归位 */
+  paneId?: string
+  /** V25：本次归位目标格；不传时只按 active 判定（浮窗用本地序号，不读主窗快照） */
+  recenterPaneId?: string
   onTimeframeChange: (tf: string) => void
   /** 点抬头那个「跟随 / 独立」按钮 */
   onToggleFollow: () => void
@@ -154,6 +188,11 @@ interface Props {
    * 弹出后主窗对应格子显示占位，内容由弹窗接手。
    */
   onPopout?: (() => void) | null
+  /**
+   * F6：按住抬头拖拽拖出浮窗。参数为松手时的屏幕坐标（已扣掉指针相对抬头的偏移），
+   * 不传则不支持拖拽。右上角按钮仍走 onPopout（默认位置）。
+   */
+  onDragPopout?: ((bounds: { x: number; y: number; width: number; height: number }) => void) | null
   /** 这个格子当前是不是已经弹成独立窗口（按钮高亮用） */
   popped?: boolean
   /** 本窗口的画线（TradingView 式绘图，每窗独立一份） */
@@ -162,7 +201,20 @@ interface Props {
   onDrawingsChange?: ((list: SavedDrawing[]) => void) | null
   /** 当前武装的画线工具：只有「选中的那个窗口」响应 */
   activeTool?: DrawingKind | null
-  onClose: () => void
+  /** 一次性工具落笔结束后回调宿主撤下武装态（与主图一致） */
+  onToolChange?: ((tool: DrawingKind | null) => void) | null
+  /** 抬头右侧关闭；不传就不显示（浮窗只用系统 X） */
+  onClose?: () => void
+  /** 抬头扩展位：浮窗放本地指标按钮；主窗内副图不传 */
+  headerExtra?: React.ReactNode
+  /** 抬头形态：popup 用 36px 标题栏（含系统按钮占位），embedded 保持 22px 拖出条 */
+  chromeMode?: 'popup' | 'embedded'
+  /**
+   * 浮窗抬头左扩量（=左侧工具栏列宽，按 scale 推导）。
+   * 仅 popup 传入：抬头向左覆盖工具栏让出的顶部 36px，视觉上成为横跨全宽的标题栏；
+   * embedded 不传，主窗内副图 22px 抬头与拖出手势保持原样。
+   */
+  headerInsetLeft?: number
 }
 
 type Range = { from: number; to: number }
@@ -231,6 +283,28 @@ function followPad(span: number): number {
   return Math.max(2, Math.min(30, Math.round(span * 0.1), Math.max(2, Math.floor(span) - 2)))
 }
 
+/**
+ * 与主图同款的价格轴指纹：取面板顶端和下方 1000px 的价格，两点定一条线性换算。
+ * 比单点采样敏感得多（价格轴缩放/自动缩放 settling 都能捕捉到），
+ * 成交连线的 y 全靠它对齐。空数据时返回空串占位。
+ */
+function priceScaleSignature(series: ISeriesApi<'Candlestick'>): string {
+  const top = series.coordinateToPrice(0)
+  const bottom = series.coordinateToPrice(1000)
+  if (top == null || bottom == null) return ''
+  return `${top}|${bottom}`
+}
+
+/** K 线 pane 相对宿主容器的上下边界（指标 pane 不画成交连线） */
+function mainPaneRange(chart: IChartApi, hostRect: DOMRect): { top: number; bottom: number } {
+  const el = chart.panes()[0]?.getHTMLElement()
+  if (el) {
+    const r = el.getBoundingClientRect()
+    if (r.height > 0) return { top: r.top - hostRect.top, bottom: r.bottom - hostRect.top }
+  }
+  return { top: 0, bottom: hostRect.height }
+}
+
 /** 把视野落到「最新一根 + 右侧留白」，保持原来的根数（夹在合理范围内） */
 function latestLogicalRange(lastIndex: number, span: number, pad: number): Range {
   const n = Math.max(1, Math.min(2000, Math.round(span)))
@@ -242,6 +316,7 @@ export function SecondaryChart({
   rawBars,
   revealTime,
   timeframe,
+  stepTf = null,
   digits,
   symbol,
   mainChart,
@@ -249,6 +324,7 @@ export function SecondaryChart({
   active,
   playing,
   follow,
+  autoAnchorLatest = false,
   label,
   trades,
   positions,
@@ -271,15 +347,23 @@ export function SecondaryChart({
   onPendingCancel,
   focusedTrade,
   focusSeq,
+  orderSubmitSeq,
   recenterSeq,
+  paneId,
+  recenterPaneId,
   onTimeframeChange,
   onToggleFollow,
   onPopout = null,
+  onDragPopout = null,
   popped = false,
   drawings = [],
   onDrawingsChange = null,
   activeTool = null,
-  onClose
+  onToolChange = null,
+  onClose,
+  headerExtra = null,
+  chromeMode = 'embedded',
+  headerInsetLeft = 0
 }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const theme = useChartThemeStore((s) => s.theme ?? DEFAULT_CHART_THEME)
@@ -291,10 +375,43 @@ export function SecondaryChart({
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   /** 画线桥：TradingView 式绘图引擎（与主图同一套桥） */
   const bridgeRef = useRef<DrawingBridge | null>(null)
+  // 建桥 effect 不依赖 locale（加依赖会重建整张图）；用 ref 让闭包读到当前语言
+  const localeRef = useRef(locale)
+  localeRef.current = locale
+  // 画线属性框（三端共用同一 hook，与主图行为一致）
+  const { onDblClickDrawing, dialogNode } = useDrawingProperties({ bridgeRef, timeframe })
+  /** A1：副窗/浮窗补齐就地改字（与主图一致） */
+  const [textEdit, setTextEdit] = useState<{ id: string; x: number; y: number; initial: string } | null>(null)
+  const textEditCancelRef = useRef(false)
+  /** A1：就地改字提交/取消（与主图同一语义） */
+  const commitTextEdit = useCallback(
+    (value: string) => {
+      const edit = textEdit
+      if (!edit) return
+      setTextEdit(null)
+      if (textEditCancelRef.current) {
+        textEditCancelRef.current = false
+        return
+      }
+      const label = value.trim()
+      if (label === edit.initial) return
+      const bridge = bridgeRef.current
+      if (!bridge) return
+      if (label) bridge.updateText(edit.id, label)
+      else bridge.remove(edit.id)
+    },
+    [textEdit]
+  )
+  const cancelTextEdit = useCallback(() => {
+    textEditCancelRef.current = true
+    setTextEdit(null)
+  }, [])
   const drawingsRef = useRef<SavedDrawing[]>(drawings)
   const toolRef = useRef<DrawingKind | null>(activeTool)
   const onDrawingsChangeRef = useRef(onDrawingsChange)
   onDrawingsChangeRef.current = onDrawingsChange
+  const onToolChangeRef = useRef(onToolChange)
+  onToolChangeRef.current = onToolChange
   /**
    * 建图后放进 state：IndicatorLegend 需要 IChartApi 实例来订阅十字线、量 pane 高度。
    * 只放 ref 的话建图不会触发重渲染，图例要等下一次别的状态变化才挂得上来。
@@ -316,8 +433,22 @@ export function SecondaryChart({
     startY: number
     moved: boolean
   } | null>(null)
+  /**
+   * 与主图同一套右轴滚轮缩放：只改本窗自己的价格轴，不碰时间轴，
+   * 也不往主图/其它副窗广播 —— 各窗缩放互不影响（只同步「逻辑」，不同步「状态」）。
+   */
+  usePriceAxisZoom({
+    containerRef: hostRef,
+    chartRef,
+    seriesRef,
+    shouldIgnore: () => posDragRef.current !== null
+  })
   /** 自由拖开仓线时，第一次确定的方向锁死，避免 1px 抖动先建一条极窄止盈 */
   const riskKindRef = useRef<'sl' | 'tp' | null>(null)
+  /** V25：拖线锁死恢复函数（每个图表实例一份），供切周期 effect 兜底调用 */
+  const restoreInteractionRef = useRef<(() => void) | null>(null)
+  /** V26/Q2：拖线横向锁 owner（组件级，effect 重建不丢锁） */
+  const scrollLockedByDragRef = useRef(false)
   /** 待确认单快照 + 价格线；只在当前选中的副窗里存在 */
   const pendingRef = useRef<PendingOrderView | null>(pendingOrder ?? null)
   pendingRef.current = pendingOrder ?? null
@@ -348,6 +479,9 @@ export function SecondaryChart({
   /** 当前是不是在跟随主图（进 ref，免得数据 effect / 订阅回调因为开关变化重跑） */
   const followRef = useRef(follow)
   followRef.current = follow
+  /** 浮窗专用：跟随最新 K 线，与 follow 解耦（没有主图实例可跟） */
+  const autoAnchorRef = useRef(autoAnchorLatest)
+  autoAnchorRef.current = autoAnchorLatest
   /** 当前选中的窗口 / 是否正在播放：副窗自己驱动播放时，主图 ↔ 副窗互不同步 */
   const activeRef = useRef(active)
   activeRef.current = active
@@ -375,21 +509,105 @@ export function SecondaryChart({
 
   const [menuOpen, setMenuOpen] = useState(false)
 
+  // ----- F6：抬头拖拽拖出浮窗 -----
+  const DRAG_THRESHOLD = 6
+  type DragOrigin = { dx: number; dy: number; w: number; h: number; startX: number; startY: number; moved: boolean }
+  const dragOriginRef = useRef<DragOrigin | null>(null)
+  const [dragPreview, setDragPreview] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
+
+  const onDragPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!onDragPopout || popped || e.button !== 0) return
+      const host = e.currentTarget.closest('[data-subchart-root]') as HTMLElement | null
+      const rect = (host ?? e.currentTarget).getBoundingClientRect()
+      // 记录指针相对窗口左上角的偏移（C3：避免落点跳到指针右下方）
+      dragOriginRef.current = {
+        dx: e.clientX - rect.left,
+        dy: e.clientY - rect.top,
+        w: Math.max(360, Math.round(rect.width)),
+        h: Math.max(280, Math.round(rect.height)),
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false
+      }
+      e.currentTarget.setPointerCapture(e.pointerId)
+    },
+    [onDragPopout, popped]
+  )
+
+  const onDragPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const o = dragOriginRef.current
+    if (!o) return
+    // 阈值判定：未超过 6px 不进入拖拽态，避免单击抬头误弹窗
+    if (!o.moved) {
+      if (Math.abs(e.clientX - o.startX) < DRAG_THRESHOLD && Math.abs(e.clientY - o.startY) < DRAG_THRESHOLD) return
+      o.moved = true
+      // 拖出浮窗优先于画线：撤下武装并取消未完成的落笔，
+      // 否则画线库会把这次手势当成一次落笔，拖出后图上莫名多一条线。
+      if (toolRef.current !== null) {
+        bridgeRef.current?.cancelPending()
+        toolRef.current = null
+        onToolChangeRef.current?.(null)
+      }
+    }
+    setDragPreview({ x: e.clientX - o.dx, y: e.clientY - o.dy, w: o.w, h: o.h })
+  }, [])
+
+  const finishDrag = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, cancel: boolean) => {
+      const o = dragOriginRef.current
+      if (!o) return
+      dragOriginRef.current = null
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
+      const preview = dragPreview
+      setDragPreview(null)
+      // 未越过阈值（单击）或取消时不弹窗
+      if (cancel || !o.moved || !preview) return
+      onDragPopout?.({ x: preview.x, y: preview.y, width: preview.w, height: preview.h })
+    },
+    [dragPreview, onDragPopout]
+  )
+
+  // Esc 取消拖拽
+  useEffect(() => {
+    if (!dragPreview) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        dragOriginRef.current = null
+        setDragPreview(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [dragPreview])
+
   /**
-   * 副周期数据：先二分找到「已揭示」的最后一根原始 K 线，再聚合。
+   * 副周期数据：先二分找到「已揭示」的最后一根原始 K 线，再聚合（V4 按周期层级分流）。
    *
    * 不能直接聚合全量再截断 —— 聚合出来的最后一根会把游标之后的原始 K 线
-   * 也算进 high/low/close，等于提前泄露了收盘价。只喂已揭示的部分，
-   * 那根「进行中」的 K 线自然就是当前进度该有的样子。
+   * 也算进 high/low/close，等于提前泄露了收盘价。只喂已揭示的部分。
+   *
+   * V4：本窗周期 T > stepTf S 时，最后一根是"进行中"（原逻辑）；
+   * T <= S 时先过 closedRevealCut 闸门，只画已收盘 K 线（浮窗每步一根收盘）。
+   * 指标 / series / 成交映射全吃这个 bars，自动跟随同一口径。
    */
   const bars = useMemo(() => {
     if (rawBars.length === 0) return []
     if (!revealTime) return aggregateBars(rawBars, timeframe)
-    const cut = indexAtTime(rawBars, revealTime)
-    const end = rawBars[cut] && rawBars[cut].time <= revealTime ? cut + 1 : 0
-    if (end <= 0) return []
-    return aggregateBars(rawBars.slice(0, end), timeframe)
-  }, [rawBars, timeframe, revealTime])
+    if (isPeriodLarger(timeframe, stepTf)) {
+      // T > S：原逻辑，最后一根是进行中
+      const cut = indexAtTime(rawBars, revealTime)
+      const end = rawBars[cut] && rawBars[cut].time <= revealTime ? cut + 1 : 0
+      if (end <= 0) return []
+      return aggregateBars(rawBars.slice(0, end), timeframe)
+    }
+    // T <= S：只画已收盘（缺口桶视为已收盘）
+    const cutTime = closedRevealCut(rawBars, revealTime, timeframe)
+    const cut = indexAtTime(rawBars, cutTime)
+    return aggregateBars(rawBars.slice(0, cut + 1), timeframe)
+  }, [rawBars, timeframe, revealTime, stepTf])
   barsRef.current = bars
 
   // ---------- 建图 ----------
@@ -414,6 +632,9 @@ export function SecondaryChart({
         borderColor: '#2a2a2a',
         scaleMargins: { top: 0.15, bottom: 0.15 }
       },
+      // 与主图一致：关掉原生时间轴双击复位，双击走下面的自定义逻辑，
+      // 锚点永远落在真实 K 线；价格轴双击保留原生复位。
+      handleScale: HANDLE_SCALE_NORMAL,
       timeScale: {
         borderColor: '#2a2a2a',
         timeVisible: true,
@@ -486,16 +707,48 @@ export function SecondaryChart({
         drawingsRef.current = list as SavedDrawing[]
         onDrawingsChangeRef.current?.(list as SavedDrawing[])
       },
-      onTextEdit: () => {
-        /* 副窗文字就地编辑 v1 不弹输入框：到主窗编辑或删了重画 */
-      }
+      // A1：副窗/浮窗补齐就地改字，与主图一致
+      onTextEdit: (id, x, y, initial) => {
+        textEditCancelRef.current = false
+        setTextEdit({ id, x, y, initial })
+      },
+      // 一次性工具：完成一次画线就撤下武装态，浮窗与主窗内副窗同走这条路径
+      onGestureEnd: () => {
+        if (toolRef.current === null) return
+        toolRef.current = null
+        onToolChangeRef.current?.(null)
+      },
+      onDblClickDrawing,
+      getElement: () => hostRef.current,
+      locale: localeRef.current
     })
     bridgeRef.current.syncFromHost(drawingsRef.current)
+    bridgeRef.current.setInterval(normalizeInterval(timeframe))
     bridgeRef.current.setTool(toolRef.current)
 
     if (import.meta.env.DEV) {
       ;(window as any).__rw_chart2 = { chart, series }
     }
+
+    /**
+     * 双击底部时间轴 → 复位到本窗当前 K 线（bars 已截到 revealTime，最后一根就是真实上限）。
+     * 与主图同一套口径：禁用原生 time 复位；横向大小一起复位 —— 每根回到默认
+     * 6px、可见根数随窗宽自适应（bug14①）。命中区/价格轴宽度口径见 chart-axis-reset.ts。
+     */
+    const onTimeAxisDblClick = (e: MouseEvent): void => {
+      const rect = el.getBoundingClientRect()
+      if (e.clientY < rect.bottom - TIME_AXIS_HIT_BAND_PX) return
+      if (e.clientX > rect.right - PRICE_AXIS_STUB_PX) return
+      const last = barsRef.current.length - 1
+      if (last <= 0) return
+      const span = computeTimeAxisResetSpan(rect.width, last)
+      const to = last + 6
+      const from = Math.max(0, to - span)
+      // 标记程序化复位，别让这次设定被当成用户平移回推给主图
+      muteRef.current.self = performance.now() + SYNC_MUTE_MS
+      chart.timeScale().setVisibleLogicalRange({ from, to })
+    }
+    el.addEventListener('dblclick', onTimeAxisDblClick)
 
     return () => {
       chartRef.current = null
@@ -509,6 +762,7 @@ export function SecondaryChart({
       indicatorRefs.current.clear()
       // 调试钩子要一起清掉，否则关掉副窗之后还读得到一个已经 remove 掉的死图表
       if (import.meta.env.DEV) (window as any).__rw_chart2 = null
+      el.removeEventListener('dblclick', onTimeAxisDblClick)
       chart.remove()
     }
   }, [])
@@ -525,11 +779,21 @@ export function SecondaryChart({
     drawingsRef.current = bridge.export() as SavedDrawing[]
   }, [drawings])
 
+  // Q3：揭示时间 → 画线桥，与主窗同一门控口径（回归线终点越界则整根隐藏）
+  useEffect(() => {
+    bridgeRef.current?.setRevealTime(revealTime || null)
+  }, [revealTime])
+
   // 工具武装状态 → 画线桥（只有「选中的窗口」能画）
   useEffect(() => {
     toolRef.current = activeTool
     bridgeRef.current?.setTool(activeTool)
   }, [activeTool])
+
+  // 界面语言 → 画线库运行时标签（尺子统计框等），浮窗与主窗内副窗同走这条路径
+  useEffect(() => {
+    bridgeRef.current?.setLocale(locale)
+  }, [locale])
 
   // 主题变了跟着变
   useEffect(() => {
@@ -847,57 +1111,7 @@ export function SecondaryChart({
   }, [bars, overlayData, subPaneData, indicatorStructure])
 
   // ---------- 历史成交连线 ----------
-
-  /** 本窗的坐标映射：接口和主图那套一致，drawTrades 才能原样复用 */
-  const buildMapping = useCallback((): ChartMapping | null => {
-    const chart = chartRef.current
-    const series = seriesRef.current
-    if (!chart || !series) return null
-    const ts = chart.timeScale()
-
-    /**
-     * 时间 → x。
-     *
-     * 这里必须带插值兜底：成交时间（比如 23:58）几乎不会正好落在 K 线的时间点上
-     * （M30 的桶是 23:30），而 `timeToCoordinate` 对「不在数据集里的时间」直接返回 null。
-     * 少了这层兜底，所有成交连线都会被判成「算不出坐标」而一笔都画不出来。
-     */
-    const timeToX = (time: number): number | null => {
-      const c = ts.timeToCoordinate(time as UTCTimestamp)
-      if (c != null) return c as number
-
-      const list = barsRef.current
-      const n = list.length
-      if (n === 0) return null
-      const i = indexAtTime(list, time)
-      const j = Math.min(i + 1, n - 1)
-      const t0 = list[i].time
-      const xa = ts.timeToCoordinate(t0 as UTCTimestamp)
-      if (xa == null) return null
-      const t1 = list[j].time
-      if (j === i || t1 === t0) return xa as number
-      const xb = ts.timeToCoordinate(t1 as UTCTimestamp)
-      if (xb == null) return xa as number
-      const frac = Math.min(1, Math.max(0, (time - t0) / (t1 - t0)))
-      return (xa as number) + ((xb as number) - (xa as number)) * frac
-    }
-
-    return {
-      timeToX,
-      xToTime: (x) => {
-        const t = ts.coordinateToTime(x)
-        return t == null ? null : Number(t)
-      },
-      priceToY: (price) => {
-        const c = series.priceToCoordinate(price)
-        return c == null ? null : (c as number)
-      },
-      yToPrice: (y) => {
-        const p = series.coordinateToPrice(y)
-        return p == null ? null : Number(p)
-      }
-    }
-  }, [])
+  // 坐标映射见 trade-mapping.ts：主图与副窗/浮窗共用同一份 buildTradeMapping。
 
   /** 待确认单票面的 y：跟本窗 K 线 series 的价格轴换算 */
   const pendingPriceToY = useCallback((price: number): number | null => {
@@ -910,7 +1124,8 @@ export function SecondaryChart({
   const redraw = useCallback(() => {
     const canvas = canvasRef.current
     const chart = chartRef.current
-    if (!canvas || !chart) return
+    const series = seriesRef.current
+    if (!canvas || !chart || !series) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     // 量父容器：量画布自己会陷入「设宽度 → 影响下次测量」的循环
@@ -929,10 +1144,20 @@ export function SecondaryChart({
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, cssW, cssH)
-    const map = buildMapping()
-    if (!map) return
-    drawTrades(ctx, tradesRef.current, map, { width: cssW, height: cssH }, focusedRef.current?.id ?? null)
-  }, [buildMapping])
+
+    // 与主图同款：成交连线用共用严格映射，并且只画在 K 线 pane 里。
+    // 指标 pane 不参与，价格无界算出的 y 不能顺着 overlay 画布漏进下面。
+    const tradeMap = buildTradeMapping({ chart, series, bars: barsRef.current })
+    const pane = mainPaneRange(chart, rect)
+    const top = Math.max(0, pane.top)
+    const bottom = Math.max(top + 1, pane.bottom)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(0, top, cssW, bottom - top)
+    ctx.clip()
+    drawTrades(ctx, tradesRef.current, tradeMap, { width: cssW, height: bottom }, focusedRef.current?.id ?? null)
+    ctx.restore()
+  }, [])
 
   /**
    * 尺寸变化立刻补画一次。
@@ -951,11 +1176,13 @@ export function SecondaryChart({
   }, [redraw])
 
   /**
-   * 什么时候重画。
+   * 什么时候重画 —— 与主图同一口径。
    *
    * lightweight-charts 不会为「价格轴自动缩放」发事件，而成交连线的 y 全靠价格轴换算 ——
    * 只订阅时间范围变化的话，滚一下纵轴线条就跟 K 线错位了。所以每帧算一个指纹
-   * （视野 + 尺寸 + 成交笔数 + 被定位的那笔 + 价格轴换算出的一个采样 y），变了才重画。
+   * （可视**逻辑**范围 + 尺寸 + K 线 pane 边界 + 成交笔数 + 被定位的那笔 + 与主图同款的价格轴签名），
+   * 变了才重画。以前这里用 getVisibleRange（时间）＋单点价格采样，和主图口径不同，
+   * 缩放/切周期 settling 的中间帧就会留下错位的线。
    */
   useEffect(() => {
     let raf = 0
@@ -965,19 +1192,22 @@ export function SecondaryChart({
       const series = seriesRef.current
       const canvas = canvasRef.current
       if (chart && series && canvas) {
-        const r = chart.timeScale().getVisibleRange()
+        const lr = chart.timeScale().getVisibleLogicalRange()
         // 父容器尺寸也要进指纹 —— 见上面 ResizeObserver 那段注释
         const host = canvas.parentElement
+        const pane = host ? mainPaneRange(chart, host.getBoundingClientRect()) : { top: 0, bottom: 0 }
         const sig = [
-          r ? Number(r.from) : 0,
-          r ? Number(r.to) : 0,
+          lr ? Number(lr.from) : 0,
+          lr ? Number(lr.to) : 0,
           host ? host.clientWidth : 0,
           host ? host.clientHeight : 0,
           canvas.width,
           canvas.height,
+          Math.round(pane.top),
+          Math.round(pane.bottom),
           tradesRef.current.length,
           focusedRef.current?.id ?? '',
-          series.priceToCoordinate(probePriceRef.current) ?? -1
+          priceScaleSignature(series)
         ].join('|')
         if (sig !== lastSig) {
           lastSig = sig
@@ -989,6 +1219,21 @@ export function SecondaryChart({
     raf = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(raf)
   }, [redraw])
+
+  /**
+   * 周期 / 数据集切换后强制重画一次。
+   *
+   * 指纹里没有 timeframe / bars 本身，切周期后有可能可视逻辑范围和价格轴签名都没变，
+   * 于是还留着上一周期坐标画出来的线。这里显式失效一次。
+   */
+  const redrawKeyRef = useRef('')
+  useEffect(() => {
+    const key = `${timeframe}|${bars.length}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`
+    if (key !== redrawKeyRef.current) {
+      redrawKeyRef.current = key
+      redraw()
+    }
+  }, [timeframe, bars, redraw])
 
   // ---------- 十字线联动 ----------
   /**
@@ -1312,6 +1557,28 @@ export function SecondaryChart({
     const host = hostRef.current
     if (!host) return
 
+    /**
+     * V25：只有「本实例因为拖风险线而关掉横向交互」时才恢复。
+     * 画线库的 holdChart() 会保存/恢复同一组开关；没有 owner 标记就一律不碰，
+     * 免得画完一笔把库的锁死状态固化或反过来踩踏正在进行的画线。
+     *
+     * V26.1：移除「库持锁就不恢复」的仲裁——savedScroll 残留时会把恢复挡死。
+     * 宿主拖风险线时 onDown 已用 bridge.isActive() 给画线让路，两者不会同时持锁。
+     */
+    const restoreInteraction = (): void => {
+      if (!scrollLockedByDragRef.current) return
+      scrollLockedByDragRef.current = false
+      posDragRef.current = null
+      riskKindRef.current = null
+      host.style.cursor = ''
+      chartRef.current?.applyOptions({
+        handleScroll: true,
+        // 与主图/副图初始化一致：时间轴原生双击复位保持关闭，价格轴保留原生
+        handleScale: HANDLE_SCALE_NORMAL
+      })
+    }
+    restoreInteractionRef.current = restoreInteraction
+
     const hitLine = (y: number): { id: string; key: 'sl' | 'tp' | 'risk' } | null => {
       const series = seriesRef.current
       const chart = chartRef.current
@@ -1388,6 +1655,8 @@ export function SecondaryChart({
       posDragRef.current = { id: hit.id, key: hit.key, mode, startY: y, moved: false }
       riskKindRef.current = null
       if (!pending) onSelectPosition(hit.id)
+      scrollLockedByDragRef.current = true
+      // V26.1：无条件关锁；宿主与画线库不会同时持锁（上方 isActive() 已让路）
       chart.applyOptions({ handleScroll: false, handleScale: false })
       host.style.cursor = 'ns-resize'
       e.preventDefault()
@@ -1458,24 +1727,71 @@ export function SecondaryChart({
     }
 
     const onUp = (): void => {
-      if (!posDragRef.current) return
-      posDragRef.current = null
-      riskKindRef.current = null
-      host.style.cursor = ''
-      chartRef.current?.applyOptions({ handleScroll: true, handleScale: true })
+      restoreInteraction()
     }
 
     host.addEventListener('mousedown', onDown, true)
     window.addEventListener('mousemove', onMove)
+    // 去掉 dragRef 守卫：mouseup 在窗外丢失时也靠 owner 标记恢复；失焦同理
     window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', onUp)
     return () => {
       host.removeEventListener('mousedown', onDown, true)
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
-      host.style.cursor = ''
-      posDragRef.current = null
+      window.removeEventListener('blur', onUp)
+      // V26.1：不再在 cleanup 里归还锁、也不清拖拽状态。owner 与 posDragRef 都是组件级 ref，
+      // effect 重建（浮窗快照 150ms 一刷就会触发）不该中断正在进行的拖拽——
+      // 之前这里清空 posDragRef 正是「拖止盈止损线很卡」的根源。
+      // 真正的恢复交给新 effect 的 mouseup / blur / 切周期兜底。
+      if (restoreInteractionRef.current === restoreInteraction) restoreInteractionRef.current = null
     }
   }, [digits, onSelectPosition, onSlChange, onTpChange])
+
+  /** V25：拖线中切周期也恢复横向交互，避免锁死残留到下一周期 */
+  useEffect(() => {
+    restoreInteractionRef.current?.()
+  }, [timeframe])
+
+  /**
+   * V26.2：下单完成强制解锁。鼠标恢复链路不可靠，但「下单完成」是确定发生的业务节点。
+   * 无条件打开本窗横向缩放，不依赖 owner、不依赖鼠标事件。
+   */
+  useEffect(() => {
+    if (!orderSubmitSeq) return
+    const chart = chartRef.current
+    scrollLockedByDragRef.current = false
+    posDragRef.current = null
+    riskKindRef.current = null
+    const host = hostRef.current
+    if (host) host.style.cursor = ''
+    chart?.applyOptions({
+      handleScroll: true,
+      handleScale: HANDLE_SCALE_NORMAL
+    })
+  }, [orderSubmitSeq])
+
+  /**
+   * V26.1：只读自检兜底 —— 无人持锁但选项残留 false 时，滚一下滚轮自愈。
+   * capture 阶段先于图表自身 wheel 处理；不 preventDefault / stopPropagation。
+   * 改用 isActive()（工具武装 / 悬停画线）判断，不再读库的私有 savedScroll。
+   */
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+    const onWheel = (): void => {
+      if (scrollLockedByDragRef.current || bridgeRef.current?.isActive()) return
+      const chart = chartRef.current
+      const opts = chart?.options()
+      if (!opts || (opts.handleScroll !== false && opts.handleScale !== false)) return
+      chart?.applyOptions({
+        handleScroll: true,
+        handleScale: HANDLE_SCALE_NORMAL
+      })
+    }
+    host.addEventListener('wheel', onWheel, true)
+    return () => host.removeEventListener('wheel', onWheel, true)
+  }, [])
 
   // 定位：每个窗口都自己挪到这笔成交上（不再只让「选中的那个窗口」动）
   /**
@@ -1504,8 +1820,7 @@ export function SecondaryChart({
     })
     if (!range) return
     focusAtRef.current = performance.now()
-    // 价格高度归位：等价于双击右侧价格尺（先重置纵轴，下一帧按新的可视 K 线重算）
-    series.priceScale().applyOptions({ autoScale: true })
+    // V28/D3：归位只挪时间轴，不碰价格轴缩放模式（Auto/Manual 由 A 按钮与用户操作决定）
     chart.timeScale().setVisibleLogicalRange(range)
   }, [focusedTrade?.id, focusSeq])
 
@@ -1519,6 +1834,8 @@ export function SecondaryChart({
   useEffect(() => {
     if (recenterSeq === seenRecenterRef.current) return
     seenRecenterRef.current = recenterSeq
+    // V25：只有目标格动；浮窗不传 recenterPaneId（用本地序号），不受主窗快照影响
+    if (recenterPaneId && paneId && recenterPaneId !== paneId) return
     // 三个窗口都收到同一个序号，但只有当前选中的那个负责动
     if (!active) return
     const chart = chartRef.current
@@ -1529,7 +1846,7 @@ export function SecondaryChart({
     const next = latestLogicalRange(list.length - 1, span, latestRightPad(timeframe))
     muteRef.current.self = 0
     chart.timeScale().setVisibleLogicalRange(next)
-  }, [active, recenterSeq, timeframe])
+  }, [active, recenterSeq, timeframe, paneId, recenterPaneId])
 
   // ---------- 时间范围同步：主图是唯一的基准，跟随它的窗口围着它转 ----------
   /**
@@ -1693,6 +2010,8 @@ export function SecondaryChart({
     if (!freshChart && lenRef.current === bars.length && firstTimeRef.current === head) {
       series.update(toCandle(tail))
       probePriceRef.current = tail.close
+      // V28/D2：回放逐格推进时越界跟随——Manual 等距平移（缩放/模式不变），Auto 交 LWC
+      followPriceOnReveal(series, tail.time as UTCTimestamp)
       return
     }
 
@@ -1708,6 +2027,8 @@ export function SecondaryChart({
      */
     const ts = chart.timeScale()
     const prev = ts.getVisibleLogicalRange()
+    // 更新前的根数：判断「本窗视野是否还贴着最新」要用旧口径比，别用刚写进去的新长度
+    const prevLen = lenRef.current
     const datasetChanged =
       prevRawBarsRef.current !== null && prevRawBarsRef.current !== rawBars
     prevRawBarsRef.current = rawBars
@@ -1730,25 +2051,37 @@ export function SecondaryChart({
       return
     }
 
-    // 同一次回放：跟随窗口贴边时跟着新增根数平移；独立/历史区原样钉死
+    // 同一次回放：三窗统一主窗同款 delta 平移——贴边按新增根数右移，后退 delta=0 原样钉死
     const selfDriving = playingRef.current && activeRef.current
     const followMainLive = followRef.current && mainAtLiveEdge()
-    if (followMainLive || selfDriving) {
+    /**
+     * 浮窗专用：没有主图实例可跟，就用「本窗视野是否贴着最新一根」当开关。
+     * prev 是 setData 之前读到的可视逻辑范围和旧根数，正好用来判断推进前用户在不在右端。
+     */
+    const wasAtLiveEdge = prev != null && prevLen > 0 && prev.to >= prevLen - 3
+    const autoAnchorLive = autoAnchorRef.current && wasAtLiveEdge
+    if ((followMainLive || selfDriving || autoAnchorLive) && wasAtLiveEdge) {
       /**
-       * 主图在播最新：不要按主图的桶时间对齐，直接以本窗自己的最新一根落位。
-       * 主图 M30、副窗 M1 时，主图右端可能只到 15:30，副窗已经有 15:55，
-       * 按主图时间设过去会把 25 分钟的新 K 线全甩到右边框外。
-       *
-       * 目标范围用**更新前**的 prev 宽度算，并且 setData 后立刻设回去；
-       * 不能等下一帧再读“已经被 setData 撑歪”的范围，否则画面会闪一下才归位。
+       * Q4：不再每次重新落位到最新——那会让后退/前进都"重新定位一下"。
+       * 与主窗完全一致：贴边时只按新增根数平移，宽度与右留白不变；
+       * 后退时 bars 变短，delta=0 → 视野原样钉死。
        */
       const span = prev.to - prev.from
-      const next = latestLogicalRange(bars.length - 1, span, followPad(span))
-      pinLogicalRange(next)
-      requestAnimationFrame(() => pinLogicalRange(next))
+      const delta = Math.max(0, bars.length - prevLen)
+      const target = { from: prev.from + delta, to: prev.to + delta }
+      // 主窗同款最小右留白：span 的 6%，夹在 5~30 根
+      const minPad = Math.max(5, Math.min(30, Math.round(span * 0.06)))
+      const minTo = bars.length - 1 + minPad
+      if (target.to < minTo) {
+        const add = minTo - target.to
+        target.from += add
+        target.to += add
+      }
+      pinLogicalRange(target)
+      requestAnimationFrame(() => pinLogicalRange(target))
       return
     }
-    // 主图在看历史 / 独立窗口：逻辑范围原样钉死，一步都不动
+    // 历史区 / 独立窗口 / 后退：逻辑范围原样钉死，一步都不动
     const target = { from: prev.from, to: prev.to }
     pinLogicalRange(target)
     requestAnimationFrame(() => pinLogicalRange(target))
@@ -1801,6 +2134,9 @@ export function SecondaryChart({
       {BASE_TIMEFRAMES.map((o) => (
         <button
           key={o.id}
+          // 抬头挂了拖出浮窗的 pointer 手势：菜单选项不阻断就会被拖拽逻辑吞掉，
+          // 表现为「展开但点了没反应」（与主窗内其它抬头按钮一致）
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={() => {
             onTimeframeChange(o.id)
             setMenuOpen(false)
@@ -1822,18 +2158,51 @@ export function SecondaryChart({
   )
 
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden">
-      {/* 选中的窗口描一圈主色边：快捷键、滚轮、平移作用在哪一边，一眼看得出来 */}
-      {active && (
-        <div className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]" />
+    <div
+      data-subchart-root="1"
+      className={clsx(
+        'relative flex h-full w-full flex-col',
+        // 浮窗全宽抬头要用负 margin 向左盖过工具栏让出的 36px；根节点若继续
+        // overflow-hidden 会把左扩部分裁掉。最外层 PopupApp 已有 overflow-hidden
+        // 兜底，窗口边界依然安全。主窗内副图不扩，保持原裁切。
+        chromeMode === 'popup' && headerInsetLeft > 0 ? 'overflow-visible' : 'overflow-hidden'
+      )}
+    >
+      {/* 选中的窗口描一圈主色边：快捷键、滚轮、平移作用在哪一边，一眼看得出来。
+          C：浮窗抬头已左扩到全宽，边框若从 top=0 起会在 x=toolbarW 处留下一条竖线穿过标题文字；
+          所以浮窗的 top 用 --titlebar-h（DIP，随系统缩放，与 overlay 36 同口径），从标题栏下方才描边。
+          主窗内副图保持整条 inset-0，拖出手势与外观不变。 */}
+      {/* bug9③：浮窗抬头已有 border-b 主色线 + PopupApp 外层 ring 表达焦点，
+          这里再描一条会在 y=titlebar-h 重叠成双线；按 V12 选 A 浮窗不渲染内部描边。 */}
+      {active && chromeMode !== 'popup' && (
+        <div
+          className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]"
+        />
       )}
       {/* 抬头：这个窗口展示哪个周期、跟不跟主图，都在这儿设 —— 不用回工具栏找 */}
       <div
+        style={
+          chromeMode === 'popup' && headerInsetLeft > 0
+            ? { marginLeft: -headerInsetLeft, width: `calc(100% + ${headerInsetLeft}px)` }
+            : undefined
+        }
+        onPointerDown={chromeMode === 'popup' ? undefined : onDragPointerDown}
+        onPointerMove={chromeMode === 'popup' ? undefined : onDragPointerMove}
+        onPointerUp={chromeMode === 'popup' ? undefined : (e) => finishDrag(e, false)}
+        onPointerCancel={chromeMode === 'popup' ? undefined : (e) => finishDrag(e, true)}
         className={clsx(
-          'relative flex h-[22px] shrink-0 items-center gap-1 border-b px-1.5',
+          'relative flex shrink-0 items-center gap-1',
+          // 浮窗：这一行就是标题栏（36px + 右侧 138 DIP 系统按钮占位）；
+          // 主窗内副图：保持 22px 拖出条，手势不变。
+          chromeMode === 'popup'
+            ? 'title-bar popup-header h-9 pl-2 pr-[var(--caption-w)]'
+            : 'h-[22px] px-1.5 border-b',
+          chromeMode === 'embedded' && onDragPopout && !popped
+            ? 'cursor-grab active:cursor-grabbing'
+            : '',
           active
-            ? 'border-[var(--c-accent)] bg-[var(--c-accent-tint)]'
-            : 'border-[var(--border-subtle)] bg-[var(--surface-2)]'
+            ? 'bg-[var(--c-accent-tint)]'
+            : 'bg-[var(--surface-2)]'
         )}
       >
         <span
@@ -1845,6 +2214,7 @@ export function SecondaryChart({
           {label}
         </span>
         <button
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={() => setMenuOpen((v) => !v)}
           title={t('chart.secondaryTfHint')}
           className="flex shrink-0 items-center gap-0.5 rounded px-1 py-[1px] text-[11px] font-semibold text-[var(--c-accent)] transition-colors hover:bg-[var(--surface-3)]"
@@ -1852,12 +2222,15 @@ export function SecondaryChart({
           {timeframeCode(timeframe)}
           <ChevronDown size={10} />
         </button>
+        {/* 浮窗抬头扩展位：本地指标按钮，紧跟周期按钮（V3 A2）；主窗内副图不传，布局不变 */}
+        {headerExtra}
         {/* 品种和周期名只是提示，窄窗口先让它缩到 0，别把右边两个按钮挤出去 */}
-        <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--text-muted)]">
+        <span className="pane-hint min-w-0 flex-1 truncate text-[10px] text-[var(--text-muted)]">
           {symbol} · {translateLabel(locale, timeframeName(timeframe))}
         </span>
         {/* 跟随主图的时间范围：开着跟主图一起动，关掉就能自己看自己那一段 */}
         <button
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={onToggleFollow}
           title={follow ? t('chart.followOnHint') : t('chart.followOffHint')}
           aria-pressed={follow}
@@ -1876,6 +2249,7 @@ export function SecondaryChart({
         {/* 弹出为独立 OS 窗口：可拖出主窗、拖到副屏；主窗格子显示占位 */}
         {onPopout && (
           <button
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={onPopout}
             title={popped ? t('chart.popoutRestoreHint') : t('chart.popoutHint')}
             aria-pressed={popped}
@@ -1889,21 +2263,42 @@ export function SecondaryChart({
             <PictureInPicture2 size={11} />
           </button>
         )}
-        <button
-          onClick={onClose}
-          title={t('chart.closeSubPane')}
-          className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--text-faint)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--c-neg)]"
-        >
-          <X size={11} />
-        </button>
+        {onClose && (
+          <button
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={onClose}
+            title={t('chart.closeSubPane')}
+            className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--text-faint)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--c-neg)]"
+          >
+            <X size={11} />
+          </button>
+        )}
         {menuOpen && tfMenu}
         {menuOpen && (
           <div className="fixed inset-0 z-30" onMouseDown={() => setMenuOpen(false)} />
         )}
       </div>
+      {/* 浮窗顶栏底线：画在标题栏下方第 37px（overlay 只遮 0–36px），
+          替换原抬头 border-b，全程只有一条线，不与 bug9 内部焦点边框叠加。
+          左扩区用负 margin 覆盖到窗口最左；active 用主色，非 active 用 subtle。 */}
+      {chromeMode === 'popup' && (
+        <div
+          className={clsx('h-px w-full shrink-0', active ? 'bg-[var(--c-accent)]' : 'bg-[var(--border-subtle)]')}
+          style={
+            headerInsetLeft > 0
+              ? { marginLeft: -headerInsetLeft, width: `calc(100% + ${headerInsetLeft}px)` }
+              : undefined
+          }
+        />
+      )}
 
       <div className="relative min-h-0 flex-1">
         <div ref={hostRef} data-secondary-chart="1" className="h-full w-full" />
+        <AutoScaleButton
+          chartRef={chartRef}
+          hostRef={hostRef}
+          onToggle={() => redraw()}
+        />
         {/* 成交连线画在图表上面一层：跟主图同一套 drawTrades，两边看起来才是同一张图。
             这里必须显式给 z-index —— lightweight-charts 自己的画布是 position:absolute 且
             z-index:1/2，我们这块只写 absolute 的话处于 z-index:auto(0)，会整块被压在
@@ -1935,6 +2330,46 @@ export function SecondaryChart({
           />
         )}
       </div>
+      {/* F6：拖拽预览框（纯色无渐变，跟随指针；松手打开浮窗） */}
+      {dragPreview && (
+        <div
+          className="pointer-events-none fixed z-50 flex items-center justify-center rounded border border-[var(--border-strong)] bg-[var(--surface-2)]/90 text-[11px] text-[var(--text-secondary)]"
+          style={{
+            left: dragPreview.x,
+            top: dragPreview.y,
+            width: dragPreview.w,
+            height: dragPreview.h
+          }}
+        >
+          {label}
+        </div>
+      )}
+
+      {/* A1：就地改字输入框（副窗/浮窗与主图一致） */}
+      {textEdit && (
+        <input
+          data-draw-menu="1"
+          data-text-edit="1"
+          autoFocus
+          defaultValue={textEdit.initial}
+          onFocus={(e) => e.currentTarget.select()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitTextEdit((e.target as HTMLInputElement).value)
+            if (e.key === 'Escape') cancelTextEdit()
+            if (e.key === ' ') e.stopPropagation()
+          }}
+          onBlur={(e) => commitTextEdit(e.target.value)}
+          className="absolute z-30 rounded border border-[var(--c-accent)] bg-[var(--surface-1)] px-1.5 py-0.5 font-semibold text-[11.5px] text-[var(--text-primary)] shadow-lg outline-none"
+          style={{
+            left: textEdit.x - 3,
+            top: textEdit.y - 14,
+            width: Math.max(60, textEdit.initial.length * 8 + 16)
+          }}
+        />
+      )}
+
+      {/* 画线属性框（双击触发，portal 到 body，三端一致） */}
+      {dialogNode}
     </div>
   )
 }

@@ -101,7 +101,9 @@ export const zh = {
   'chart.popoutRestoreHint': '这个窗口已在独立窗口显示；点按收回主窗网格',
   'chart.popoutRestore': '收回主窗',
   'chart.poppedPlaceholder': '窗口 {n} 已在独立窗口显示',
-  'chart.drawingTools': '画线工具'
+  'chart.drawingTools': '画线工具',
+  'chart.autoScaleOn': '价格轴自动缩放：开（点击切到手动锁定）',
+  'chart.autoScaleOff': '价格轴手动锁定：关（点击切到自动缩放）'
 }
 
 export const en: Record<keyof typeof zh, string> = {
@@ -201,5 +203,7 @@ export const en: Record<keyof typeof zh, string> = {
   'chart.popoutRestoreHint': 'This pane is already showing in a standalone window; click to bring it back',
   'chart.popoutRestore': 'Restore to grid',
   'chart.poppedPlaceholder': 'Window {n} is displayed in a standalone window',
-  'chart.drawingTools': 'Drawing tools'
+  'chart.drawingTools': 'Drawing tools',
+  'chart.autoScaleOn': 'Price scale auto: on (click to lock manually)',
+  'chart.autoScaleOff': 'Price scale manual: locked (click to auto scale)'
 }

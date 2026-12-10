@@ -18,6 +18,7 @@ import { CandleJob, isCandleSource } from '../services/candle-api'
 import { sharedCtraderClient, probeLocalMcp } from '../services/ctrader-mcp'
 import { listDatasetsWithGroup, deleteDatasetById } from '../db/dataset-repo'
 import { exportKlineDb, importKlineDb } from '../db/kline-export'
+import { invalidateAllCandles } from './candle-cache'
 
 /** 从路径里取文件名，导入失败时用来指认是哪个文件 */
 function fileNameOf(p: string): string {
@@ -237,6 +238,7 @@ export function registerDataHandlers(): void {
   // 删除数据集
   ipcMain.handle(IPC.DATA_DELETE_DATASET, (_e, id: number) => {
     deleteDatasetById(id)
+    invalidateAllCandles()
     return { ok: true }
   })
 
@@ -301,6 +303,9 @@ export function registerDataHandlers(): void {
         failures.push(`${fileNameOf(file)}：${err?.message ?? err}`)
       }
     }
+
+    // 导入会向已有数据集合并 K 线，缓存里的区间快照可能已过期，全部作废
+    if (bars > 0 || added.length > 0) invalidateAllCandles()
 
     return {
       ok: failures.length === 0,

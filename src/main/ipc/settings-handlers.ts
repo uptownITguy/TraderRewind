@@ -22,6 +22,7 @@ import {
   type StorageKind
 } from '../settings'
 import { closeDatabaseKind, openDatabaseKind } from '../db/connection'
+import type { PopupManager } from '../windows/popup-manager'
 
 function fileSize(path: string): number {
   try {
@@ -54,7 +55,7 @@ function storageInfo(): {
   }
 }
 
-export function registerSettingsHandlers(): void {
+export function registerSettingsHandlers(popupManager?: PopupManager): void {
   ipcMain.handle(IPC.SETTINGS_GET, () => storageInfo())
 
   // 弹出系统目录选择框
@@ -136,7 +137,10 @@ export function registerSettingsHandlers(): void {
 
   ipcMain.handle(IPC.SETTINGS_SET_CHART_THEME, (_e, theme: unknown) => {
     try {
-      return { ok: true, theme: updateChartTheme(theme).chartTheme }
+      const saved = updateChartTheme(theme)
+      // T3/T4：写盘成功后立即广播给所有浮窗，不排队、不等任何定时器
+      popupManager?.broadcastChartTheme(saved.chartTheme)
+      return { ok: true, theme: saved.chartTheme }
     } catch (e: any) {
       return { ok: false, error: e?.message ?? String(e) }
     }

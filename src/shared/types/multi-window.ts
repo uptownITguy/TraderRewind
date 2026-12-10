@@ -32,8 +32,21 @@ export interface ReplaySnapshot {
   sessionEnd: number
   /** 实际取数的起点（含预热历史，秒）：由主窗口算好，弹窗不用懂预热规则 */
   fetchStart: number
+  /**
+   * 主窗实际加载的 K 线区间首末（秒）：浮窗按它取数，保证与主窗完全同一批数据。
+   * 不用 sessionEnd 推断——会话区间可能被夹断，导致浮窗数据末端早于回放游标，
+   * revealTime 超过浮窗数据末端后 indexAtTime 恒返回末尾、画面卡死。
+   */
+  barsFirst: number
+  barsLast: number
   /** 回放游标（秒）：所有窗口共用这一个时钟 */
   cursorTime: number
+  /**
+   * 当前回放步长周期（V4）：焦点窗口的周期，null=主图整根口径。
+   * 各图据此按自身周期 T 与 S 比较决定显示进行中(T>S)还是已收盘(T<=S)，
+   * 与窗口角色无关。消费方在 null 时回退为 mainTimeframe。
+   */
+  stepTf: string | null
   playing: boolean
   /** 已揭示到哪一秒（含）：窗口只画到这儿 */
   revealTime: number
@@ -60,11 +73,124 @@ export interface ReplaySnapshot {
   focusedTrade: unknown | null
   focusSeq: number
   recenterSeq: number
+  /**
+   * V26.2：下单完成序号。每次 submitOrder 成功开仓后 +1。
+   * 三端图表（主图/主窗副图/浮窗）监听它变化，无条件强制解锁横向缩放——
+   * 拖风险线期间锁住的 handleScroll/handleScale，若 mouseup 恢复链路因任何原因丢掉，
+   * 下单完成这个确定节点保证把它解开。不依赖脆弱的鼠标事件。
+   */
+  orderSubmitSeq: number
+  /**
+   * V25：归位目标格 id。只有该格消费本次 recenterSeq；
+   * 浮窗不读这两个字段，用自己的本地序号，避免主窗 Space 带动浮窗。
+   */
+  recenterPaneId: PaneId
+  /** V25：备注框开关（主窗 store 之外、TrainingPane 内为草稿真源，经快照下发） */
+  noteModalOpen: boolean
+  /** V25：备注草稿（seq 单调递增，浮窗据此判断回声/新值） */
+  noteDraft: {
+    side: 'buy' | 'sell'
+    note: string
+    tags: string[]
+    seq: number
+  } | null
+  /** V25：主窗标签库（浮窗备注框复用，口径与主窗一致） */
+  tagLibrary: string[]
   /** 时区/界面语言：坐标轴与文案和主窗口一致 */
   timezone: string
   locale: string
   /** 各副窗的格子状态（周期/指标/画线），弹窗据此初始化、回写 */
   paneStates: Record<string, unknown>
+  /**
+   * 画线同步版本号（仅数字，避免把 SavedDrawing[] 塞进 150ms 高频快照）。
+   * 弹窗比较本地版本，落后时走 DRAWINGS_GET 拉全量；同步关闭时忽略。
+   */
+  drawingsVersion: number
+  /** 画线同步开关是否开启 */
+  drawingSync: boolean
+  /**
+   * 当前全局武装的画线工具（工具名字符串，null=光标）。
+   * 主窗是唯一真源：浮窗点工具后回报告主窗，再由快照下发到所有窗。
+   */
+  drawingTool: string | null
+}
+
+/** 画线增量补丁：只传变化，不传全量（B2：不进高频快照） */
+export type DrawingPatch =
+  | { op: 'add' | 'update'; drawing: unknown; version: number; sourcePaneId: PaneId }
+  | { op: 'remove'; id: string; version: number; sourcePaneId: PaneId }
+  | { op: 'clear'; version: number; sourcePaneId: PaneId }
+  | {
+      op: 'replace'
+      drawings: unknown[]
+      version: number
+      sourcePaneId: PaneId
+      /** 线 id → 画出它的窗 id；随共享池一起广播，供按焦点窗清空（bug7 B4） */
+      owners?: Record<string, string>
+    }
+
+/** 画线全量回执（DRAWINGS_GET 返回）：drawings 只含共享池 */
+export interface DrawingsPayload {
+  drawings: unknown[]
+  version: number
+  owners?: Record<string, string>
+}
+
+/** 浮窗回写的格子状态（画出线归属随本窗私有线一起回写，关窗后恢复用） */
+export interface PaneState {
+  tf?: string
+  follow?: boolean
+  overlays?: unknown[]
+  subPanes?: unknown[]
+  /** 本窗显示列表（共享 + 私有），仅同步关期间由浮窗回写 */
+  drawings?: unknown[]
+  /** 显示列表里每条线的归属；历史线默认 private、不额外持久化 */
+  drawingMeta?: Record<string, { scope: 'shared' | 'private'; ownerPaneId: string }>
+}
+
+/**
+ * 画线补丁发布回执（DRAWINGS_PATCH 返回）。
+ * 版本号由主进程统一分配，发布方用它覆盖本地版本，各端只跟随不自造。
+ */
+export interface DrawingsPatchResult {
+  ok: boolean
+  /** 主进程分配的权威版本；发布方可据此把本地版本追平 */
+  version?: number
+}
+
+/** 焦点窗状态（主进程广播给所有窗，用于焦点高亮 + 焦点即广播源） */
+export interface FocusState {
+  /** 当前焦点窗的 paneId；'main' 表示主图，其余为副窗/浮窗 id */
+  focusedPaneId: PaneId | null
+  /** 当前打开的窗口数（1 主窗 + N 浮窗），用于工具条「同步至 N 窗」提示 */
+  windowCount: number
+}
+
+/**
+ * 本窗所在显示器的度量（主进程发给各窗，用于工具栏响应式缩放）。
+ * 每个窗口单独计算：主窗和浮窗可以在不同显示器上，互不共享。
+ */
+export interface DisplayMetrics {
+  /** 显示器工作区高度（DIP），用于推导工具栏 scale */
+  workHeight: number
+  /** 显示器工作区宽度（DIP） */
+  workWidth: number
+  /** 系统缩放比例（1 / 1.25 / 1.5 …） */
+  scaleFactor: number
+  /** 显示器唯一 id，主进程据此判断窗口是否跨屏 */
+  displayId: number
+}
+
+/** 原生标题栏/弹窗底色主题（跟随图表主题切换） */
+export interface NativeTheme {
+  /** 窗口背景色，如 #0b0b0b */
+  backgroundColor: string
+  /** 原生标题栏底色（主窗），如 #111111 */
+  titleBarColor: string
+  /** 浮窗原生标题栏底色（= 浮窗抬头 accent-tint 实色），如 #1a1527 */
+  popupTitleBarColor: string
+  /** 系统窗口按钮符号色，如 #a3a3a3 */
+  symbolColor: string
 }
 
 /**
@@ -88,11 +214,54 @@ export type OrderIntent =
   /** 格子 UI 状态回写主窗口（持久化仍归主窗口管） */
   | { type: 'selectPosition'; positionId: string | null }
   | { type: 'focusTrade'; trade: unknown }
+  /** V25：浮窗备注草稿回写主窗（真源仍是主窗；seq 用来追平本地乐观序号） */
+  | { type: 'noteDraftChange'; note: string; tags: string[] }
+  /** V25：浮窗提交备注（withNote=false 表示空备注快成交，与主窗 submitOrder(false) 同义） */
+  | { type: 'noteSubmit'; note: string; tags: string[]; withNote: boolean }
+  /** V25：只关备注框，不撕待确认单（Esc / 反方向键的备注层） */
+  | { type: 'closeNoteModal' }
 
 /** 意图执行结果：成功带最新持仓/余额快照摘要，失败带原因 */
 export interface OrderResult {
   ok: boolean
   error?: string
+  /** noteDraftChange 执行后主窗分配的草稿版本，浮窗据此追平乐观序号 */
+  noteSeq?: number
+}
+
+/**
+ * V25：回放指令（浮窗 → 主窗执行）。
+ * 与 OrderIntent 分开：回放不该走下单执行端，避免两套语义混在一个 switch 里。
+ * closeNoteModal 只在 OrderIntent（见 V25 冲 5），回放指令不碰备注状态。
+ */
+export type ReplayCommand =
+  /** V26：tf 是发起窗周期；日历周期（W1 等）靠它在主窗现算下一根桶末尾 */
+  | { type: 'togglePlay'; stepSeconds: number; tf: string }
+  | { type: 'nextBar'; stepSeconds: number; tf: string }
+  /** 「上一个」K 线：与 nextBar 对称，主窗执行按时间回滚订单 */
+  | { type: 'prevBar'; stepSeconds: number; tf: string }
+  | { type: 'nextWindow' }
+  | { type: 'lotStep'; dir: 1 | -1; big: boolean }
+  | { type: 'clearFocus' }
+
+/** 回放指令执行结果（复用 OrderResult 的 {ok,error?} 形状） */
+export type ReplayCommandResult = OrderResult
+
+/**
+ * 「上一个」K 线的订单回滚载荷。
+ * 判定全部在主窗 training-store 完成，主进程只按这些明确清单执行 SQL。
+ */
+export interface RollbackSessionPayload {
+  sessionId: number
+  /** 要删除的平仓记录 id（其 close_time 落在回退区间内）；对应截图一并删 */
+  deleteTradeIds: string[]
+  /** 回滚后的余额（已扣掉区间内平仓的已实现盈亏） */
+  balance: number
+  /** 回滚后的游标 / 精确时间 */
+  currentIndex: number
+  currentBarTime: number | null
+  /** 回退离开末尾时清完成标记（completed_at = NULL） */
+  clearCompleted: boolean
 }
 
 /** 弹窗描述：主进程据此创建/恢复 OS 窗口 */

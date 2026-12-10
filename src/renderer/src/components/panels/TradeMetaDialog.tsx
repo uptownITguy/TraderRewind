@@ -17,6 +17,8 @@ import {
   MAX_TRADE_TAG_LEN,
   type ClosedTrade
 } from '../../stores/training-store'
+import { normalizeTagInput, stripEmoji } from '@shared/types/trade-tags'
+import { tagChipClass, sortTagsByText, useTagColors } from '../../utils/tag-color'
 import { formatPrice, formatSigned } from '../../utils/format'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import { useT } from '../../i18n'
@@ -58,6 +60,7 @@ export function TradeMetaDialog({
   onSave
 }: Props): React.JSX.Element {
   const { t } = useT()
+  useTagColors() // 跨窗首次分配新标签时刷新底色
   const tagLibrary = useTrainingStore((s) => s.tagLibrary)
 
   const [note, setNote] = useState(trade.note ?? '')
@@ -171,7 +174,7 @@ export function TradeMetaDialog({
   /** 库里没有、但这笔单已经打上的标签也要显示（老数据 / 从别处导进来的） */
   const chips = useMemo(() => {
     const extra = tags.filter((x) => !tagLibrary.includes(x))
-    return [...tagLibrary, ...extra]
+    return sortTagsByText([...tagLibrary, ...extra])
   }, [tagLibrary, tags])
 
   const toggleTag = (tag: string): void => {
@@ -182,7 +185,7 @@ export function TradeMetaDialog({
   }
 
   const commitDraft = (): void => {
-    const value = draft.trim()
+    const value = normalizeTagInput(draft)
     setDraft('')
     setEditingTag(false)
     if (!value) return
@@ -310,14 +313,13 @@ export function TradeMetaDialog({
                     onClick={() => toggleTag(tag)}
                     className={clsx(
                       'inline-flex items-center gap-1 rounded border px-1.5 py-[2px] text-[10.5px] leading-none transition-colors',
-                      on
-                        ? 'border-[var(--c-accent)] bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
-                        : 'border-dashed border-[var(--border-strong)] text-[var(--text-muted)] hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]',
+                      tagChipClass(tag),
+                      on ? 'tag-chip-selected' : 'border-dashed hover:border-[var(--c-accent)]',
                       // 已经打上的非库标签用实线，提示它是这笔单自己的
                       on && !inLibrary && 'border-solid'
                     )}
                   >
-                    {tag}
+                    <span className="min-w-0 break-all">{tag}</span>
                     {on && <X size={9} />}
                   </button>
                 )
@@ -329,7 +331,8 @@ export function TradeMetaDialog({
                   autoFocus
                   value={draft}
                   maxLength={MAX_TRADE_TAG_LEN}
-                  onChange={(e) => setDraft(e.target.value)}
+                  onChange={(e) => setDraft(stripEmoji(e.target.value))}
+                  onCompositionEnd={(e) => setDraft(stripEmoji(e.currentTarget.value))}
                   onBlur={commitDraft}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {

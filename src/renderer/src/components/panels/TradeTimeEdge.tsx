@@ -277,7 +277,9 @@ function HourCallout({
         </span>
         {extra && <span className="text-[10px] text-[var(--text-faint)]">{extra}</span>}
       </div>
-      <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-muted)]">{detail}</div>
+      <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-muted)]" title={detail}>
+        {detail}
+      </div>
     </div>
   )
 }

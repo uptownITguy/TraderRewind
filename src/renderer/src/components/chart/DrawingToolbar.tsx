@@ -2,15 +2,33 @@
 // TraderRewind — TradingView 式绘图工具栏（垂直工具条 + 分类浮层）
 //
 // 布局参照 TradingView 左侧工具栏：光标 / 当前工具（带浮层）/ 清空。
-// 浮层按 TV 的工具分类组织，86 种工具全量列出（库 specs 全支持），
+// 浮层按 TV 的工具分类组织，85 种工具全量列出（库 specs 全支持），
 // 重点交互（选中/编辑/删除/颜色/线型）由 drawing-bridge + 库内置行为承担。
 // ============================================================
 
 import React, { useEffect, useRef, useState } from 'react'
 import type { DrawingKind } from 'lightweight-charts-drawing'
-import { MousePointer2, PenLine, Trash2, ChevronRight } from 'lucide-react'
+import { MousePointer2, PenLine, Trash2, ChevronRight, Link2, Link2Off } from 'lucide-react'
 import clsx from 'clsx'
 import { useT } from '../../i18n'
+import { getDrawingIconRaw } from './drawing-icon-map'
+
+/** 官方画线图标：内联官方 SVG path，currentColor 继承按钮文字色，16–18px 等比显示 */
+function DrawingIcon({ kind }: { kind: string }): React.JSX.Element | null {
+  const raw = getDrawingIconRaw(kind)
+  if (!raw) return null
+  return (
+    <svg
+      viewBox="0 0 28 28"
+      width={14}
+      height={14}
+      fill="currentColor"
+      aria-hidden="true"
+      className="shrink-0"
+      dangerouslySetInnerHTML={{ __html: raw }}
+    />
+  )
+}
 
 /** 工具分类（参照 TradingView 工具栏分组） */
 type Cat =
@@ -170,11 +188,19 @@ interface Props {
   onToolChange: (kind: DrawingKind | null) => void
   /** 清空本窗全部画线 */
   onClearAll: () => void
+  /**
+   * F8：画线同步开关。传入后显示链环按钮（开=Link2 / 关=Link2Off）；
+   * 不传则不显示（无同步概念的纯展示场景）。
+   */
+  drawingSync?: boolean
+  onToggleSync?: () => void
+  /** 参与同步的窗口数，显示在链环按钮 title 的「同步至 N 窗」提示里 */
+  syncWindowCount?: number
   /** 紧凑模式（副图格子里用）：只显示光标 + 工具 + 清空 */
   compact?: boolean
 }
 
-export function DrawingToolbar({ tool, onToolChange, onClearAll, compact = false }: Props): React.JSX.Element {
+export function DrawingToolbar({ tool, onToolChange, onClearAll, drawingSync, onToggleSync, syncWindowCount, compact = false }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const [open, setOpen] = useState(false)
   const [expandedCat, setExpandedCat] = useState<Cat | null>(null)
@@ -249,6 +275,27 @@ export function DrawingToolbar({ tool, onToolChange, onClearAll, compact = false
         t('training.clearDrawings'),
         <Trash2 size={12} />
       )}
+      {/* F8：画线同步开关（链环图标，紫字淡紫底选中态，无渐变） */}
+      {onToggleSync && (
+        <button
+          onClick={onToggleSync}
+          title={
+            (drawingSync ? t('training.drawingSyncOn') : t('training.drawingSyncOff')) +
+            (drawingSync && syncWindowCount && syncWindowCount > 1
+              ? ` · ${t('training.syncToWindows', { n: syncWindowCount })}`
+              : '')
+          }
+          aria-pressed={!!drawingSync}
+          className={clsx(
+            'flex h-6 w-6 items-center justify-center rounded transition-colors',
+            drawingSync
+              ? 'bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
+          )}
+        >
+          {drawingSync ? <Link2 size={12} /> : <Link2Off size={12} />}
+        </button>
+      )}
 
       {open && (
         <div
@@ -292,7 +339,10 @@ export function DrawingToolbar({ tool, onToolChange, onClearAll, compact = false
                           : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
                       )}
                     >
-                      {name(m)}
+                      <span className="flex items-center gap-1">
+                        <DrawingIcon kind={m.kind} />
+                        <span className="truncate">{name(m)}</span>
+                      </span>
                     </button>
                   ))}
                 </div>

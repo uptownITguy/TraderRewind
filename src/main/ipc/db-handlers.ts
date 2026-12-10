@@ -3,21 +3,43 @@
 // 行情库（market.db）与训练库（training.db）分别访问
 // ============================================================
 
-import { ipcMain } from 'electron'
+import { app, ipcMain } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { IPC } from '@shared/constants/ipc'
+
+/**
+ * 临时诊断落盘（定位「后退 K 线后无法回放」，定位后移除）。
+ * 主进程 DB handler 与渲染层（经 DIAG_REPLAY_LOG IPC）都写同一个文件，
+ * 用到达时间戳可判断 completeSession / rollbackSession 的先后顺序。
+ */
+const REPLAY_DIAG_FILE = 'replay-retreat-diagnostic.log'
+function diagLine(scope: string, msg: string): void {
+  try {
+    const line = `${new Date().toISOString()} [${scope}] ${msg}\n`
+    appendFileSync(join(app.getPath('userData'), REPLAY_DIAG_FILE), line, 'utf-8')
+  } catch { /* 诊断失败绝不影响主流程 */ }
+}
 import { getMarketDb, getTrainingDb } from '../db/connection'
 import { loadSettings } from '../settings'
 import { fmtTzDateTime, normalizeTimezone } from '@shared/types/timezone'
 import { serializeTradeWindow } from '@shared/types/trade-window'
 import { normalizeTags } from '@shared/types/trade-tags'
 import { isChartTimeframe } from '@shared/utils/timeframe'
+import { cachedCandles, invalidateDataset } from './candle-cache'
 
 export function registerDbHandlers(): void {
   /** 行情库 */
   const m = () => getMarketDb()
   /** 训练库 */
   const t = () => getTrainingDb()
+
+  // ----- 临时诊断：渲染层日志入口（定位后退 K 线问题，定位后移除）-----
+  ipcMain.handle(IPC.DIAG_REPLAY_LOG, (_e, scope: string, msg: string) => {
+    diagLine(scope, String(msg ?? ''))
+    return true
+  })
 
   // ----- 元数据（训练库） -----
   ipcMain.handle(IPC.DB_GET_META, (_e, key: string) => {
@@ -90,6 +112,7 @@ export function registerDbHandlers(): void {
 
   ipcMain.handle(IPC.DB_DELETE_DATASET, (_e, id: number) => {
     m().prepare('DELETE FROM datasets WHERE id = ?').run(id)
+    invalidateDataset(id)
     return true
   })
 
@@ -173,6 +196,7 @@ export function registerDbHandlers(): void {
   // ----- 回测集完成 -----
   ipcMain.handle(IPC.DB_COMPLETE_SESSION, (_e, id: number) => {
     const now = Date.now()
+    diagLine('MAIN.completeSession', `ARRIVE id=${id} now=${now} (COALESCE 写 completed_at)`)
     t()
       .prepare(
         'UPDATE sessions SET completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE id = ?'
@@ -204,17 +228,44 @@ export function registerDbHandlers(): void {
     return run()
   })
 
-  ipcMain.handle(IPC.DB_LIST_COMPLETED_SESSIONS, () => {    const rows = t()
-      .prepare(
-        `SELECT s.*,
-                (SELECT COUNT(*) FROM closed_trades c WHERE c.session_id = s.id) AS trade_count,
-                (SELECT COALESCE(SUM(c.profit), 0) FROM closed_trades c WHERE c.session_id = s.id) AS total_pnl,
-                (SELECT COUNT(*) FROM closed_trades c WHERE c.session_id = s.id AND c.profit > 0) AS win_count
-           FROM sessions s
-          WHERE s.completed_at IS NOT NULL
-          ORDER BY s.completed_at DESC`
-      )
-      .all() as any[]
+  /**
+   * 「上一个」K 线：按明确清单回滚一小段。
+   * 判定在主窗 store（唯一真源），这里只执行：删平仓记录 + 其截图 +
+   * 更新余额/游标 + 可选清完成标记。持仓不落库，恢复/删除都在内存里做。
+   */
+  ipcMain.handle(IPC.DB_ROLLBACK_SESSION, (_e, payload: any) => {
+    const ids: string[] = Array.isArray(payload?.deleteTradeIds) ? payload.deleteTradeIds : []
+    const now = Date.now()
+    diagLine('MAIN.rollbackSession', `ARRIVE id=${payload?.sessionId} deleteIds=${ids.length} clearCompleted=${payload?.clearCompleted} barTime=${payload?.currentBarTime} (UPDATE completed_at=NULL? ${payload?.clearCompleted})`)
+    const run = t().transaction(() => {
+      const del = t().prepare('DELETE FROM closed_trades WHERE session_id = ? AND id = ?')
+      const delShot = t().prepare('DELETE FROM trade_screenshots WHERE session_id = ? AND trade_id = ?')
+      for (const id of ids) {
+        if (typeof id !== 'string') continue
+        del.run(payload.sessionId, id)
+        delShot.run(payload.sessionId, id)
+      }
+      const sets: string[] = ['balance = ?', 'current_index = ?', 'current_bar_time = ?', 'updated_at = ?']
+      const args: any[] = [
+        Number(payload.balance) || 0,
+        Number(payload.currentIndex) || 0,
+        payload.currentBarTime ?? null,
+        now
+      ]
+      if (payload.clearCompleted) {
+        sets.push('completed_at = NULL')
+      }
+      args.push(payload.sessionId)
+      t()
+        .prepare(`UPDATE sessions SET ${sets.join(', ')} WHERE id = ?`)
+        .run(...args)
+      return true
+    })
+    return run()
+  })
+
+  /** 给会话行补上数据集字段（symbol/timeframe/bar_count）：已完成 / 进行中两个列表共用 */
+  const enrichSessionRows = (rows: any[]): any[] => {
     if (rows.length === 0) return rows
 
     const ids = [...new Set(rows.map((r) => r.dataset_id).filter((v) => v != null))]
@@ -238,6 +289,32 @@ export function registerDbHandlers(): void {
         dataset_bar_count: d?.candle_count ?? null
       }
     })
+  }
+
+  /** 统计页共用 SELECT：trade_count / total_pnl / win_count 三个聚合子查询 */
+  const sessionStatsSelect = `
+        SELECT s.*,
+                (SELECT COUNT(*) FROM closed_trades c WHERE c.session_id = s.id) AS trade_count,
+                (SELECT COALESCE(SUM(c.profit), 0) FROM closed_trades c WHERE c.session_id = s.id) AS total_pnl,
+                (SELECT COUNT(*) FROM closed_trades c WHERE c.session_id = s.id AND c.profit > 0) AS win_count
+           FROM sessions s`
+
+  ipcMain.handle(IPC.DB_LIST_COMPLETED_SESSIONS, () => {
+    const rows = t()
+      .prepare(`${sessionStatsSelect}
+          WHERE s.completed_at IS NOT NULL
+          ORDER BY s.completed_at DESC`)
+      .all() as any[]
+    return enrichSessionRows(rows)
+  })
+
+  ipcMain.handle(IPC.DB_LIST_ACTIVE_SESSIONS, () => {
+    const rows = t()
+      .prepare(`${sessionStatsSelect}
+          WHERE s.completed_at IS NULL
+          ORDER BY COALESCE(s.end_time, s.created_at) DESC`)
+      .all() as any[]
+    return enrichSessionRows(rows)
   })
 
   ipcMain.handle(IPC.DB_SAVE_SESSION_STATE, (_e, id: number, state: any) => {
@@ -485,29 +562,33 @@ export function registerDbHandlers(): void {
   })
 
   ipcMain.handle(IPC.DB_GET_CANDLES_RANGE, (_e, datasetId: number, fromTime: number, toTime: number) => {
-    // 上限 60 万根（约 1 年 1 分钟数据），防止一次拉爆内存
-    const rows = m()
-      .prepare(
-        `SELECT time, open, high, low, close, volume
-           FROM candles
-          WHERE dataset_id = ? AND time >= ? AND time <= ?
-          ORDER BY time
-          LIMIT 600000`
-      )
-      .all(datasetId, fromTime, toTime) as any[]
+    // 浮窗反复开关 / 多浮窗共用同一区间时命中缓存，免掉重复查库 + 打包
+    const key = `${datasetId}:${fromTime}:${toTime}`
+    return cachedCandles(key, () => {
+      // 上限 60 万根（约 1 年 1 分钟数据），防止一次拉爆内存
+      const rows = m()
+        .prepare(
+          `SELECT time, open, high, low, close, volume
+             FROM candles
+            WHERE dataset_id = ? AND time >= ? AND time <= ?
+            ORDER BY time
+            LIMIT 600000`
+        )
+        .all(datasetId, fromTime, toTime) as any[]
 
-    const buffer = new ArrayBuffer(rows.length * 48) // 6 个 float64
-    const view = new Float64Array(buffer)
-    rows.forEach((row, i) => {
-      const base = i * 6
-      view[base] = row.time
-      view[base + 1] = row.open
-      view[base + 2] = row.high
-      view[base + 3] = row.low
-      view[base + 4] = row.close
-      view[base + 5] = row.volume
+      const buffer = new ArrayBuffer(rows.length * 48) // 6 个 float64
+      const view = new Float64Array(buffer)
+      rows.forEach((row, i) => {
+        const base = i * 6
+        view[base] = row.time
+        view[base + 1] = row.open
+        view[base + 2] = row.high
+        view[base + 3] = row.low
+        view[base + 4] = row.close
+        view[base + 5] = row.volume
+      })
+      return { buffer, count: rows.length }
     })
-    return { buffer, count: rows.length }
   })
 
   console.log('[IPC] Database handlers registered')

@@ -11,12 +11,50 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { SecondaryChart } from '../components/chart/SecondaryChart'
 import type { PendingOrderView } from '../components/chart/ReplayChart'
 import type { Position, ClosedTrade } from '../stores/training-store'
-import type { IndicatorInstance } from '@shared/utils/indicators'
-import { bufferToBars, type Bar } from '@shared/utils/timeframe'
-import type { ReplaySnapshot, OrderIntent } from '@shared/types/multi-window'
+import {
+  applyIndicatorOp,
+  type IndicatorId,
+  type IndicatorInstance,
+  type IndicatorKind,
+  type IndicatorOp
+} from '@shared/utils/indicators'
+import {
+  BASE_TIMEFRAMES,
+  bufferToBars,
+  timeframeSeconds,
+  type Bar
+} from '@shared/utils/timeframe'
+import { CLOSE_ALL_PRESS_MS } from '@shared/constants/trading'
+import { MAX_TRADE_TAGS } from '../stores/training-store'
+import { NoteModal, type NoteModalHandle, type NoteModalPayload } from '../components/common/NoteModal'
+import type {
+  ReplaySnapshot,
+  OrderIntent,
+  ReplayCommand,
+  OrderResult,
+  DrawingPatch,
+  PaneState
+} from '@shared/types/multi-window'
+import {
+  clearPaneDrawings,
+  mergeSharedDisplay,
+  ownersFromPatch,
+  reconcileDrawingChange,
+  seedPrivateMeta,
+  splitByScope,
+  type DrawingMetaMap,
+  type DrawingOwners
+} from '@shared/utils/drawing-scope'
+import type { DrawingKind } from 'lightweight-charts-drawing'
+import type { SavedDrawing } from '../stores/training-store'
 import { useTimezoneStore } from '../stores/timezone-store'
-import { useLocaleStore } from '../i18n'
-import { useChartThemeStore } from '../stores/chart-theme-store'
+import { useLocaleStore, useT } from '../i18n'
+import { applyUiScheme, syncNativeTheme, useChartThemeStore } from '../stores/chart-theme-store'
+import { normalizeTheme } from '@shared/types/chart-theme'
+import { GroupedDrawingToolbar } from '../components/chart/GroupedDrawingToolbar'
+import { IndicatorMenuButton } from '../components/chart/IndicatorMenuButton'
+import { useDisplayScale } from '../hooks/useDisplayScale'
+import clsx from 'clsx'
 
 const params = new URLSearchParams(window.location.search)
 const PANE_ID = params.get('pane') || `popup-${Date.now()}`
@@ -27,58 +65,318 @@ function readPaneState(raw: unknown): {
   follow?: boolean
   overlays?: IndicatorInstance[]
   subPanes?: IndicatorInstance[]
+  /** 本窗显示列表（共享 + 私有）；历史线默认私有 */
+  drawings?: SavedDrawing[]
+  drawingMeta?: PaneState['drawingMeta']
 } {
   return (raw ?? {}) as ReturnType<typeof readPaneState>
 }
 
 export function PopupApp(): React.JSX.Element {
+  const { t } = useT()
   const [snapshot, setSnapshot] = useState<ReplaySnapshot | null>(null)
   const [rawBars, setRawBars] = useState<Bar[]>([])
   const [tf, setTf] = useState<string>(params.get('tf') || 'M5')
-  const [follow] = useState<boolean>(false)
+  // 跟随状态与分屏一致：默认跟随（分屏格子默认就是 true），弹出后从格子状态继承。
+  // 浮窗没有主图实例可跟，这个开关在浮窗里落地为「跟随最新 K 线」。
+  const [follow, setFollow] = useState<boolean>(true)
   const [overlays, setOverlays] = useState<IndicatorInstance[]>([])
   const [subPanes, setSubPanes] = useState<IndicatorInstance[]>([])
   const [toast, setToast] = useState<string | null>(null)
+  // F8：弹窗画线本地副本 + 版本号 + 同步开关 + 当前工具
+  const [drawings, setDrawings] = useState<SavedDrawing[]>([])
+  const [drawingsVersion, setDrawingsVersion] = useState(0)
+  const [drawingSync, setDrawingSync] = useState(false)
+  const [tool, setTool] = useState<DrawingKind | null>(null)
+  // 焦点窗高亮 + 参与同步的窗口数（来自主进程广播）
+  const [isFocusedPane, setIsFocusedPane] = useState(false)
+  const [syncWindowCount, setSyncWindowCount] = useState(1)
+  /** 同步提示要避开左侧工具栏；宽度与工具栏同公式按 scale 推导 */
+  const scale = useDisplayScale()
+  const toolbarW =
+    Math.round(32 * scale) + 2 * Math.round(10 * scale) + 2 * Math.max(1, Math.round(scale))
 
   const initializedRef = useRef(false)
   const snapshotRef = useRef<ReplaySnapshot | null>(null)
   snapshotRef.current = snapshot
-  const paneStateRef = useRef({ tf, overlays, subPanes })
-  paneStateRef.current = { tf, overlays, subPanes }
+  /** bug7 B3：浮窗显示列表的即时值 + 旁挂归属表（与主窗/副窗同构） */
+  const drawingsRef = useRef<SavedDrawing[]>(drawings)
+  drawingsRef.current = drawings
+  const drawingMetaRef = useRef<DrawingMetaMap>(new Map())
+  const paneStateRef = useRef({ tf, follow, overlays, subPanes, drawings, drawingSync })
+  paneStateRef.current = { tf, follow, overlays, subPanes, drawings, drawingSync }
+  /** 跟随状态即时值：快照首帧继承与按钮切换都会写它，供 toggle 读最新态 */
+  const followRef = useRef(follow)
+  followRef.current = follow
+  /** 上一帧的同步开关：false→true 时无论版本是否变化都要拉一次共享池 */
+  const prevSyncRef = useRef(false)
+  /** 工具武装态：主窗快照是权威，浮窗点工具时先乐观更新并上报 */
+  const toolRef = useRef<DrawingKind | null>(tool)
+  toolRef.current = tool
+  /** 已上报但还没在主窗快照里回显的工具，回显前不被旧快照覆盖 */
+  const toolIntentRef = useRef<{ value: DrawingKind | null; at: number } | null>(null)
+
+  /** V25：浮窗本地归位序号（不读主窗快照，Space 只动本窗） */
+  const [popupRecenterSeq, setPopupRecenterSeq] = useState(0)
+  /** V25：备注框草稿的本地镜像；真源在主窗，seq 用来压住 150ms 回声 */
+  const noteDraftRef = useRef<{
+    side: 'buy' | 'sell'
+    note: string
+    tags: string[]
+    seq: number
+  } | null>(null)
+  const [noteDraft, setNoteDraft] = useState<{
+    side: 'buy' | 'sell'
+    note: string
+    tags: string[]
+    seq: number
+  } | null>(null)
+  const noteModalRef = useRef<NoteModalHandle>(null)
+  const lastCPressRef = useRef(0)
+
+  /** 浮窗点工具 / 落笔结束：本地先更新，同时上报主窗，由快照同步到其它窗 */
+  const setToolGlobal = useCallback((next: DrawingKind | null): void => {
+    toolRef.current = next
+    setTool(next)
+    toolIntentRef.current = { value: next, at: performance.now() }
+    window.api.reportDrawingTool(next)
+  }, [])
+  /**
+   * 画线版本的权威副本。
+   * 订阅回调和首帧拉全量都读它，避免把 drawingsVersion 放进 effect 依赖：
+   * 版本一推进就退订重订，重订之间的补丁会丢。
+   */
+  const drawingsVersionRef = useRef(0)
 
   // 主题/时区/语言：与主窗口同一套（设置经 IPC 读，会话时区随快照）
   useEffect(() => {
     void useChartThemeStore.getState().load()
     void useTimezoneStore.getState().load()
     void useLocaleStore.getState().load()
+
+    // T3/T4：订阅主窗写盘成功后的即时广播——K 线色 + 本窗 UI 配色 + 原生标题栏一起切。
+    // 首帧 load() 保留（覆盖订阅建立前就切了主题的情况）；浮窗只应用不广播，避免回环。
+    const off = window.api.onChartThemeBroadcast((raw: unknown) => {
+      const next = normalizeTheme(raw)
+      useChartThemeStore.setState({ theme: next })
+      applyUiScheme(next)
+      syncNativeTheme()
+    })
+    return off
   }, [])
 
-  // 订阅回放快照
+  /**
+   * 焦点上报：浮窗 mount 即上报一次（首笔画线前必须让主进程认得广播源），
+   * window focus 再兜底。同时订阅主进程广播，做焦点高亮 + 同步窗数提示。
+   */
   useEffect(() => {
-    return window.api.onSyncState((s: ReplaySnapshot) => {
+    window.api.reportFocus(PANE_ID)
+    const onFocus = (): void => window.api.reportFocus(PANE_ID)
+    window.addEventListener('focus', onFocus)
+    const off = window.api.onFocusPane((state: { focusedPaneId: string | null; windowCount: number }) => {
+      setIsFocusedPane(state.focusedPaneId === PANE_ID)
+      setSyncWindowCount(state.windowCount)
+    })
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      off()
+    }
+  }, [])
+
+  /**
+   * F5：首帧唯一可靠路径 = renderer mount 后「先订阅、再主动拉取」。
+   * did-finish-load 时 React 未 mount，主进程直发同样丢消息（B4），故不依赖推送。
+   */
+  useEffect(() => {
+    const applySnapshot = (s: ReplaySnapshot | null): void => {
+      if (!s) return
       setSnapshot(s)
+      // V25：备注草稿以主窗为真源；本地 seq 更大说明是刚敲的内容，不被回声顶掉
+      const incoming = s.noteModalOpen ? s.noteDraft : null
+      if (!incoming) {
+        if (noteDraftRef.current) {
+          noteDraftRef.current = null
+          setNoteDraft(null)
+        }
+      } else if (!noteDraftRef.current || incoming.seq > noteDraftRef.current.seq) {
+        const copy = { ...incoming, tags: [...incoming.tags] }
+        noteDraftRef.current = copy
+        setNoteDraft(copy)
+      }
       if (s.timezone) useTimezoneStore.getState().useSessionTimezone(s.timezone)
       // 第一次拿到快照：用主窗口保存的格子状态初始化本窗
       if (!initializedRef.current && s.paneStates) {
         initializedRef.current = true
         const init = readPaneState(s.paneStates[PANE_ID])
         if (init.tf) setTf(init.tf)
+        // 与分屏保持一致：格子存了跟随状态就继承，没存过沿用默认 true（跟随）
+        if (typeof init.follow === 'boolean') {
+          followRef.current = init.follow
+          setFollow(init.follow)
+        }
         if (Array.isArray(init.overlays)) setOverlays(init.overlays)
         if (Array.isArray(init.subPanes)) setSubPanes(init.subPanes)
+        // bug7 B3：恢复本窗显示列表。归属随回写一起恢复；没有归属记录的历史线一律 private。
+        // 即使此刻同步开着也要恢复私有线——共享池随后由 getDrawings 合并进来，不再全量覆盖。
+        if (Array.isArray(init.drawings)) {
+          const list = init.drawings as SavedDrawing[]
+          if (init.drawingMeta && typeof init.drawingMeta === 'object') {
+            const meta: DrawingMetaMap = new Map()
+            for (const [id, m] of Object.entries(init.drawingMeta)) {
+              if (m && (m.scope === 'shared' || m.scope === 'private') && typeof m.ownerPaneId === 'string') {
+                meta.set(id, { scope: m.scope, ownerPaneId: m.ownerPaneId })
+              }
+            }
+            drawingMetaRef.current = meta
+          } else {
+            drawingMetaRef.current = seedPrivateMeta(list, PANE_ID)
+          }
+          drawingsRef.current = list
+          setDrawings(list)
+        }
       }
+      // F8：同步开关来自快照；开启且本地版本落后时拉全量画线
+      const syncJustOn = !!s.drawingSync && !prevSyncRef.current
+      prevSyncRef.current = !!s.drawingSync
+      setDrawingSync(!!s.drawingSync)
+      // 画线工具：主窗快照是权威；自己刚上报还没回显的那一笔先不覆盖
+      const snapTool = (s.drawingTool ?? null) as DrawingKind | null
+      const pending = toolIntentRef.current
+      // 主窗没响应（例如正在关闭）时也不能一直挡着后续快照
+      if (pending && performance.now() - pending.at > 1000) toolIntentRef.current = null
+      if (!toolIntentRef.current) {
+        if (toolRef.current !== snapTool) {
+          toolRef.current = snapTool
+          setTool(snapTool)
+        }
+      } else if (snapTool === toolIntentRef.current.value) {
+        toolIntentRef.current = null
+      }
+      if (s.drawingSync && (syncJustOn || s.drawingsVersion > drawingsVersionRef.current)) {
+        void window.api
+          .getDrawings()
+          .then((p: { drawings?: unknown[]; version?: number; owners?: Record<string, string> }) => {
+            if (!p || !Array.isArray(p.drawings)) return
+            // 拉取期间可能又有新补丁进来：正常只接受更新的版本；
+            // 开关刚打开时版本可能相同，仍放行这一次以对齐共享池。
+            if (
+              typeof p.version !== 'number' ||
+              p.version < drawingsVersionRef.current ||
+              (p.version === drawingsVersionRef.current && !syncJustOn)
+            ) return
+            // B3：只替换 shared 部分，本窗私有线原样保留（bug5 D4 全量覆盖已废弃）
+            const priv = splitByScope(drawingsRef.current, drawingMetaRef.current).private
+            const display = mergeSharedDisplay(
+              p.drawings as SavedDrawing[],
+              priv,
+              drawingMetaRef.current,
+              ownersFromPatch(p.owners)
+            )
+            drawingsRef.current = display
+            setDrawings(display)
+            drawingsVersionRef.current = p.version
+            setDrawingsVersion(p.version)
+          })
+      }
+    }
+
+    // 先注册订阅，再拉取，避免拉取回调与广播回调交错导致重复初始化
+    const off = window.api.onSyncState((s: ReplaySnapshot) => applySnapshot(s))
+    void window.api.getSyncState().then((s: ReplaySnapshot | null) => applySnapshot(s))
+    return off
+  }, [])
+
+  /**
+   * F8：订阅画线补丁（事件式增量，不进 150ms 高频快照）。
+   * 来源是自己发出的补丁忽略，防 A→主→B→A 回环；双轨模型下共享池始终存在，
+   * 同步关时也接收共享池重组（例如按焦点窗清空），只替换 shared 部分。
+   *
+   * 版本比较读 ref、effect 保持 []：每收到一笔就退订重订会丢窗口期的补丁。
+   */
+  useEffect(() => {
+    return window.api.onDrawingsPatch((patch: DrawingPatch) => {
+      if (!patch || patch.sourcePaneId === PANE_ID) return
+      if (patch.version <= drawingsVersionRef.current) return
+      const owners = ownersFromPatch(patch.op === 'replace' ? patch.owners : undefined)
+      let shared: SavedDrawing[]
+      if (patch.op === 'replace') shared = patch.drawings as SavedDrawing[]
+      else if (patch.op === 'clear') shared = []
+      else {
+        const prevShared = splitByScope(drawingsRef.current, drawingMetaRef.current).shared
+        if (patch.op === 'add' || patch.op === 'update') {
+          const d = patch.drawing as SavedDrawing
+          const idx = prevShared.findIndex((x) => x.id === d.id)
+          shared = idx >= 0 ? [...prevShared.slice(0, idx), d, ...prevShared.slice(idx + 1)] : [...prevShared, d]
+        } else if (patch.op === 'remove') {
+          shared = prevShared.filter((x) => x.id !== patch.id)
+        } else return
+      }
+      const priv = splitByScope(drawingsRef.current, drawingMetaRef.current).private
+      const display = mergeSharedDisplay(shared, priv, drawingMetaRef.current, owners)
+      drawingsRef.current = display
+      setDrawings(display)
+      drawingsVersionRef.current = patch.version
+      setDrawingsVersion(patch.version)
     })
   }, [])
 
-  // K 线：按会话区间一次性取全量（回放只揭示、不新增数据）
-  const dataKey = snapshot?.datasetId ? `${snapshot.datasetId}:${snapshot.fetchStart}:${snapshot.sessionEnd}` : null
+  /** 本窗画线变化 → 只发布 shared 子集；版本交主进程分配，用回执追平本地 */
+  const publishDrawings = useCallback((nextShared: SavedDrawing[], owners?: DrawingOwners): void => {
+    const payloadOwners: DrawingOwners =
+      owners ?? Object.fromEntries(nextShared.map((d) => [String(d.id), PANE_ID]))
+    void window.api
+      .publishDrawingsPatch({
+        op: 'replace',
+        drawings: nextShared,
+        version: 0,
+        sourcePaneId: PANE_ID,
+        owners: payloadOwners
+      })
+      .then((r: { ok?: boolean; version?: number }) => {
+        if (r?.ok && typeof r.version === 'number') {
+          if (r.version > drawingsVersionRef.current) {
+            drawingsVersionRef.current = r.version
+            setDrawingsVersion(r.version)
+          }
+          return
+        }
+        // 发布失败：回拉权威缓存的共享部分，与本窗私有线重新合并
+        void window.api
+          .getDrawings()
+          .then((p: { drawings?: unknown[]; version?: number; owners?: Record<string, string> }) => {
+            if (!p || !Array.isArray(p.drawings)) return
+            if (typeof p.version === 'number' && p.version < drawingsVersionRef.current) return
+            const display = mergeSharedDisplay(
+              p.drawings as SavedDrawing[],
+              splitByScope(drawingsRef.current, drawingMetaRef.current).private,
+              drawingMetaRef.current,
+              ownersFromPatch(p.owners)
+            )
+            drawingsRef.current = display
+            setDrawings(display)
+            if (typeof p.version === 'number' && p.version > drawingsVersionRef.current) {
+              drawingsVersionRef.current = p.version
+              setDrawingsVersion(p.version)
+            }
+          })
+      })
+  }, [])
+
+  // K 线：按主窗实际加载的区间一次性取全量（回放只揭示、不新增数据）
+  // 用主窗快照的 barsFirst/barsLast，保证浮窗与主窗是同一批数据——
+  // 不用 fetchStart/sessionEnd 自行推断，否则会话区间被夹断时浮窗数据末端
+  // 会早于回放游标，revealTime 越界后 bars 恒定、画面卡死。
+  const dataKey = snapshot?.datasetId && snapshot.barsLast > 0
+    ? `${snapshot.datasetId}:${snapshot.barsFirst}:${snapshot.barsLast}`
+    : null
   useEffect(() => {
     if (!dataKey || !snapshot?.datasetId) return
     let cancelled = false
     ;(async () => {
       const range: any = await window.api.getCandlesRange(
         snapshot.datasetId!,
-        snapshot.fetchStart,
-        snapshot.sessionEnd
+        snapshot.barsFirst,
+        snapshot.barsLast
       )
       if (cancelled) return
       setRawBars(range?.buffer ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0) : [])
@@ -91,47 +389,341 @@ export function PopupApp(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dataKey])
 
+  /**
+   * 浮窗点链环：请求主窗切换同步（开关真源仍在主窗）。
+   * bug7 B3 废弃 bug5 D4：不再随请求带画线快照——开关不回溯改变已有线归属。
+   * 不做乐观更新——150ms 快照会把主窗结果带回来，图标状态以快照为准。
+   */
+  const requestSyncToggle = useCallback((): void => {
+    void window.api
+      .requestSyncToggle({ paneId: PANE_ID })
+      .then((r: { ok?: boolean }) => {
+        if (!r?.ok) {
+          setToast('切换画线同步失败')
+          setTimeout(() => setToast(null), 2500)
+        }
+      })
+  }, [])
+
   /** 下单意图：弹窗唯一的交易通道 */
-  const submit = useCallback(async (intent: OrderIntent): Promise<boolean> => {
-    const result = await window.api.submitOrderIntent(intent)
-    if (!result?.ok) {
-      setToast(result?.error || '下单失败')
-      setTimeout(() => setToast(null), 2500)
-      return false
-    }
-    return true
+  const showToast = useCallback((msg: string): void => {
+    setToast(msg)
+    setTimeout(() => setToast(null), 2500)
   }, [])
 
-  /** 格子状态回写主窗口（关闭弹窗后主窗按这个恢复格子） */
-  const pushPaneState = useCallback(() => {
+  const submit = useCallback(
+    async (intent: OrderIntent): Promise<boolean> => {
+      const result = (await window.api.submitOrderIntent(intent)) as OrderResult
+      if (!result?.ok) {
+        showToast(result?.error || '下单失败')
+        return false
+      }
+      return true
+    },
+    [showToast]
+  )
+
+  /** V25：回放指令统一通道；执行端在主窗，浮窗不直接改 store */
+  const sendReplay = useCallback(
+    async (cmd: ReplayCommand): Promise<void> => {
+      const result = (await window.api.submitReplayCommand(cmd)) as OrderResult
+      if (!result?.ok) showToast(result?.error || '操作失败')
+    },
+    [showToast]
+  )
+
+  /** V25：本地草稿 + 回写主窗；回执的 noteSeq 追平本地序号 */
+  const changeNote = useCallback(
+    (payload: NoteModalPayload): void => {
+      const prev = noteDraftRef.current
+      if (!prev) return
+      const seq = prev.seq + 1
+      const next = { ...prev, note: payload.note, tags: [...payload.tags], seq }
+      noteDraftRef.current = next
+      setNoteDraft(next)
+      void window.api
+        .submitOrderIntent({ type: 'noteDraftChange', note: payload.note, tags: payload.tags })
+        .then((result: OrderResult) => {
+          if (typeof result?.noteSeq === 'number' && result.noteSeq > seq) {
+            const cur = noteDraftRef.current
+            if (cur) {
+              const fixed = { ...cur, seq: result.noteSeq }
+              noteDraftRef.current = fixed
+              setNoteDraft(fixed)
+            }
+          }
+        })
+    },
+    []
+  )
+
+  const closeNote = useCallback((): void => {
+    noteDraftRef.current = null
+    setNoteDraft(null)
+    void submit({ type: 'closeNoteModal' })
+  }, [submit])
+
+  const submitNote = useCallback(
+    (withNote: boolean, payload: NoteModalPayload): void => {
+      void submit({
+        type: 'noteSubmit',
+        note: payload.note,
+        tags: payload.tags,
+        withNote
+      }).then((ok) => {
+        if (ok) {
+          noteDraftRef.current = null
+          setNoteDraft(null)
+        }
+      })
+    },
+    [submit]
+  )
+
+  /**
+   * 格子状态回写主窗口（关闭弹窗后主窗按这个恢复格子）。
+   * drawingsOverride 供画线变化时用：setDrawings 后 ref 还是上一帧，不能靠 ref 读新值。
+   * B3：显示列表与旁挂归属一起回写；归属只在同会话内有效，跨会话恢复一律 private。
+   */
+  const pushPaneState = useCallback((drawingsOverride?: SavedDrawing[]) => {
     const s = paneStateRef.current
-    window.api.pushPaneState(PANE_ID, { tf: s.tf, follow: false, overlays: s.overlays, subPanes: s.subPanes })
+    const display = drawingsOverride ?? drawingsRef.current
+    window.api.pushPaneState(PANE_ID, {
+      tf: s.tf,
+      // 回写真实跟随状态（与分屏格子同源），关掉浮窗后主窗按这个恢复
+      follow: s.follow,
+      overlays: s.overlays,
+      subPanes: s.subPanes,
+      drawings: display,
+      drawingMeta: Object.fromEntries(drawingMetaRef.current)
+    })
   }, [])
 
-  // B/S/Enter/Esc 快捷键（票面流：arm → 拖线 → confirm）
+  /**
+   * 本窗指标增删改：与主图/分屏副窗共用 applyIndicatorOp，只传本窗自己的 list。
+   * 上限校验在同函数里（ok:false 时不改动）；同步返回 ok 供主窗回执。
+   * 用 paneStateRef 读最新 list（它在每次渲染时同步更新），不依赖 setState
+   * updater 的执行时机——否则回执可能在 updater 跑之前就发出、永远拿到 true。
+   */
+  const runIndicatorOp = useCallback(
+    (kind: 'overlay' | 'sub', cmd: IndicatorOp): boolean => {
+      const s = paneStateRef.current
+      const r = applyIndicatorOp(kind === 'overlay' ? s.overlays : s.subPanes, cmd, kind)
+      if (!r.ok) return false
+      if (kind === 'overlay') setOverlays(r.list)
+      else setSubPanes(r.list)
+      // 等本次 state 提交、paneStateRef 更新后再回写主窗
+      setTimeout(pushPaneState, 0)
+      return true
+    },
+    [pushPaneState]
+  )
+
+  /** 浮窗本地指标菜单的添加入口：把 (kind,id) 包成 applyIndicatorOp 的 add 命令 */
+  const onAddLocalIndicator = useCallback(
+    (kind: IndicatorKind, id: IndicatorId): boolean => runIndicatorOp(kind, { op: 'add', id }),
+    [runIndicatorOp]
+  )
+
+  /** 接收主窗口转来的指标操作：按 paneId 单投，只改本窗，不广播到其他窗 */
+  useEffect(() => {
+    return window.api.onIndicatorCommand(
+      (id: number, payload: { kind: 'overlay' | 'sub'; cmd: IndicatorOp }) => {
+        if (!payload || (payload.kind !== 'overlay' && payload.kind !== 'sub')) {
+          window.api.replyIndicatorCommand(id, { ok: false })
+          return
+        }
+        const ok = runIndicatorOp(payload.kind, payload.cmd)
+        window.api.replyIndicatorCommand(id, { ok })
+      }
+    )
+  }, [runIndicatorOp])
+
+  /** 浮窗图例的 5 个操作：本地执行同一算法 + 回写，与主窗/副窗语义一致 */
+  const onIndicatorParams = useCallback(
+    (kind: 'overlay' | 'sub', uid: string, key: string, value: number) =>
+      runIndicatorOp(kind, { op: 'params', uid, key, value }),
+    [runIndicatorOp]
+  )
+  const onIndicatorColor = useCallback(
+    (kind: 'overlay' | 'sub', uid: string, slot: string, color: string) =>
+      runIndicatorOp(kind, { op: 'color', uid, slot, color }),
+    [runIndicatorOp]
+  )
+  const onIndicatorReset = useCallback(
+    (kind: 'overlay' | 'sub', uid: string) => runIndicatorOp(kind, { op: 'reset', uid }),
+    [runIndicatorOp]
+  )
+  const onIndicatorRemove = useCallback(
+    (kind: 'overlay' | 'sub', uid: string) => runIndicatorOp(kind, { op: 'remove', uid }),
+    [runIndicatorOp]
+  )
+  const onIndicatorHidden = useCallback(
+    (kind: 'overlay' | 'sub', uid: string, hidden: boolean) =>
+      runIndicatorOp(kind, { op: 'hidden', uid, hidden }),
+    [runIndicatorOp]
+  )
+
+  /**
+   * B4：浮窗清空——只删本窗私有线 + 本窗画出的共享线，
+   * 其他窗画的共享线保留并通过 replace 广播重组（清空是主动操作，不受同步开关限制）。
+   */
+  const clearFocusedDrawings = useCallback((): void => {
+    const kept = clearPaneDrawings(drawingsRef.current, drawingMetaRef.current, PANE_ID)
+    drawingsRef.current = kept
+    setDrawings(kept)
+    pushPaneState(kept)
+    const { shared, owners } = splitByScope(kept, drawingMetaRef.current)
+    publishDrawings(shared, owners)
+  }, [publishDrawings, pushPaneState])
+
+  /** 浮窗抬头「跟随 / 独立」：切本窗状态并回写主窗格子，与分屏同一套语义 */
+  const toggleFollow = useCallback((): void => {
+    const next = !followRef.current
+    followRef.current = next
+    setFollow(next)
+    window.api.pushPaneState(PANE_ID, {
+      tf: paneStateRef.current.tf,
+      follow: next,
+      overlays: paneStateRef.current.overlays,
+      subPanes: paneStateRef.current.subPanes,
+      drawings: drawingsRef.current,
+      drawingMeta: Object.fromEntries(drawingMetaRef.current)
+    })
+  }, [])
+
+  /**
+   * V25：浮窗键位逐键向主窗看齐。
+   * 优先级：输入框 → 备注框 → 待确认票面 → 全局回放/交易/视图键。
+   */
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const target = e.target as HTMLElement | null
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) return
+      if (e.defaultPrevented) return
       const s = snapshotRef.current
       if (!s?.sessionActive) return
       const key = e.key.toLowerCase()
-      if ((key === 'b' || key === 's') && !s.pendingView) {
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
+      const side = key === 'b' ? 'buy' : key === 's' ? 'sell' : null
+      const note = noteDraftRef.current
+      const stepTf = paneStateRef.current.tf
+      const stepSeconds = timeframeSeconds(stepTf)
+
+      // ① 备注框打开：同方向提交、反方向换单、Esc 关备注；回放键一律不响应
+      if (note) {
+        if (side && plain) {
+          e.preventDefault()
+          if (note.side === side) {
+            noteModalRef.current?.submit(note.note.trim() === '' ? false : true)
+          } else {
+            closeNote()
+            void submit({ type: 'pendingArm', side })
+          }
+        } else if (key === 'escape' && plain) {
+          e.preventDefault()
+          closeNote()
+        }
+        return
+      }
+
+      // ② 待确认票面：只认 B/S/Esc，与主窗「备注框未开」时同义
+      if (s.pendingView) {
+        if (side && plain) {
+          e.preventDefault()
+          if (!s.canTrade) {
+            showToast(s.tradeBlockReason || '当前时段不可交易')
+            return
+          }
+          // 同方向 = 确认进备注；反方向 = 换单（与主窗 beginOrder 替换票面同义）
+          if (s.pendingView && (s.pendingView as PendingOrderView).side !== side) {
+            void submit({ type: 'pendingArm', side })
+          } else {
+            void submit({ type: 'pendingConfirm' })
+          }
+        } else if (key === 'escape' && plain) {
+          e.preventDefault()
+          void submit({ type: 'pendingCancel' })
+        }
+        return
+      }
+
+      // ③ 全局键：回放 / 手数 / 平仓 / 归位 / 周期
+      if (side && plain) {
+        e.preventDefault()
         if (!s.canTrade) {
-          setToast(s.tradeBlockReason || '当前时段不可交易')
-          setTimeout(() => setToast(null), 2500)
+          showToast(s.tradeBlockReason || '当前时段不可交易')
           return
         }
-        void submit({ type: 'pendingArm', side: key === 'b' ? 'buy' : 'sell' })
-      } else if (key === 'enter' && s.pendingView) {
-        void submit({ type: 'pendingConfirm' })
-      } else if (key === 'escape' && s.pendingView) {
-        void submit({ type: 'pendingCancel' })
+        void submit({ type: 'pendingArm', side })
+        return
+      }
+      if (key === 'enter' && plain) {
+        e.preventDefault()
+        void sendReplay({ type: 'togglePlay', stepSeconds, tf: stepTf })
+        return
+      }
+      if (key === 'escape' && plain) {
+        e.preventDefault()
+        void sendReplay({ type: 'clearFocus' })
+        return
+      }
+      if (key === 'arrowright' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault()
+        void sendReplay({ type: 'nextBar', stepSeconds, tf: stepTf })
+        return
+      }
+      if (key === 'arrowleft' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault()
+        void sendReplay({ type: 'prevBar', stepSeconds, tf: stepTf })
+        return
+      }
+      if (key === 't' && plain) {
+        e.preventDefault()
+        void sendReplay({ type: 'nextWindow' })
+        return
+      }
+      if (key === 'c' && plain) {
+        e.preventDefault()
+        if ((s.positions as unknown[]).length === 0) return
+        const now = Date.now()
+        const doubled = now - lastCPressRef.current <= CLOSE_ALL_PRESS_MS
+        lastCPressRef.current = now
+        void submit({ type: doubled ? 'closeAll' : 'closeOldest', reason: 'manual' })
+        return
+      }
+      if (key === 'arrowup' || key === 'arrowdown') {
+        if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault()
+          void sendReplay({ type: 'lotStep', dir: key === 'arrowup' ? 1 : -1, big: false })
+        } else if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault()
+          void sendReplay({ type: 'lotStep', dir: key === 'arrowup' ? 1 : -1, big: true })
+        }
+        return
+      }
+      if (key === ' ' && plain) {
+        e.preventDefault()
+        setPopupRecenterSeq((n) => n + 1)
+        return
+      }
+      if ((key === 'arrowleft' || key === 'arrowright') && plain) {
+        e.preventDefault()
+        const i = BASE_TIMEFRAMES.findIndex((o) => o.id === paneStateRef.current.tf)
+        const step = key === 'arrowright' ? 1 : -1
+        const next = BASE_TIMEFRAMES[(i + step + BASE_TIMEFRAMES.length) % BASE_TIMEFRAMES.length]
+        if (next) {
+          setTf(next.id)
+          setTimeout(pushPaneState, 0)
+        }
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [submit])
+  }, [submit, sendReplay, closeNote, showToast, pushPaneState])
 
   const pendingView = (snapshot?.pendingView ?? null) as PendingOrderView | null
   const positions = (snapshot?.positions ?? []) as Position[]
@@ -145,28 +737,46 @@ export function PopupApp(): React.JSX.Element {
   const view = useMemo(() => {
     if (!snapshot) {
       return (
-        <div className="flex h-full items-center justify-center text-[12px] text-neutral-500">
-          等待主窗口推回放状态…
+        <div className="flex h-full items-center justify-center bg-[var(--surface-0)] text-[12px] text-[var(--text-muted)]">
+          正在连接主窗口…
         </div>
       )
     }
     if (!snapshot.sessionActive) {
       return (
-        <div className="flex h-full items-center justify-center text-[12px] text-neutral-500">
+        <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-secondary)]">
           主窗口尚未打开回测会话
         </div>
       )
     }
     if (rawBars.length === 0) {
       return (
-        <div className="flex h-full items-center justify-center text-[12px] text-neutral-500">K 线加载中…</div>
+        <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-secondary)]">K 线加载中…</div>
       )
     }
     return (
+      <div className="flex h-full min-h-0 flex-col">
+      <div className="flex min-h-0 flex-1">
+      {/* 全宽抬头（V3 A3）：工具栏顶部让出 36px 给横跨整窗的标题栏。
+          只下移工具栏本身，滚动起点跟着降，13 组按钮不丢、仍可滚动。 */}
+      <div className="shrink-0" style={{ paddingTop: 'var(--titlebar-h)' }}>
+      {/* 浮窗也用 TradingView 式 13 分组工具栏；链环可切，经三段式交给主窗执行 */}
+      <GroupedDrawingToolbar
+        tool={tool}
+        onToolChange={setToolGlobal}
+        onClearAll={clearFocusedDrawings}
+        drawingSync={drawingSync}
+        onToggleSync={requestSyncToggle}
+        syncWindowCount={syncWindowCount}
+      />
+      </div>
+      <div className="min-w-0 flex-1">
       <SecondaryChart
+        paneId={PANE_ID}
         rawBars={rawBars}
         revealTime={snapshot.revealTime}
         timeframe={tf}
+        stepTf={snapshot.stepTf}
         digits={snapshot.digits}
         symbol={snapshot.symbol}
         // 弹窗不与主图互相同步视野（各自独立缩放平移）
@@ -175,11 +785,38 @@ export function PopupApp(): React.JSX.Element {
         active={true}
         playing={false}
         follow={follow}
+        // 浮窗没有主图实例：跟随开关落地为「跟随最新 K 线」
+        autoAnchorLatest={follow}
         overlays={overlays}
         subPanes={subPanes}
-        onIndicatorParams={(_kind, _uid, _key, _value) => {
-          /* 指标参数编辑在弹窗 v1 沿用主窗口回写：见 pushPaneState */
+        // bug7 B3：本窗显示列表 = 共享 + 私有；只有新画的 shared 线广播
+        drawings={drawings}
+        onDrawingsChange={(list) => {
+          const syncOn = !!snapshotRef.current?.drawingSync
+          const r = reconcileDrawingChange(
+            drawingsRef.current,
+            list,
+            drawingMetaRef.current,
+            syncOn,
+            PANE_ID
+          )
+          drawingsRef.current = r.display
+          setDrawings(r.display)
+          if (r.changed && syncOn) {
+            const { shared, owners } = splitByScope(r.display, drawingMetaRef.current)
+            publishDrawings(shared, owners)
+          } else {
+            // 私有线回写主窗格子，关窗/开同步后都能恢复
+            pushPaneState(r.display)
+          }
         }}
+        activeTool={tool}
+        onToolChange={setToolGlobal}
+        onIndicatorParams={onIndicatorParams}
+        onIndicatorColor={onIndicatorColor}
+        onIndicatorReset={onIndicatorReset}
+        onIndicatorRemove={onIndicatorRemove}
+        onIndicatorHidden={onIndicatorHidden}
         label={`TraderRewind · ${snapshot.symbol}`}
         trades={closedTrades}
         positions={positions}
@@ -199,25 +836,68 @@ export function PopupApp(): React.JSX.Element {
         onPendingCancel={() => void submit({ type: 'pendingCancel' })}
         focusedTrade={focusedTrade}
         focusSeq={snapshot.focusSeq}
-        recenterSeq={snapshot.recenterSeq}
+        orderSubmitSeq={snapshot.orderSubmitSeq}
+        // 浮窗用自己的本地归位序号：主窗 Space 不动浮窗，浮窗 Space 不动主窗
+        recenterSeq={popupRecenterSeq}
         onTimeframeChange={(next) => {
           setTf(next)
           setTimeout(pushPaneState, 0)
         }}
-        onToggleFollow={() => {
-          /* 弹窗的跟随开关无意义（没有主图实例），保持独立 */
-        }}
-        onClose={() => void window.api.popupClose(PANE_ID)}
+        onToggleFollow={toggleFollow}
+        chromeMode="popup"
+        headerInsetLeft={toolbarW}
+        headerExtra={
+          <IndicatorMenuButton
+            targetLabel={t('training.popupPane')}
+            overlays={overlays}
+            subPanes={subPanes}
+            onAdd={onAddLocalIndicator}
+          />
+        }
       />
+      </div>
+      </div>
+      {/* 同步状态提示：焦点窗 + 全局开关开时，显示同步到几个窗口 */}
+      {drawingSync && isFocusedPane && syncWindowCount > 1 && (
+        <div
+          className="pointer-events-none absolute top-9 z-20 rounded bg-[var(--surface-1)]/90 px-1.5 py-0.5 text-[9.5px] text-[var(--c-accent)]"
+          style={{ left: toolbarW + 4 }}
+        >
+          {t('training.syncToWindows', { n: syncWindowCount })}
+        </div>
+      )}
+      </div>
     )
-  }, [snapshot, rawBars, tf, follow, overlays, subPanes, pendingView, positions, closedTrades, focusedTrade, riskPnlLabel, submit, pushPaneState])
+  }, [snapshot, rawBars, tf, follow, overlays, subPanes, drawings, drawingSync, tool, pendingView, positions, closedTrades, focusedTrade, riskPnlLabel, submit, pushPaneState, onAddLocalIndicator, toolbarW, toggleFollow, publishDrawings, clearFocusedDrawings, setToolGlobal, requestSyncToggle, isFocusedPane, syncWindowCount, t, onIndicatorParams, onIndicatorColor, onIndicatorReset, onIndicatorRemove, onIndicatorHidden, popupRecenterSeq])
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0b0b] text-neutral-200">
+    <div
+      className={clsx(
+        'flex h-screen flex-col overflow-hidden bg-[var(--surface-0)] text-[var(--text-primary)]',
+        isFocusedPane && 'ring-1 ring-inset ring-[var(--c-accent)]'
+      )}
+    >
       {view}
+      {/* V25：与主窗同一份共享备注框；草稿真源在主窗，这里只做乐观镜像 */}
+      <NoteModal
+        ref={noteModalRef}
+        open={!!noteDraft}
+        side={noteDraft?.side ?? null}
+        symbol={snapshot?.symbol ?? ''}
+        lot={snapshot?.lot ?? 0}
+        entryPrice={pendingView?.entry ?? null}
+        priceDigits={snapshot?.digits ?? 5}
+        tagLibrary={snapshot?.tagLibrary ?? []}
+        maxTags={MAX_TRADE_TAGS}
+        note={noteDraft?.note ?? ''}
+        tags={noteDraft?.tags ?? []}
+        onChange={changeNote}
+        onSubmit={submitNote}
+        onCancel={closeNote}
+      />
       {toast && (
         <div className="pointer-events-none absolute left-1/2 top-3 z-30 -translate-x-1/2">
-          <div className="rounded-full border border-red-500/40 bg-black/80 px-3 py-1.5 text-[11.5px] text-neutral-200 shadow-xl">
+          <div className="rounded-full border border-red-500/40 bg-[var(--surface-2)] px-3 py-1.5 text-[11.5px] text-[var(--text-primary)] shadow-xl">
             {toast}
           </div>
         </div>

@@ -1,7 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
-import { Tag } from 'lucide-react'
+import { MoreHorizontal, Tag } from 'lucide-react'
 import { useT } from '../../i18n'
+import {
+  tagChipClass,
+  sortTagsByText,
+  useTagColors,
+  useOverflowTags,
+  measureTextWidth
+} from '../../utils/tag-color'
 
 /**
  * 标签筛选条：日志页的报告明细、训练页的平仓记录共用。
@@ -20,7 +27,7 @@ import { useT } from '../../i18n'
  */
 
 export interface TagCounts {
-  /** 按出现次数降序、次数相同按字典序 */
+  /** 按中文文本排序（全局统一口径，Q2-d） */
   tags: string[]
   counts: Record<string, number>
 }
@@ -34,9 +41,7 @@ export function countTags(trades: { tags?: string[] }[] | null | undefined): Tag
       counts[g] = (counts[g] ?? 0) + 1
     }
   }
-  const tags = Object.keys(counts).sort(
-    (a, b) => counts[b] - counts[a] || a.localeCompare(b, 'zh-Hans-CN')
-  )
+  const tags = sortTagsByText(Object.keys(counts))
   return { tags, counts }
 }
 
@@ -158,11 +163,46 @@ export function TagFilter({
   dense
 }: Props): React.JSX.Element | null {
   const { t } = useT()
+  useTagColors() // 跨窗首次分配新标签时刷新底色
+
+  const font = dense ? '10px system-ui' : '11px system-ui'
+  const chipPaddingX = dense ? 12 : 16 // px-1.5 / px-2 的左右合计
+  const gapPx = dense ? 4 : 6
+  const countWidth = useCallback(
+    (tag: string) => measureTextWidth(String(counts[tag] ?? 0), '10px ui-monospace') + 4,
+    [counts]
+  )
+  // 全文优先；多标签整体放不下才折叠。首帧未测宽时先全量渲染，避免闪烁。
+  const { containerRef, shown, hidden, ready, width } = useOverflowTags(tags, {
+    font,
+    chipPaddingX,
+    gap: gapPx,
+    moreWidth: 30,
+    extra: countWidth
+  })
+  const [moreOpen, setMoreOpen] = useState(false)
+
+  // 规则 A：只有 1 个标签时永远全文。超长则降字号消化（仍不省略）。
+  const singleFontPx = useMemo(() => {
+    if (tags.length !== 1 || !ready || width <= 0) return null
+    const tag = tags[0]
+    const need = measureTextWidth(tag, font) + chipPaddingX + gapPx + countWidth(tag)
+    if (need <= width) return null
+    const steps = dense ? [9, 8] : [10, 9]
+    for (const px of steps) {
+      if (measureTextWidth(tag, `${px}px system-ui`) + chipPaddingX + gapPx + countWidth(tag) <= width) {
+        return px
+      }
+    }
+    return steps[steps.length - 1]
+  }, [tags, ready, width, font, chipPaddingX, gapPx, countWidth, dense])
+
   if (tags.length === 0) return null
 
   const multi = value.length > 1
 
-  const chip = (active: boolean): string =>
+  // 「全部」按钮不带底色，沿用中性样式；标签 chip 各自带 16 色底色。
+  const allChip = (active: boolean): string =>
     clsx(
       'inline-flex items-center gap-1 rounded border transition-colors',
       dense ? 'px-1.5 py-[1px] text-[10px]' : 'px-2 py-[2px] text-[11px]',
@@ -171,9 +211,38 @@ export function TagFilter({
         : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]'
     )
 
+  // 标签 chip：全文自适应宽 + 底色 + 选中保留底色仅加 accent 外圈
+  const tagChip = (active: boolean): string =>
+    clsx(
+      'tag-chip-auto rounded border py-[2px] transition-colors',
+      dense ? 'px-1.5 text-[10px]' : 'px-2 text-[11px]',
+      active && 'tag-chip-selected'
+    )
+
   // 点标签 = 点亮 / 熄灭；点「全部」= 全灭
   const click = (tag: string | null) => () => {
     onChange(tag == null ? [] : toggleTag(value, tag))
+  }
+
+  const renderChip = (g: string) => {
+    const active = value.includes(g)
+    return (
+      <button
+        key={g}
+        type="button"
+        onClick={click(g)}
+        className={clsx(tagChip(active), tagChipClass(g))}
+        style={singleFontPx != null ? { fontSize: `${singleFontPx}px` } : undefined}
+        title={
+          active
+            ? t('tagFilter.offHint', { tag: g })
+            : t('tagFilter.onHint', { tag: g })
+        }
+      >
+        <span className="tag-chip-label">{g}</span>
+        <span className="font-mono opacity-65">{counts[g] ?? 0}</span>
+      </button>
+    )
   }
 
   return (
@@ -187,31 +256,54 @@ export function TagFilter({
       <button
         type="button"
         onClick={click(null)}
-        className={chip(value.length === 0)}
+        className={allChip(value.length === 0)}
         title={t('tagFilter.allHint')}
       >
         {t('tagFilter.all')}
         <span className="font-mono opacity-60">{total}</span>
       </button>
-      {tags.map((g) => {
-        const active = value.includes(g)
-        return (
+      {/* 标签区：flex-1 + min-w-0 撑满剩余宽度，clientWidth 即真实可用宽度，供折叠测量 */}
+      <div
+        ref={containerRef}
+        className={clsx('relative flex min-w-0 flex-1 flex-nowrap items-center', dense ? 'gap-1' : 'gap-1.5')}
+      >
+        {shown.map(renderChip)}
+        {hidden.length > 0 && (
           <button
-            key={g}
             type="button"
-            onClick={click(g)}
-            className={chip(active)}
-            title={
-              active
-                ? t('tagFilter.offHint', { tag: g })
-                : t('tagFilter.onHint', { tag: g })
-            }
+            onClick={() => setMoreOpen((v) => !v)}
+            className="tag-chip-more"
+            title={t('tagFilter.moreHint', { n: hidden.length })}
+            aria-label={t('tagFilter.moreHint', { n: hidden.length })}
           >
-            {g}
-            <span className="font-mono opacity-60">{counts[g] ?? 0}</span>
+            <MoreHorizontal size={13} strokeWidth={2} />
           </button>
-        )
-      })}
+        )}
+        {moreOpen && hidden.length > 0 && (
+          <span className="tag-more-pop" onClick={(e) => e.stopPropagation()}>
+            {hidden.map((g) => (
+              <span key={g} className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={click(g)}
+                  className={clsx('tag-more-item rounded border px-1 py-px text-[10px] leading-none', tagChipClass(g))}
+                  title={t('tagFilter.onHint', { tag: g })}
+                >
+                  {g}
+                </button>
+                <button
+                  type="button"
+                  onClick={click(g)}
+                  className="rounded border border-[var(--border-subtle)] px-1 py-px text-[10px] leading-none text-[var(--c-accent)] hover:border-[var(--c-accent)]"
+                  title={t('tagFilter.filterThis', { tag: g })}
+                >
+                  {t('tagFilter.filterThisShort')}
+                </button>
+              </span>
+            ))}
+          </span>
+        )}
+      </div>
       {/* 多选时给一句说明，否则用户不清楚「或」还是「且」 */}
       {multi && (
         <span

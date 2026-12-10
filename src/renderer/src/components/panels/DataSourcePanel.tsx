@@ -855,7 +855,10 @@ const InstrumentRow = React.memo(function InstrumentRow({
       <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
         {item.symbol}
       </span>
-      <span className="truncate text-[10.5px] text-[var(--text-muted)]">
+      <span
+        className="truncate text-[10.5px] text-[var(--text-muted)]"
+        title={instrumentLabel(locale, item.symbol, item.name)}
+      >
         {instrumentLabel(locale, item.symbol, item.name)}
       </span>
       <span className="ml-auto shrink-0 font-mono text-[9px] text-[var(--text-faint)]">
@@ -945,7 +948,10 @@ const InstrumentList = React.memo(function InstrumentList({
                     !isCollapsed && 'rotate-90'
                   )}
                 />
-                <span className="truncate text-[9.5px] font-semibold uppercase tracking-[0.14em] text-[var(--text-faint)]">
+                <span
+                  className="truncate text-[9.5px] font-semibold uppercase tracking-[0.14em] text-[var(--text-faint)]"
+                  title={t(CATEGORY_LABEL_KEY[cat])}
+                >
                   {t(CATEGORY_LABEL_KEY[cat])}
                 </span>
                 <span className="shrink-0 rounded bg-[var(--surface-3)] px-1 font-mono text-[9px] text-[var(--text-faint)]">
@@ -1054,7 +1060,9 @@ function TaskRow({
           </span>
         )}
         {task.message && (
-          <span className="ml-auto truncate text-[var(--text-muted)]">{task.message}</span>
+          <span className="ml-auto truncate text-[var(--text-muted)]" title={task.message}>
+            {task.message}
+          </span>
         )}
       </div>
     </div>

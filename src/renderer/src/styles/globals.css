@@ -24,6 +24,78 @@
   --c-neg-tint: rgba(239, 68, 68, 0.12);
   --hub-brand: #26a69a;
   --hub-brand-soft: rgba(38, 166, 154, 0.15);
+  /* 半透明色块底纹：显式双色（底 + 方块），明暗差保证半透明白/黑都能辨认 */
+  --cp-checker-base: #9e9e9e;
+  --cp-checker-tile: #616161;
+  --cp-checker-bg:
+    linear-gradient(45deg, var(--cp-checker-tile) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--cp-checker-tile) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--cp-checker-tile) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--cp-checker-tile) 75%);
+  /* 浮窗原生标题栏底色：必须不透明（Electron overlay 不接受半透明）。
+     深色 = accent-tint 叠在 surface-0 上的实色，与浮窗抬头视觉一致。 */
+  --popup-titlebar-bg: #1a1527;
+  /* 标签底色 16 色（HSL L55/S62，16 均匀色相）。深色：色相 16% 叠 #1a1a1a，
+     文字向白混 55%，边框 30%；实测最低对比 7.37:1。与涨跌色语义无关。 */
+  --tag-tone-0-bg: #382121; --tag-tone-0-fg: #ebabab; --tag-tone-0-bd: #522727;
+  --tag-tone-1-bg: #382921; --tag-tone-1-fg: #ebc3ab; --tag-tone-1-bd: #523727;
+  --tag-tone-2-bg: #383221; --tag-tone-2-fg: #ebdbab; --tag-tone-2-bd: #524727;
+  --tag-tone-3-bg: #353821; --tag-tone-3-fg: #e4ebab; --tag-tone-3-bd: #4c5227;
+  --tag-tone-4-bg: #2c3821; --tag-tone-4-fg: #cbebab; --tag-tone-4-bd: #3c5227;
+  --tag-tone-5-bg: #243821; --tag-tone-5-fg: #b3ebab; --tag-tone-5-bd: #2c5227;
+  --tag-tone-6-bg: #213827; --tag-tone-6-fg: #abebbc; --tag-tone-6-bd: #275232;
+  --tag-tone-7-bg: #21382f; --tag-tone-7-fg: #abebd3; --tag-tone-7-bd: #275242;
+  --tag-tone-8-bg: #213838; --tag-tone-8-fg: #abebeb; --tag-tone-8-bd: #275252;
+  --tag-tone-9-bg: #212f38; --tag-tone-9-fg: #abd3eb; --tag-tone-9-bd: #274252;
+  --tag-tone-10-bg: #212738; --tag-tone-10-fg: #abbceb; --tag-tone-10-bd: #273252;
+  --tag-tone-11-bg: #242138; --tag-tone-11-fg: #b3abeb; --tag-tone-11-bd: #2c2752;
+  --tag-tone-12-bg: #2c2138; --tag-tone-12-fg: #cbabeb; --tag-tone-12-bd: #3c2752;
+  --tag-tone-13-bg: #352138; --tag-tone-13-fg: #e4abeb; --tag-tone-13-bd: #4c2752;
+  --tag-tone-14-bg: #382132; --tag-tone-14-fg: #ebabdb; --tag-tone-14-bd: #522747;
+  --tag-tone-15-bg: #382129; --tag-tone-15-fg: #ebabc3; --tag-tone-15-bd: #522737;
+}
+
+/* 浅色 UI 方案：由图表背景亮度推导 data-ui（见 chart-theme-store.ts applyUiScheme）。
+   只覆盖颜色变量，不写任何 size/gap/padding/position/font-size；涨跌色语义沿用默认值。 */
+:root[data-ui='light'] {
+  --surface-0: #f8f9fc;
+  --surface-1: #ffffff;
+  --surface-2: #f1f3f8;
+  --surface-3: #e9edf5;
+  --surface-4: #dfe4ed;
+  --surface-5: #cbd2df;
+  --border-subtle: #dfe4ed;
+  --border-strong: #cbd2df;
+  --text-primary: #1f2430;
+  --text-secondary: #50535e;
+  --text-muted: #6b7280;
+  --text-faint: #9098a8;
+  --c-accent: #2962ff;
+  --c-accent-tint: rgba(41, 98, 255, 0.10);
+  --c-accent-border: rgba(41, 98, 255, 0.28);
+  /* 浅色浮窗标题栏：= accent-tint 叠在 surface-0(#f8f9fc) 上的实色 #e3eafc（实测值） */
+  --popup-titlebar-bg: #e3eafc;
+  /* 取色窗棋盘：浅色主题 白底 + 中灰块，中灰衬托半透明白 */
+  --cp-checker-base: #ffffff;
+  --cp-checker-tile: #b0b0b0;
+  /* --hub-brand / --c-pos / --c-neg 及其 tint 保持深色块取值，不改涨跌语义 */
+  /* 标签底色浅色套：色相 12% 叠 #f1f3f8，文字向黑混 50%，边框 30%；实测最低 5.00:1 */
+  --tag-tone-0-bg: #eddee3; --tag-tone-0-fg: #6a2323; --tag-tone-0-bd: #e8bfc2;
+  --tag-tone-1-bg: #ede4e3; --tag-tone-1-fg: #6a3d23; --tag-tone-1-bd: #e8cfc2;
+  --tag-tone-2-bg: #edebe3; --tag-tone-2-fg: #6a5823; --tag-tone-2-bd: #e8dfc2;
+  --tag-tone-3-bg: #ebefe3; --tag-tone-3-fg: #616a23; --tag-tone-3-bd: #e3e9c2;
+  --tag-tone-4-bg: #e5efe3; --tag-tone-4-fg: #466a23; --tag-tone-4-bd: #d3e9c2;
+  --tag-tone-5-bg: #dfefe3; --tag-tone-5-fg: #2c6a23; --tag-tone-5-bd: #c3e9c2;
+  --tag-tone-6-bg: #dcefe7; --tag-tone-6-fg: #236a35; --tag-tone-6-bd: #bde9cd;
+  --tag-tone-7-bg: #dcefed; --tag-tone-7-fg: #236a4f; --tag-tone-7-bd: #bde9dd;
+  --tag-tone-8-bg: #dceff4; --tag-tone-8-fg: #236a6a; --tag-tone-8-bd: #bde9ed;
+  --tag-tone-9-bg: #dce9f4; --tag-tone-9-fg: #234f6a; --tag-tone-9-bd: #bddaed;
+  --tag-tone-10-bg: #dce2f4; --tag-tone-10-fg: #23356a; --tag-tone-10-bd: #bdcaed;
+  --tag-tone-11-bg: #dfdef4; --tag-tone-11-fg: #2c236a; --tag-tone-11-bd: #c3bfed;
+  --tag-tone-12-bg: #e5def4; --tag-tone-12-fg: #46236a; --tag-tone-12-bd: #d3bfed;
+  --tag-tone-13-bg: #ebdef4; --tag-tone-13-fg: #61236a; --tag-tone-13-bd: #e3bfed;
+  --tag-tone-14-bg: #eddeef; --tag-tone-14-fg: #6a2358; --tag-tone-14-bd: #e8bfe2;
+  --tag-tone-15-bg: #eddee9; --tag-tone-15-fg: #6a233d; --tag-tone-15-bd: #e8bfd2;
 }
 
 * {
@@ -131,11 +203,23 @@ body {
 
 /* ============================================================
    顶部标题栏拖拽区
-   原生标题栏已经藏掉（见 main/index.ts 的 titleBarStyle），
-   这块 36px 的条就是窗口的「标题栏」：按住能拖，双击能最大化。
+   原生标题栏已经藏掉（见 main/index.ts 与 popup-manager.ts 的
+   titleBarStyle），这块 36px 的条就是窗口的「标题栏」：按住能拖，
+   双击能最大化。138px 是 Windows 三按钮的 DIP 占位，固定不随分辨率缩放。
    ============================================================ */
+:root {
+  --caption-w: 138px;
+  --titlebar-h: 36px;
+}
 .title-bar {
   -webkit-app-region: drag;
+}
+
+/* 浮窗窄屏：让出空间给「指标 / 跟随 / 系统按钮」，品种周期提示先隐掉 */
+@media (max-width: 520px) {
+  .popup-header .pane-hint {
+    display: none;
+  }
 }
 
 /* 条上的可交互元素必须排除，否则点不动 */
@@ -146,3 +230,182 @@ body {
 .title-bar [role='button'] {
   -webkit-app-region: no-drag;
 }
+
+/* ============================================================
+   画线属性对话框（OpenTrader 结构迁移）
+   380px 最小 / 550px 最大、68px 头 / 32px 标签 / 16·20px body / 67px 底栏。
+   全部走项目 CSS 变量，跟随深/浅主题；仅浮层定位用 px（CSS px=DIP）。
+   ============================================================ */
+.prop-dialog {
+  position: fixed;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 380px;
+  max-width: min(550px, 92vw);
+  max-height: 88vh;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 34px rgba(0, 0, 0, .28);
+  font-size: 12px;
+  overflow: hidden;
+}
+.prop-header {
+  height: 68px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: grab;
+  user-select: none;
+}
+.prop-header:active { cursor: grabbing; }
+.prop-grip { color: var(--text-faint); letter-spacing: -3px; font-size: 13px; }
+.prop-name { font-size: 19px; font-weight: 600; color: var(--text-primary); max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prop-name-input { flex: 1; font-size: 17px; font-weight: 600; color: var(--text-primary); background: var(--surface-2); border: 1px solid var(--c-accent); border-radius: 4px; padding: 3px 7px; outline: none; }
+.prop-icon { border: none; background: none; color: var(--text-faint); cursor: pointer; font-size: 14px; padding: 3px; border-radius: 4px; }
+.prop-icon:hover { color: var(--c-accent); background: var(--surface-3); }
+.prop-close { margin-left: auto; font-size: 20px; }
+.prop-close:hover { color: var(--c-neg); }
+.prop-tabs { height: 32px; flex: none; display: flex; padding: 0 20px; border-bottom: 1px solid var(--border-subtle); }
+.prop-tabs button {
+  border: none; border-bottom: 2px solid transparent; background: none;
+  padding: 0 14px; font-size: 12px; color: var(--text-secondary); cursor: pointer;
+}
+.prop-tabs button.a { color: var(--c-accent); border-bottom-color: var(--c-accent); font-weight: 600; }
+.prop-tabs button:hover:not(.a) { color: var(--text-primary); }
+.prop-body { flex: 1; min-height: 180px; max-height: 52vh; overflow-y: auto; padding: 16px 20px; }
+.prop-style { display: flex; flex-direction: column; gap: 7px; }
+.prop-stack { display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+.prop-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 26px; }
+.prop-row-label { flex: none; min-width: 76px; color: var(--text-secondary); font-size: 11.5px; }
+.prop-row-ctl { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.prop-inline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.prop-check { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: 11px; cursor: pointer; }
+.prop-check input, .prop-level-row input { accent-color: var(--c-accent); width: 13px; height: 13px; cursor: pointer; }
+.prop-sel { border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-primary); border-radius: 4px; padding: 2px 5px; font-size: 11px; outline: none; }
+.prop-num { width: 66px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-primary); border-radius: 4px; padding: 2px 5px; font-size: 11px; text-align: right; outline: none; font-variant-numeric: tabular-nums; }
+.prop-input { border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-primary); border-radius: 4px; padding: 3px 6px; font-size: 11px; outline: none; }
+.prop-color { position: relative; display: inline-flex; width: 30px; height: 16px; border: 1px solid var(--border-strong); border-radius: 3px; overflow: hidden; cursor: pointer;
+  background-color: var(--cp-checker-base); background-image: var(--cp-checker-bg); background-size: 8px 8px; background-position: 0 0,4px 4px,4px -4px,-4px 0; }
+.prop-color:hover { border-color: var(--c-accent); box-shadow: 0 0 0 1px var(--c-accent-border); }
+.prop-color i { display: block; width: 100%; height: 100%; position: relative; z-index: 1; }
+
+/* 取色窗：预设色板 + hex + 不透明度（滑条与数字双向同步） */
+.cp-pop { position: fixed; z-index: 10000; width: 288px; padding: 11px; border: 1px solid var(--border-strong);
+  border-radius: 6px; background: var(--surface-1); box-shadow: 0 18px 44px rgba(0,0,0,.35); color: var(--text-primary); }
+.cp-title { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-bottom: 8px; }
+.cp-title span:last-child { color: var(--c-accent); }
+.cp-grid { display: grid; grid-template-columns: repeat(8,1fr); gap: 4px; }
+.cp-chip { position: relative; height: 22px; border: 1px solid var(--border-subtle); border-radius: 3px; cursor: pointer; }
+.cp-chip:hover { border-color: var(--c-accent); }
+.cp-chip.sel::after { content: ''; position: absolute; inset: -3px; border: 1px solid var(--c-accent); border-radius: 4px; z-index: 2; }
+/* 自定义色：独立一组（棋盘底 + 半透明色），上限 7 个，第 8 格是 + */
+.cp-custom-head { display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; color: var(--text-muted);
+  margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.cp-custom-row { display: grid; grid-template-columns: repeat(8,1fr); gap: 4px; margin-top: 6px; }
+.cp-chip-custom { overflow: hidden; background-color: var(--cp-checker-base); background-image: var(--cp-checker-bg); background-size: 8px 8px; background-position: 0 0,4px 4px,4px -4px,-4px 0; }
+.cp-chip-custom i { display: block; width: 100%; height: 100%; }
+.cp-current { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border-subtle); }
+.cp-checker { width: 30px; height: 22px; border: 1px solid var(--border-strong); border-radius: 3px; overflow: hidden;
+  background-color: var(--cp-checker-base); background-image: var(--cp-checker-bg); background-size: 8px 8px; background-position: 0 0,4px 4px,4px -4px,-4px 0; }
+.cp-checker i { display: block; width: 100%; height: 100%; }
+.cp-plus { width: 100%; height: 22px; border: 1px dashed var(--border-strong); border-radius: 3px; background: none;
+  color: var(--text-faint); font-size: 14px; line-height: 1; cursor: pointer; }
+.cp-plus:hover { border-color: var(--c-accent); color: var(--c-accent); }
+/* 当前色相指示点：不透明实色 + 描边兜底，纯白/纯黑在任意主题下都可辨 */
+.cp-solid-dot { width: 12px; height: 12px; flex-shrink: 0; border-radius: 50%; border: 1px solid var(--border-strong); }
+.cp-hex-label { font-size: 10.5px; color: var(--text-faint); font-family: ui-monospace, Consolas, monospace; }
+.cp-hex-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10.5px; color: var(--text-faint); }
+.cp-hex { width: 104px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-primary);
+  border-radius: 4px; padding: 2px 5px; font-size: 11px; outline: none; font-family: ui-monospace, Consolas, monospace; }
+.cp-hex:focus, .cp-num:focus { border-color: var(--c-accent); }
+.cp-opacity { margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.cp-opacity-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-secondary); margin-bottom: 7px; }
+.cp-hint { font-size: 10px; color: var(--text-faint); }
+.cp-slider-row { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--text-faint); }
+.cp-slider-track { flex: 1; display: flex; align-items: center; height: 8px; border-radius: 4px; overflow: hidden;
+  background-color: var(--cp-checker-base); background-image: var(--cp-checker-bg); background-size: 8px 8px; background-position: 0 0,4px 4px,4px -4px,-4px 0; }
+.cp-slider { width: 100%; height: 4px; margin: 0; accent-color: var(--c-accent); cursor: pointer; background: transparent; }
+.cp-num { width: 62px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-primary);
+  border-radius: 4px; padding: 2px 5px; font-size: 11px; text-align: right; outline: none; font-variant-numeric: tabular-nums; }
+/* 取色窗确认制按钮行 */
+.cp-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.prop-hint { color: var(--text-faint); font-size: 10.5px; line-height: 1.6; margin: 2px 0; }
+.prop-section { color: var(--text-faint); font-size: 10px; text-transform: uppercase; letter-spacing: .5px; border-bottom: 1px solid var(--border-subtle); padding-bottom: 3px; margin-top: 2px; }
+.prop-levels { display: grid; grid-template-columns: 1fr; gap: 3px 14px; }
+.prop-levels.two-col { grid-template-columns: 1fr 1fr; }
+.prop-level-row { display: flex; align-items: center; gap: 5px; }
+.prop-level-row.off { opacity: .48; }
+.prop-level-row .prop-num { width: 58px; }
+.prop-vis-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin-bottom: 6px; }
+.prop-vis-cell { display: flex; align-items: center; justify-content: center; gap: 2px; border: 1px solid var(--border-subtle); border-radius: 4px; padding: 3px 1px; font-size: 10px; color: var(--text-faint); cursor: pointer; }
+.prop-vis-cell.a { background: var(--c-accent-tint); border-color: var(--c-accent); color: var(--c-accent); }
+.prop-vis-cell input { display: none; }
+.prop-coords, .prop-text { display: flex; flex-direction: column; gap: 6px; }
+.prop-footer { height: 67px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 20px; border-top: 1px solid var(--border-subtle); background: var(--surface-2); }
+.prop-tpl { max-width: 120px; }
+.prop-tpl-name { width: 84px; }
+.prop-btn { border: 1px solid var(--border-strong); background: var(--surface-1); color: var(--text-secondary); border-radius: 4px; padding: 4px 12px; font-size: 11px; cursor: pointer; }
+.prop-btn:hover { color: var(--c-accent); border-color: var(--c-accent); }
+.prop-btn.pri { background: var(--c-accent); border-color: var(--c-accent); color: #fff; }
+.prop-sp { flex: 1; }
+@media (max-width: 560px) {
+  .prop-dialog { min-width: min(380px, 92vw); }
+  .prop-levels.two-col { grid-template-columns: 1fr; }
+}
+
+/* （bug14④）.tag-chip-clamp 已废弃：单标签永不截断，超长由 chip 内 break-all 折行 */
+
+/* ===== 标签底色 16 色 chip（tag-color.ts 的 tagChipClass 产出 tag-tone-N） ===== */
+.tag-tone-0,.tag-tone-1,.tag-tone-2,.tag-tone-3,.tag-tone-4,.tag-tone-5,.tag-tone-6,.tag-tone-7,
+.tag-tone-8,.tag-tone-9,.tag-tone-10,.tag-tone-11,.tag-tone-12,.tag-tone-13,.tag-tone-14,.tag-tone-15 {
+  background: var(--tag-tone-bg); color: var(--tag-tone-fg); border-color: var(--tag-tone-bd);
+}
+.tag-tone-0 { --tag-tone-bg: var(--tag-tone-0-bg); --tag-tone-fg: var(--tag-tone-0-fg); --tag-tone-bd: var(--tag-tone-0-bd); }
+.tag-tone-1 { --tag-tone-bg: var(--tag-tone-1-bg); --tag-tone-fg: var(--tag-tone-1-fg); --tag-tone-bd: var(--tag-tone-1-bd); }
+.tag-tone-2 { --tag-tone-bg: var(--tag-tone-2-bg); --tag-tone-fg: var(--tag-tone-2-fg); --tag-tone-bd: var(--tag-tone-2-bd); }
+.tag-tone-3 { --tag-tone-bg: var(--tag-tone-3-bg); --tag-tone-fg: var(--tag-tone-3-fg); --tag-tone-bd: var(--tag-tone-3-bd); }
+.tag-tone-4 { --tag-tone-bg: var(--tag-tone-4-bg); --tag-tone-fg: var(--tag-tone-4-fg); --tag-tone-bd: var(--tag-tone-4-bd); }
+.tag-tone-5 { --tag-tone-bg: var(--tag-tone-5-bg); --tag-tone-fg: var(--tag-tone-5-fg); --tag-tone-bd: var(--tag-tone-5-bd); }
+.tag-tone-6 { --tag-tone-bg: var(--tag-tone-6-bg); --tag-tone-fg: var(--tag-tone-6-fg); --tag-tone-bd: var(--tag-tone-6-bd); }
+.tag-tone-7 { --tag-tone-bg: var(--tag-tone-7-bg); --tag-tone-fg: var(--tag-tone-7-fg); --tag-tone-bd: var(--tag-tone-7-bd); }
+.tag-tone-8 { --tag-tone-bg: var(--tag-tone-8-bg); --tag-tone-fg: var(--tag-tone-8-fg); --tag-tone-bd: var(--tag-tone-8-bd); }
+.tag-tone-9 { --tag-tone-bg: var(--tag-tone-9-bg); --tag-tone-fg: var(--tag-tone-9-fg); --tag-tone-bd: var(--tag-tone-9-bd); }
+.tag-tone-10 { --tag-tone-bg: var(--tag-tone-10-bg); --tag-tone-fg: var(--tag-tone-10-fg); --tag-tone-bd: var(--tag-tone-10-bd); }
+.tag-tone-11 { --tag-tone-bg: var(--tag-tone-11-bg); --tag-tone-fg: var(--tag-tone-11-fg); --tag-tone-bd: var(--tag-tone-11-bd); }
+.tag-tone-12 { --tag-tone-bg: var(--tag-tone-12-bg); --tag-tone-fg: var(--tag-tone-12-fg); --tag-tone-bd: var(--tag-tone-12-bd); }
+.tag-tone-13 { --tag-tone-bg: var(--tag-tone-13-bg); --tag-tone-fg: var(--tag-tone-13-fg); --tag-tone-bd: var(--tag-tone-13-bd); }
+.tag-tone-14 { --tag-tone-bg: var(--tag-tone-14-bg); --tag-tone-fg: var(--tag-tone-14-fg); --tag-tone-bd: var(--tag-tone-14-bd); }
+.tag-tone-15 { --tag-tone-bg: var(--tag-tone-15-bg); --tag-tone-fg: var(--tag-tone-15-fg); --tag-tone-bd: var(--tag-tone-15-bd); }
+/* （bug14④）.tag-chip-fixed/-52/-44 已删除：全源码零引用的死样式 */
+/* 选中态：保留底色 + accent 外圈，不再用 accent-tint 覆盖底色 */
+.tag-chip-selected { outline: 2px solid var(--c-accent); outline-offset: 1px; }
+/* 表格标签列固定宽度，超出 chip 用 +N 折叠，浮层绝对定位不撑高行 */
+.tag-cell-200 { width: 200px; }
+.tag-more-pop { position: absolute; z-index: 30; top: 100%; left: 0; min-width: 140px; padding: 5px; display: flex; flex-wrap: wrap; gap: 3px; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 4px; }
+
+/* ===== 标签全文显示 + 溢出折叠（方案 V2）=====
+   旧类等宽 52/44、.tag-cell-200、.tag-chip-label 截断均【停用保留】不删，
+   仅不再挂到新渲染的 chip 上。 */
+/* 自适应 chip：宽度随文字伸缩，全文、单行、不省略 */
+.tag-chip-auto { display: inline-flex; align-items: center; justify-content: center; gap: 2px; white-space: nowrap; max-width: 100%; }
+.tag-chip-auto > .tag-chip-label { white-space: nowrap; }
+/* 精致 ··· 按钮：胶囊圆角 + 中性底 + hover 提亮，比裸三点克制 */
+/* bug15 V2：··· 按钮与标签 chip 统一 —— 方形 24×18、圆角 3px、同高同边框风格（旧为胶囊 26×18 圆角 9px） */
+.tag-chip-more { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 24px; min-width: 24px; height: 18px; padding: 0; border-radius: 3px; border: 0.5px solid var(--border); background: var(--surface-3); color: var(--text-secondary); transition: border-color .12s, color .12s, background .12s; }
+.tag-chip-more:hover { border-color: var(--c-accent); color: var(--c-accent); background: var(--c-accent-tint); }
+/* 表格标签列：自适应宽（去掉固定 200px）。
+   多标签：width:100% 撑满单元格 → clientWidth 稳定，折叠后不触发重新测量（防振荡）。
+   单标签：width:auto 按内容撑开列宽以容纳全文，不进折叠判定故无振荡风险。 */
+.tag-cell-auto { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; width: 100%; min-width: 0; max-width: 100%; }
+.tag-cell-auto.tag-cell-single { width: auto; max-width: none; }
+/* bug15 V2：平仓记录/当前持仓两张表的紧凑口径 —— 8px 横向 padding + 单行不折行（列宽由 colgroup 比例控制） */
+.trade-table th, .trade-table td { padding-left: 8px; padding-right: 8px; white-space: nowrap; }
+/* ··· 浮层里的标签保持全文、单行 */
+.tag-more-item { white-space: nowrap; }

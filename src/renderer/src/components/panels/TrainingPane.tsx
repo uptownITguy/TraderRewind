@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Play,
   Pause,
+  SkipBack,
   SkipForward,
   Plus,
   Minus,
@@ -14,7 +15,6 @@ import {
   PenLine,
   Square,
   Ruler,
-  SlidersHorizontal,
   FileText,
   ChevronsLeft,
   ChevronsRight,
@@ -45,38 +45,36 @@ import {
   activeTradeWindow,
   tradeWindowBlock,
   MAX_TRADE_TAGS,
-  MAX_TRADE_TAG_LEN,
   revealIndexOf,
   warmupSeconds,
   type ClosedTrade,
   type Position,
   type SavedDrawing
 } from '../../stores/training-store'
+import { CLOSE_ALL_PRESS_MS } from '@shared/constants/trading'
 import { ReplayChart, type PendingOrderView } from '../chart/ReplayChart'
 import { SecondaryChart } from '../chart/SecondaryChart'
 import { TradeMetaDialog } from './TradeMetaDialog'
 import { useTrainingClock } from '../../hooks/use-training-clock'
 import { useDraggable } from '../../hooks/use-draggable'
 import { DateRangePicker } from '../common/DateRangePicker'
-import { TagFilter, useTagFilter } from '../common/TagFilter'
+import { TagChipsCell } from '../common/TagChipsCell'
 import { TrainingReport } from './TrainingReport'
 import { useAppStore } from '../../stores/app-store'
 import {
   BASE_TIMEFRAMES,
   DEFAULT_TOOLBAR_TIMEFRAMES,
+  isPeriodLarger,
   timeframeCode,
   timeframeName,
-  timeframeSeconds
+  replayStepSeconds
 } from '@shared/utils/timeframe'
 import {
-  OVERLAYS,
-  SUB_PANES,
   MAX_SUB_PANES,
-  makeInstance,
-  resolveParams,
+  applyIndicatorOp,
   type IndicatorId,
-  type IndicatorInstance,
-  type IndicatorKind
+  type IndicatorKind,
+  type IndicatorOp
 } from '@shared/utils/indicators'
 import {
   normalizeIndicatorList,
@@ -84,6 +82,8 @@ import {
 } from '@shared/types/indicator-prefs'
 import type { DrawingKind } from 'lightweight-charts-drawing'
 import { DrawingToolbar } from '../chart/DrawingToolbar'
+import { GroupedDrawingToolbar } from '../chart/GroupedDrawingToolbar'
+import { IndicatorMenuButton } from '../chart/IndicatorMenuButton'
 import { isLegacyDrawing } from '../chart/drawing-migrate'
 import { formatNumber, formatPrice, formatSigned } from '../../utils/format'
 import { ExecutionCostCard } from '../common/ExecutionCostCard'
@@ -94,7 +94,20 @@ import { useTimezoneStore } from '../../stores/timezone-store'
 import { useT, translateLabel, type MessageKey } from '../../i18n'
 import { useSyncPublisher } from '../../sync/use-sync-publisher'
 import { useOrderIngress } from '../../sync/use-order-ingress'
-import type { GridLayout, ReplaySnapshot } from '@shared/types/multi-window'
+import { useReplayCommandIngress } from '../../sync/use-replay-command-ingress'
+import { NoteModal, type NoteModalHandle, type NoteModalPayload } from '../common/NoteModal'
+import type { GridLayout, ReplaySnapshot, DrawingPatch, PaneState } from '@shared/types/multi-window'
+import {
+  clearPaneDrawings,
+  mergeSharedDisplay,
+  ownersFromPatch,
+  reconcileDrawingChange,
+  removePaneOwnedShared,
+  seedPrivateMeta,
+  splitByScope,
+  type DrawingMetaMap,
+  type DrawingOwners
+} from '@shared/utils/drawing-scope'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import {
   fmtTradeWindow,
@@ -156,8 +169,43 @@ const COLLAPSED_TRADE_PANEL_H = 38
 /** 2x2 网格需要主图 + 3 个副图；超出布局容量的副窗保留状态但不显示 */
 const MAX_SUB_CHARTS = 3
 
-/** 图表网格布局循环顺序（TV Multiple Charts 四档） */
+/** 图表布局下拉的 4 项（TV Multiple Charts 四档，顺序与截图一致） */
 const LAYOUT_CYCLE: GridLayout[] = ['1x1', '1x2', '2x1', '2x2']
+/** 4 布局的 i18n 文案键 */
+const LAYOUT_LABEL_KEY = {
+  '1x1': 'training.layoutSingle',
+  '1x2': 'training.layoutVertical',
+  '2x1': 'training.layoutHorizontal',
+  '2x2': 'training.layoutGrid'
+} as const
+
+/** 布局缩略图：色块画出分格方式，主图格用 accent 色，副格用 surface-3，颜色全走 CSS 变量 */
+function LayoutThumb({ value, active }: { value: GridLayout; active: boolean }): React.JSX.Element {
+  const cols = value === '1x1' || value === '1x2' ? 1 : 2
+  const rows = value === '1x1' || value === '2x1' ? 1 : 2
+  const cells = value === '1x1' ? 1 : value === '2x2' ? 4 : 2
+  const cell = (i: number): React.JSX.Element => (
+    <span
+      key={i}
+      className={clsx(
+        'rounded-[1px]',
+        i === 0
+          ? active
+            ? 'bg-[var(--c-accent)]'
+            : 'bg-[var(--text-faint)]'
+          : 'bg-[var(--surface-3)]'
+      )}
+    />
+  )
+  return (
+    <span
+      className="grid h-[18px] w-[24px] shrink-0 gap-[2px] rounded-[2px] border border-[var(--border-subtle)] bg-[var(--surface-0)] p-[2px]"
+      style={{ gridTemplateColumns: `repeat(${cols}, 1fr)`, gridTemplateRows: `repeat(${rows}, 1fr)` }}
+    >
+      {Array.from({ length: cells }, (_, i) => cell(i))}
+    </span>
+  )
+}
 
 /** 一个副周期窗的持久化状态 */
 interface SubChartState extends IndicatorSet {
@@ -256,15 +304,6 @@ const CUSTOM_TF_RE = /^C\d+$/
 const TF_DRAG_THRESHOLD = 4
 
 /**
- * C 键「连按两次」的时间窗（ms）。
- *
- * 单击 C = 按开仓顺序平掉最早的一笔；两次落在窗口内 = 把剩下的全部平掉。
- * 这里刻意**不做**「等一下看是不是双击」的延迟：单按本来就有确定动作，
- * 延迟只会让平仓慢半拍。第二下命中窗口时升级成全平，最终结果仍是全部平掉。
- */
-const CLOSE_ALL_PRESS_MS = 400
-
-/**
  * 生成周期面板的展示顺序：已保存的顺序优先，
  * 新增的自定义周期插到最后一个自定义周期后面，其余缺项补到末尾。
  */
@@ -343,6 +382,8 @@ export function TrainingPane(): React.JSX.Element {
   const activeSession = useTrainingStore((s) => s.activeSession)
   const symbol = useTrainingStore((s) => s.symbol)
   const timeframe = useTrainingStore((s) => s.timeframe)
+  // V4：当前回放步长周期（焦点窗周期），供各图形态判据使用
+  const replayStepTf = useTrainingStore((s) => s.replayStepTf)
   const digits = useTrainingStore((s) => s.digits)
   const bars = useTrainingStore((s) => s.bars)
   /**
@@ -356,6 +397,13 @@ export function TrainingPane(): React.JSX.Element {
   const cursorTime = useTrainingStore((s) => s.cursorTime)
   /** 当前这根只走到一半时的截断版；走完了是 null */
   const partialBar = useTrainingStore((s) => s.partialBar)
+  /**
+   * bug10④：底部面板竖排 Tab。默认「历史」保持旧习惯；两 Tab 共用同一高度。
+   * 提前声明是为了让持仓自动滚动 effect 能在切回「交易」时补滚一次。
+   */
+  const [tradePanelTab, setTradePanelTab] = useState<'positions' | 'history'>(() =>
+    localStorage.getItem('tr:tradePanelTab') === 'positions' ? 'positions' : 'history'
+  )
   /** 回放窗口的起点（会话开头带的历史参考 K 线不算进度） */
   const initialCursor = useTrainingStore((s) => s.initialCursor)
   const playing = useTrainingStore((s) => s.playing)
@@ -421,8 +469,10 @@ export function TrainingPane(): React.JSX.Element {
   const closeActiveSession = useTrainingStore((s) => s.closeActiveSession)
   const setTimeframe = useTrainingStore((s) => s.setTimeframe)
   const togglePlay = useTrainingStore((s) => s.togglePlay)
+  const setPlayStep = useTrainingStore((s) => s.setPlayStep)
   const setBarsPerSec = useTrainingStore((s) => s.setBarsPerSec)
   const advance = useTrainingStore((s) => s.advance)
+  const retreat = useTrainingStore((s) => s.retreat)
   const skipToNextTradeWindow = useTrainingStore((s) => s.skipToNextTradeWindow)
   const setLot = useTrainingStore((s) => s.setLot)
   const openPosition = useTrainingStore((s) => s.openPosition)
@@ -431,9 +481,11 @@ export function TrainingPane(): React.JSX.Element {
   const setSl = useTrainingStore((s) => s.setSl)
   const setTp = useTrainingStore((s) => s.setTp)
   const drawings = useTrainingStore((s) => s.drawings)
+  const drawingSync = useTrainingStore((s) => s.drawingSync)
+  const drawingsVersion = useTrainingStore((s) => s.drawingsVersion)
   const overlays = useTrainingStore((s) => s.overlays)
   const subPanes = useTrainingStore((s) => s.subPanes)
-  const setDrawings = useTrainingStore((s) => s.setDrawings)
+  const ackDrawingsVersion = useTrainingStore((s) => s.ackDrawingsVersion)
   const addIndicator = useTrainingStore((s) => s.addIndicator)
   const removeIndicator = useTrainingStore((s) => s.removeIndicator)
   const setIndicatorParams = useTrainingStore((s) => s.setIndicatorParams)
@@ -490,9 +542,6 @@ export function TrainingPane(): React.JSX.Element {
   const executionCost = useTrainingStore((s) => s.executionCost)
   const setExecutionCost = useTrainingStore((s) => s.setExecutionCost)
 
-  /** 平仓记录的标签筛选：只影响下方列表，不动图表定位与余额 */
-  const tradeTags = useTagFilter(closedTrades)
-
   /**
    * 正在编辑备注/标签的那一笔已平仓交易。
    *
@@ -507,7 +556,14 @@ export function TrainingPane(): React.JSX.Element {
   /** 重置确认浮窗 */
   const [confirmReset, setConfirmReset] = useState(false)
   const [tool, setTool] = useState<DrawingKind | null>(null)
-  const [indicatorMenu, setIndicatorMenu] = useState(false)
+  // 浮窗点工具/落笔结束后上报，这里作为全局武装态的唯一真源更新，
+  // 再由快照下发到副图与其它浮窗，保证三端工具状态一致。
+  useEffect(() => {
+    return window.api.onDrawingToolReport((next: string | null) => {
+      setTool((next as DrawingKind | null) ?? null)
+    })
+  }, [])
+  // 指标下拉的 open / 点外部 / Esc 已移入 IndicatorMenuButton（主窗与浮窗共用）
   // 工具栏显示的周期（可配置）
   const [toolbarTfs, setToolbarTfs] = useState<string[]>(() => {
     try {
@@ -574,7 +630,7 @@ export function TrainingPane(): React.JSX.Element {
     // 行比容器还高（极端情况）时优先保证顶部可见
     if (r.top < b.top) box.scrollTop -= b.top - r.top
     else if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom
-  }, [activePosition?.id, positions.length])
+  }, [activePosition?.id, positions.length, tradePanelTab])
 
   useEffect(() => {
     localStorage.setItem('tr:customTimeframes', JSON.stringify(customTfs))
@@ -880,9 +936,11 @@ export function TrainingPane(): React.JSX.Element {
   const [orderNote, setOrderNote] = useState('')
   /** 开仓时给这笔单子打的标签（最多 10 个，随订单存进当前回测集） */
   const [orderTags, setOrderTags] = useState<string[]>([])
-  /** 标签输入框是否展开（点小加号才出现） */
-  const [tagEditing, setTagEditing] = useState(false)
-  const [tagDraft, setTagDraft] = useState('')
+  /**
+   * V25：备注草稿版本。主窗是真源，每次本地改动 +1；浮窗回声按回执 seq 追平，
+   * 防止 150ms 快照把正在输入的内容顶掉。
+   */
+  const noteSeqRef = useRef(0)
   /** 图表上的一闪而过的提示（比如「不在交易时段」） */
   const [notice, setNotice] = useState<string | null>(null)
   const noticeTimer = useRef<number | null>(null)
@@ -915,7 +973,6 @@ export function TrainingPane(): React.JSX.Element {
       )
     )
   }
-  const tagInputRef = useRef<HTMLInputElement>(null)
   const autoReportRef = useRef<number | null>(null)
 
   // 平仓记录面板高度（可拖动，记忆到 localStorage）
@@ -932,7 +989,8 @@ export function TrainingPane(): React.JSX.Element {
   useEffect(() => {
     localStorage.setItem('tr:tradePanelH', String(tradePanelH))
     localStorage.setItem('tr:tradePanelCollapsed', tradePanelCollapsed ? '1' : '0')
-  }, [tradePanelH, tradePanelCollapsed])
+    localStorage.setItem('tr:tradePanelTab', tradePanelTab)
+  }, [tradePanelH, tradePanelCollapsed, tradePanelTab])
 
   const beginResize = (e: React.MouseEvent): void => {
     e.preventDefault()
@@ -975,6 +1033,28 @@ export function TrainingPane(): React.JSX.Element {
    */
   const [subCharts, setSubCharts] = useState<SubChartState[]>(loadSubCharts)
   /**
+   * subCharts 的即时值。toggleDrawingSync 会经 IPC 三段式被浮窗调用，
+   * 不能用 useCallback 闭包里的旧渲染帧值合并，否则会漏掉刚回写的私有线。
+   */
+  const subChartsRef = useRef(subCharts)
+  subChartsRef.current = subCharts
+  /**
+   * bug7 B3：副窗画线归属表（id → shared/private + owner）。
+   * 与主窗 store.drawingMeta、浮窗 drawingMetaRef 三端同构；只活在内存，
+   * 跨会话恢复的线由 seedPrivateMeta 一律标 private（不持久化归属）。
+   */
+  const subMetaRef = useRef<Record<string, DrawingMetaMap>>(
+    Object.fromEntries(subCharts.map((s) => [s.id, seedPrivateMeta(s.drawings ?? [], s.id)]))
+  )
+  const getSubMeta = useCallback((id: string): DrawingMetaMap => {
+    let m = subMetaRef.current[id]
+    if (!m) {
+      m = new Map()
+      subMetaRef.current[id] = m
+    }
+    return m
+  }, [])
+  /**
    * 当前选中的是哪个窗口（'main' 或某个副窗的 id）。
    * 选中的那个是方向键切周期的落点、也是「从日志点一笔单子跳过去」的目标。
    *
@@ -988,6 +1068,10 @@ export function TrainingPane(): React.JSX.Element {
   })
   /** 空格「归位」的序号：只让当前选中的那个窗口把视野拉回最新一根 */
   const [recenterSeq, setRecenterSeq] = useState(0)
+  /** V25：本次归位的目标格（'main' 或副窗 id）；浮窗用自己的本地序号，不读这两个字段 */
+  const [recenterPaneId, setRecenterPaneId] = useState('main')
+  /** V26.2：下单完成序号——成功后 +1，三端图表据此强制解锁横向缩放 */
+  const [orderSubmitSeq, setOrderSubmitSeq] = useState(0)
   /** 主图实例：副窗要跟它同步时间范围，只能靠 ReplayChart 递出来 */
   const [mainChart, setMainChart] = useState<IChartApi | null>(null)
   /**
@@ -1012,6 +1096,33 @@ export function TrainingPane(): React.JSX.Element {
   }, [activePane])
 
   /**
+   * 焦点上报：主窗内切格子、以及从浮窗切回主窗（window focus）都上报当前格子，
+   * 让主进程把「画线广播源」指向主窗。否则焦点还停在浮窗，主窗画线会被门控拒绝。
+   */
+  const reportFocus = useCallback((paneId: string): void => {
+    window.api.reportFocus(paneId)
+  }, [])
+  useEffect(() => {
+    reportFocus(activePane)
+    const onWindowFocus = (): void => reportFocus(activePane)
+    window.addEventListener('focus', onWindowFocus)
+    return () => window.removeEventListener('focus', onWindowFocus)
+  }, [activePane, reportFocus])
+
+  /** 主进程广播的焦点状态：用于焦点高亮与「同步至 N 窗」提示 */
+  const [focusedPane, setFocusedPane] = useState<string | null>('main')
+  /** B4 清空要读「此刻的焦点窗」，不能用 useCallback 闭包里的旧值 */
+  const focusedPaneRef = useRef<string | null>(focusedPane)
+  focusedPaneRef.current = focusedPane
+  const [syncWindowCount, setSyncWindowCount] = useState(1)
+  useEffect(() => {
+    return window.api.onFocusPane((state: { focusedPaneId: string | null; windowCount: number }) => {
+      setFocusedPane(state.focusedPaneId)
+      setSyncWindowCount(state.windowCount)
+    })
+  }, [])
+
+  /**
    * 图表网格布局（参照 TradingView Multiple Charts）：1x1 只留主图，
    * 1x2 主副左右、2x1 上下、2x2 四格。超出布局容量的副窗保留状态但不显示。
    */
@@ -1028,10 +1139,23 @@ export function TrainingPane(): React.JSX.Element {
   /**
    * 已弹出为独立 OS 窗口的格子（TradingView「pop out」）。
    * 弹出的格子在主窗网格里显示占位，内容由弹窗接手；关弹窗即收回。
+   *
+   * T2：持久化到 localStorage。此前是纯组件内存状态，去设置页切主题会让
+   * TrainingPane 卸载重挂载 → 状态清空但浮窗还在 → 副图在主窗网格复现 = 3 图。
+   * mount 时再用主进程 popupList() 校正，只保留真有浮窗的 id（浮窗被外部关闭也能对齐）。
    */
-  const [poppedPanes, setPoppedPanes] = useState<string[]>([])
+  const POPPED_KEY = 'tr:poppedPanes'
+  const [poppedPanes, setPoppedPanes] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(POPPED_KEY)
+      const parsed = raw ? (JSON.parse(raw) as unknown) : []
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+    } catch {
+      return []
+    }
+  })
 
-  // 弹窗生命周期：关了就把格子收回网格（格子状态一直留在 subCharts 里）
+  /** 弹窗生命周期：关了就把格子收回网格（格子状态一直留在 subCharts 里） */
   useEffect(() => {
     return window.api.onPopupEvent((ev: { kind: string; paneId: string }) => {
       if (ev.kind === 'closed') {
@@ -1040,10 +1164,44 @@ export function TrainingPane(): React.JSX.Element {
     })
   }, [])
 
-  // 弹窗回写的格子状态（周期/指标）：合并回 subCharts，持久化仍在主窗
+  /** 状态变化即写盘（关闭/收回时同步清掉持久化项） */
   useEffect(() => {
-    return window.api.onPaneState(
-      (paneId: string, state: { tf?: string; follow?: boolean; overlays?: unknown; subPanes?: unknown }) => {
+    try {
+      localStorage.setItem(POPPED_KEY, JSON.stringify(poppedPanes))
+    } catch {
+      /* localStorage 不可用时仅内存保留 */
+    }
+  }, [poppedPanes])
+
+  /** mount 时用主进程真实浮窗列表校正，剔除「本窗已不存在的浮窗」残留 id */
+  useEffect(() => {
+    let cancelled = false
+    void window.api.popupList().then((liveIds: string[]) => {
+      if (cancelled || !Array.isArray(liveIds)) return
+      const live = new Set(liveIds)
+      setPoppedPanes((prev) => {
+        const next = prev.filter((id) => live.has(id))
+        return next.length === prev.length ? prev : next
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // 弹窗回写的格子状态（周期/指标/画线）：合并回 subCharts，持久化仍在主窗
+  useEffect(() => {
+    return window.api.onPaneState((paneId: string, state: PaneState) => {
+        // 浮窗私有线归属随回写一起带回主窗（同会话内保留；跨会话读回时一律 private）
+        if (state.drawingMeta && typeof state.drawingMeta === 'object') {
+          const meta = getSubMeta(paneId)
+          meta.clear()
+          for (const [id, m] of Object.entries(state.drawingMeta)) {
+            if (m && (m.scope === 'shared' || m.scope === 'private') && typeof m.ownerPaneId === 'string') {
+              meta.set(id, { scope: m.scope, ownerPaneId: m.ownerPaneId })
+            }
+          }
+        }
         setSubCharts((prev) =>
           prev.map((sub) =>
             sub.id === paneId
@@ -1052,14 +1210,66 @@ export function TrainingPane(): React.JSX.Element {
                   ...(typeof state.tf === 'string' ? { tf: state.tf } : {}),
                   ...(state.follow !== undefined ? { follow: state.follow } : {}),
                   ...(Array.isArray(state.overlays) ? { overlays: state.overlays as typeof sub.overlays } : {}),
-                  ...(Array.isArray(state.subPanes) ? { subPanes: state.subPanes as typeof sub.subPanes } : {})
+                  ...(Array.isArray(state.subPanes) ? { subPanes: state.subPanes as typeof sub.subPanes } : {}),
+                  // 浮窗显示列表（共享 + 私有）回写到这里；归属在 drawingMeta 里
+                  ...(Array.isArray(state.drawings) ? { drawings: state.drawings as SavedDrawing[] } : {})
                 }
               : sub
           )
         )
-      }
-    )
-  }, [])
+    })
+  }, [getSubMeta])
+
+  /**
+   * bug7 B3：把权威共享池应用到三端显示列表——只替换 shared 部分，
+   * 各窗私有线原样留在自己显示列表里（不再像 bug5 D4 那样全量覆盖）。
+   * 主进程缓存 / 广播的 owners 决定每条 shared 线属于哪个窗，供 B4 清空用。
+   */
+  const applyAuthoritativeShared = useCallback(
+    (shared: SavedDrawing[], version: number, owners: DrawingOwners): void => {
+      const st = useTrainingStore.getState()
+      st.setDrawings(
+        mergeSharedDisplay(shared, splitByScope(st.drawings, st.drawingMeta).private, st.drawingMeta, owners)
+      )
+      if (version > st.drawingsVersion) st.ackDrawingsVersion(version)
+      setSubCharts((prev) =>
+        prev.map((sub) => {
+          const meta = getSubMeta(sub.id)
+          const priv = splitByScope(sub.drawings ?? [], meta).private
+          return { ...sub, drawings: mergeSharedDisplay(shared, priv, meta, owners) }
+        })
+      )
+    },
+    [getSubMeta]
+  )
+
+  /**
+   * F8：主窗订阅弹窗发布的画线补丁。
+   * 来源是自己（main）的补丁忽略；版本只前进不回退。
+   * 双轨模型下共享池一直存在（同步开关只控制「新线是否入池」），
+   * 因此同步关闭时也接收共享池重组（例如浮窗按焦点清空），否则各窗会分叉。
+   */
+  useEffect(() => {
+    return window.api.onDrawingsPatch((patch: DrawingPatch) => {
+      if (!patch || patch.sourcePaneId === 'main') return
+      const st = useTrainingStore.getState()
+      if (patch.version <= st.drawingsVersion) return
+      const owners = ownersFromPatch(patch.op === 'replace' ? patch.owners : undefined)
+      let shared: SavedDrawing[]
+      if (patch.op === 'replace') shared = patch.drawings as SavedDrawing[]
+      else if (patch.op === 'clear') shared = []
+      else if (patch.op === 'add' || patch.op === 'update') {
+        // 兜底：当前实现各端都以 replace 发布；真有 add/update 时按 id 合并现有共享池
+        const prevShared = splitByScope(st.drawings, st.drawingMeta).shared
+        const d = patch.drawing as SavedDrawing
+        const idx = prevShared.findIndex((x) => x.id === d.id)
+        shared = idx >= 0 ? [...prevShared.slice(0, idx), d, ...prevShared.slice(idx + 1)] : [...prevShared, d]
+      } else if (patch.op === 'remove') {
+        shared = splitByScope(st.drawings, st.drawingMeta).shared.filter((x) => x.id !== patch.id)
+      } else return
+      applyAuthoritativeShared(shared, patch.version, owners)
+    })
+  }, [applyAuthoritativeShared])
 
   /** 弹出/收回某个副窗格子 */
   const togglePopout = useCallback(
@@ -1081,14 +1291,34 @@ export function TrainingPane(): React.JSX.Element {
     [poppedPanes]
   )
 
+  /** F6：拖拽抬头弹出浮窗——落点 bounds 直接传给 popupOpen（主进程已做越界收敛） */
+  const dragPopoutSub = useCallback(
+    (sub: SubChartState, label: string, bounds: { x: number; y: number; width: number; height: number }): void => {
+      void window.api
+        .popupOpen({ paneId: sub.id, label, timeframe: sub.tf, bounds })
+        .then((r: { ok: boolean; error?: string }) => {
+          if (r?.ok) {
+            setPoppedPanes((prev) => (prev.includes(sub.id) ? prev : [...prev, sub.id]))
+          } else {
+            flash(r?.error || '弹窗打开失败')
+          }
+        })
+    },
+    []
+  )
+
   const addSubChart = useCallback((): void => {
+    const current = subChartsRef.current
+    if (current.length >= MAX_SUB_CHARTS) return
+    const id = `sub-${Date.now().toString(36)}-${current.length}`
+    getSubMeta(id) // 新窗立即建归属表，避免第一笔线按旧帧状态误判
     setSubCharts((prev) => {
       if (prev.length >= MAX_SUB_CHARTS) return prev
       const used = new Set<string>([timeframe, ...prev.map((s) => s.tf)])
       return [
         ...prev,
         {
-          id: `sub-${Date.now().toString(36)}-${prev.length}`,
+          id,
           tf: pickSubTimeframe(timeframe, used),
           follow: true,
           // 每个窗口的指标独立：新窗从空开始，用户在哪个窗口加就加到哪个窗口
@@ -1097,13 +1327,46 @@ export function TrainingPane(): React.JSX.Element {
         }
       ]
     })
-  }, [timeframe])
+    // 同步开着时新窗要拿到当前共享池（没有自己的私有线），否则要等下一笔补丁才看得见
+    if (useTrainingStore.getState().drawingSync) {
+      void window.api
+        .getDrawings()
+        .then((p: { drawings?: unknown[]; owners?: Record<string, string> }) => {
+          const shared = Array.isArray(p?.drawings) ? (p.drawings as SavedDrawing[]) : []
+          const owners = ownersFromPatch(p?.owners)
+          setSubCharts((prev) =>
+            prev.map((s) =>
+              s.id === id
+                ? { ...s, drawings: mergeSharedDisplay(shared, [], getSubMeta(id), owners) }
+                : s
+            )
+          )
+        })
+    }
+  }, [timeframe, getSubMeta])
 
-  const removeSubChart = useCallback((id: string): void => {
-    setSubCharts((prev) => prev.filter((s) => s.id !== id))
-    // 收掉之后操作焦点必须回到主图，否则方向键会去改一个不存在的窗口
-    setActivePane((cur) => (cur === id ? 'main' : cur))
-  }, [])
+  const removeSubChart = useCallback(
+    (id: string, syncLayout = true): void => {
+      // 布局菜单降级时由 selectLayout 一次设成目标布局，这里不要再按中间态回写，
+      // 否则连续删除多个副窗会把目标布局覆盖成错误值。
+      if (syncLayout && subCharts.some((s) => s.id === id)) {
+        const count = subCharts.length - 1
+        setChartLayout(
+          count === 0
+            ? '1x1'
+            : count === 1
+              ? chartLayout === '2x1'
+                ? '2x1'
+                : '1x2'
+              : '2x2'
+        )
+      }
+      setSubCharts((prev) => prev.filter((s) => s.id !== id))
+      // 收掉之后操作焦点必须回到主图，否则方向键会去改一个不存在的窗口
+      setActivePane((cur) => (cur === id ? 'main' : cur))
+    },
+    [chartLayout, subCharts]
+  )
 
   const setSubTf = useCallback((id: string, tf: string): void => {
     setSubCharts((prev) => prev.map((s) => (s.id === id ? { ...s, tf } : s)))
@@ -1114,19 +1377,242 @@ export function TrainingPane(): React.JSX.Element {
     setSubCharts((prev) => prev.map((s) => (s.id === id ? { ...s, drawings: list } : s)))
   }, [])
 
+  /**
+   * bug7 B3：发布共享池 replace 补丁。入参必须已是「共享子集」（私有线不进补丁）。
+   * 不再改 store.drawings —— 那里现在是主窗显示列表（共享 + 私有）。
+   * 版本交主进程统一分配，回执追平本地；失败回滚只替换 shared 部分。
+   */
+  const setSharedDrawings = useCallback(
+    (nextShared: SavedDrawing[], sourcePaneId: string = 'main', owners?: DrawingOwners): void => {
+      const payloadOwners: DrawingOwners =
+        owners ?? Object.fromEntries(nextShared.map((d) => [String(d.id), sourcePaneId]))
+      void window.api
+        .publishDrawingsPatch({
+          op: 'replace',
+          drawings: nextShared,
+          version: 0,
+          sourcePaneId,
+          owners: payloadOwners
+        })
+        .then((r: { ok?: boolean; version?: number }) => {
+          if (r?.ok && typeof r.version === 'number') {
+            ackDrawingsVersion(r.version)
+            return
+          }
+          // 发布失败：拉权威缓存重新对齐共享部分，保留本地私有线
+          void window.api
+            .getDrawings()
+            .then((p: { drawings?: unknown[]; version?: number; owners?: Record<string, string> }) => {
+              if (!p || !Array.isArray(p.drawings)) return
+              const st = useTrainingStore.getState()
+              if (typeof p.version === 'number' && p.version < st.drawingsVersion) return
+              applyAuthoritativeShared(
+                p.drawings as SavedDrawing[],
+                p.version ?? st.drawingsVersion,
+                ownersFromPatch(p.owners)
+              )
+            })
+        })
+    },
+    [ackDrawingsVersion, applyAuthoritativeShared]
+  )
+
+  /** 主图画线回调：对账 → 本地显示列表 + （同步开时）只广播共享子集 */
+  const onMainDrawingsChange = useCallback(
+    (list: SavedDrawing[]): void => {
+      const st = useTrainingStore.getState()
+      const syncOn = st.drawingSync
+      const r = reconcileDrawingChange(st.drawings, list, st.drawingMeta, syncOn, 'main')
+      st.setDrawings(r.display)
+      if (r.changed && syncOn) {
+        const { shared, owners } = splitByScope(r.display, st.drawingMeta)
+        setSharedDrawings(shared, 'main', owners)
+      }
+    },
+    [setSharedDrawings]
+  )
+
+  /** 副图画线回调：同规则（待定点 A1），归属记在本窗、共享线带 owner 广播 */
+  const onSubDrawingsChange = useCallback(
+    (id: string, list: SavedDrawing[]): void => {
+      const syncOn = useTrainingStore.getState().drawingSync
+      const meta = getSubMeta(id)
+      const prev = subChartsRef.current.find((s) => s.id === id)?.drawings ?? []
+      const r = reconcileDrawingChange(prev, list, meta, syncOn, id)
+      setSubDrawings(id, r.display)
+      if (r.changed && syncOn) {
+        const { shared, owners } = splitByScope(r.display, meta)
+        setSharedDrawings(shared, id, owners)
+      }
+    },
+    [getSubMeta, setSubDrawings, setSharedDrawings]
+  )
+
+  /**
+   * B4：按焦点窗清空——删该窗私有线 + 该窗画出的共享线，其他窗画的线保留。
+   * 清空是主动操作，同步关时也广播重组后的共享池（共享池一直存在）。
+   */
+  const clearFocusedDrawings = useCallback(
+    (targetPane?: string): void => {
+      const paneId = targetPane ?? focusedPaneRef.current ?? 'main'
+      const st = useTrainingStore.getState()
+      // 先算出清空后的各窗显示列表（subChartsRef 是旧帧，不能用它直接收集）
+      const mainDisplay =
+        paneId === 'main'
+          ? clearPaneDrawings(st.drawings, st.drawingMeta, 'main')
+          : removePaneOwnedShared(st.drawings, st.drawingMeta, paneId)
+      const subsAfter = subChartsRef.current.map((sub) => {
+        const list = sub.drawings ?? []
+        const meta = getSubMeta(sub.id)
+        return {
+          sub,
+          display:
+            sub.id === paneId
+              ? clearPaneDrawings(list, meta, paneId)
+              : removePaneOwnedShared(list, meta, paneId)
+        }
+      })
+      // 从清空后的显示列表收集剩余 shared 线（按 id 去重），重组权威池
+      const owners: DrawingOwners = {}
+      const seen = new Set<string>()
+      const shared: SavedDrawing[] = []
+      const collect = (list: SavedDrawing[], meta: DrawingMetaMap): void => {
+        const parts = splitByScope(list, meta)
+        for (const d of parts.shared) {
+          const id = String(d.id)
+          if (seen.has(id)) continue
+          seen.add(id)
+          shared.push(d)
+          owners[id] = parts.owners[id]
+        }
+      }
+      collect(mainDisplay, st.drawingMeta)
+      for (const item of subsAfter) collect(item.display, getSubMeta(item.sub.id))
+      st.setDrawings(mainDisplay)
+      setSubCharts((prev) =>
+        prev.map((sub) => {
+          const hit = subsAfter.find((x) => x.sub.id === sub.id)
+          return hit ? { ...sub, drawings: hit.display } : sub
+        })
+      )
+      setSharedDrawings(shared, paneId, owners)
+    },
+    [getSubMeta, setSharedDrawings]
+  )
+
+  /**
+   * bug7 B3：切换同步开关。开关只决定「此后新画的线是否入共享池」，
+   * 不回溯改变任何已有线归属：关时不复制共享池、开时不合并私有线（bug5 D4 正式废弃）。
+   * 开启时把主进程权威共享池 replace 广播一次，让三端对齐同一个池。
+   */
+  const toggleDrawingSync = useCallback(
+    (fromPaneId?: string): void => {
+      const st = useTrainingStore.getState()
+      const next = !st.drawingSync
+      if (!next) {
+        st.setDrawingSync(false)
+        return
+      }
+      st.setDrawingSync(true)
+      void window.api
+        .getDrawings()
+        .then((p: { drawings?: unknown[]; version?: number; owners?: Record<string, string> }) => {
+          if (!useTrainingStore.getState().drawingSync) return // 期间又被关掉了
+          const shared = Array.isArray(p?.drawings) ? (p.drawings as SavedDrawing[]) : []
+          const owners = ownersFromPatch(p?.owners)
+          const cur = useTrainingStore.getState()
+          cur.setDrawings(
+            mergeSharedDisplay(
+              shared,
+              splitByScope(cur.drawings, cur.drawingMeta).private,
+              cur.drawingMeta,
+              owners
+            )
+          )
+          setSubCharts((prev) =>
+            prev.map((sub) => {
+              const meta = getSubMeta(sub.id)
+              return {
+                ...sub,
+                drawings: mergeSharedDisplay(
+                  shared,
+                  splitByScope(sub.drawings ?? [], meta).private,
+                  meta,
+                  owners
+                )
+              }
+            })
+          )
+          setSharedDrawings(shared, fromPaneId ?? 'main', owners)
+        })
+    },
+    [getSubMeta, setSharedDrawings]
+  )
+
+  /**
+   * 浮窗点链环 → 主进程转来切换请求。用 ref 取最新 toggleDrawingSync，
+   * 避免它随 subCharts 变化时退订重订、丢掉窗口期的请求。
+   */
+  const toggleSyncRef = useRef(toggleDrawingSync)
+  toggleSyncRef.current = toggleDrawingSync
+  useEffect(() => {
+    return window.api.onSyncToggleExecute((id: number, payload: { paneId: string }) => {
+      try {
+        // bug7 B3/D4：请求不再带画线快照，开关不合并私有线
+        toggleSyncRef.current(payload.paneId)
+        window.api.replySyncToggle(id, { ok: true })
+      } catch {
+        window.api.replySyncToggle(id, { ok: false })
+      }
+    })
+  }, [])
+
   const toggleSubFollow = useCallback((id: string): void => {
     setSubCharts((prev) => prev.map((s) => (s.id === id ? { ...s, follow: !s.follow } : s)))
   }, [])
 
-  /** 工具栏那个按钮：单图 → 双图 → 三图 → 单图 循环 */
-  /** 图表网格布局循环：1x1 → 1x2 → 2x1 → 2x2（TV Multiple Charts 四档） */
-  const cyclePanes = useCallback((): void => {
-    const next = LAYOUT_CYCLE[(LAYOUT_CYCLE.indexOf(chartLayout) + 1) % LAYOUT_CYCLE.length]
-    setChartLayout(next)
-    // 布局升级时自动补一个副窗，降级不删（副窗状态保留，再升回来还在）
-    const slots = next === '1x1' ? 0 : next === '2x2' ? 3 : 1
-    if (subCharts.length < slots) addSubChart()
-  }, [addSubChart, subCharts.length, chartLayout])
+  /** 图表布局下拉直选：一次到位；升级补齐副窗，降级把超出副窗连同浮窗一起关掉并删除 */
+  const selectLayout = useCallback(
+    (next: GridLayout): void => {
+      if (next === chartLayout) return
+      setChartLayout(next)
+      const slots = next === '1x1' ? 0 : next === '2x2' ? 3 : 1
+      if (subCharts.length < slots) {
+        // 升级：补齐到目标格数
+        for (let i = subCharts.length; i < slots; i++) addSubChart()
+      } else if (subCharts.length > slots) {
+        // 降级：超出的副窗连同浮窗一起关掉、删除（不保留状态）
+        const removed = subCharts.slice(slots)
+        for (const sub of removed) {
+          if (poppedPanes.includes(sub.id)) void window.api.popupClose(sub.id)
+          removeSubChart(sub.id, false)
+        }
+        // 主动清理，不依赖浮窗 closed 回调（浮窗若已不存在，popupClose 是 no-op）
+        setPoppedPanes((prev) => prev.filter((id) => !removed.some((s) => s.id === id)))
+      }
+      setLayoutMenuOpen(false)
+    },
+    [addSubChart, removeSubChart, subCharts.length, chartLayout, poppedPanes]
+  )
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState(false)
+  const layoutMenuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!layoutMenuOpen) return
+    const onDown = (e: MouseEvent): void => {
+      if (layoutMenuRef.current && !layoutMenuRef.current.contains(e.target as Node)) {
+        setLayoutMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setLayoutMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [layoutMenuOpen])
 
   /** 窗口总数（1 主图 + N 副窗） */
   const paneCount = 1 + subCharts.length
@@ -1144,11 +1630,23 @@ export function TrainingPane(): React.JSX.Element {
    * 跟着窗口布局一起落在 localStorage。菜单上的计数、上限、以及新加指标的去向
    * 全部以这里为准 —— 选中的是哪个窗口，就操作哪个窗口的指标。
    */
-  const activeOverlays = activeSub?.overlays ?? overlays
-  const activeSubPanes = activeSub?.subPanes ?? subPanes
-  const activePaneName = activeSub
-    ? t('chart.subPaneLabel', { n: subCharts.findIndex((s) => s.id === activeSub.id) + 2 })
-    : t('chart.mainPane')
+  /**
+   * 指标菜单的目标窗：焦点在浮窗时，计数 / 上限 / 加指标去向全部按那个浮窗自己的
+   * （浮窗指标已由 pushPaneState 合并进 subCharts，这里直接按 id 读）。
+   * 焦点在主窗时维持原行为——主图或主窗选中的分屏格子。
+   */
+  const focusedSub =
+    focusedPane && focusedPane !== 'main'
+      ? subCharts.find((s) => s.id === focusedPane) ?? null
+      : null
+  const indicatorTargetSub = focusedSub ?? activeSub
+  const activeOverlays = indicatorTargetSub?.overlays ?? overlays
+  const activeSubPanes = indicatorTargetSub?.subPanes ?? subPanes
+  const activePaneName = focusedSub
+    ? t('training.popupPane')
+    : activeSub
+      ? t('chart.subPaneLabel', { n: subCharts.findIndex((s) => s.id === activeSub.id) + 2 })
+      : t('chart.mainPane')
 
   /** 改某个副窗的指标配置；主图不走这里，仍由 store 统一存用户偏好 */
   const updateSubIndicators = useCallback(
@@ -1167,94 +1665,77 @@ export function TrainingPane(): React.JSX.Element {
     []
   )
 
-  /** 添加指标：选中的是副窗就只加到那个副窗 */
+  /**
+   * 分屏副窗的指标操作统一走 applyIndicatorOp —— 与主图 / 浮窗共用同一算法，
+   * 这里只负责把结果写回那一个 subChart。传进来的 list 是该窗自己的，互不影响。
+   */
+  const applySubOp = useCallback(
+    (paneId: string, kind: IndicatorKind, cmd: IndicatorOp): void => {
+      updateSubIndicators(paneId, (cur) => {
+        const r = applyIndicatorOp(kind === 'overlay' ? cur.overlays : cur.subPanes, cmd, kind)
+        return kind === 'overlay' ? { ...cur, overlays: r.list } : { ...cur, subPanes: r.list }
+      })
+    },
+    [updateSubIndicators]
+  )
+
+  /**
+   * 添加指标：目标由焦点决定。
+   * 焦点在浮窗 → 经主进程单投命令给该浮窗执行（上限由浮窗按自己的 list 权威校验）；
+   * 焦点在主窗 → 维持原行为：选中副窗就加到那个副窗，否则加主图。
+   */
   const addIndicatorToActive = useCallback(
     (kind: IndicatorKind, id: IndicatorId): boolean => {
+      if (focusedSub) {
+        void window.api
+          .sendIndicatorCommand({ paneId: focusedSub.id, kind, cmd: { op: 'add', id } })
+          .then((r: { ok?: boolean }) => {
+            if (!r?.ok) flash(t('training.subPaneLimit', { n: MAX_SUB_PANES }))
+          })
+        return true
+      }
       if (!activeSub) return addIndicator(kind, id)
       const list = kind === 'overlay' ? activeSub.overlays : activeSub.subPanes
       if (kind === 'sub' && list.length >= MAX_SUB_PANES) return false
-      const inst = makeInstance(id)
-      updateSubIndicators(activeSub.id, (cur) =>
-        kind === 'overlay'
-          ? { ...cur, overlays: [...cur.overlays, inst] }
-          : { ...cur, subPanes: [...cur.subPanes, inst] }
-      )
+      applySubOp(activeSub.id, kind, { op: 'add', id })
       return true
     },
-    [activeSub, addIndicator, updateSubIndicators]
+    [activeSub, focusedSub, addIndicator, applySubOp, t, flash]
   )
 
   const removeSubIndicator = useCallback(
     (paneId: string, kind: IndicatorKind, uid: string): void => {
-      updateSubIndicators(paneId, (cur) => ({
-        ...cur,
-        overlays:
-          kind === 'overlay' ? cur.overlays.filter((x) => x.uid !== uid) : cur.overlays,
-        subPanes: kind === 'sub' ? cur.subPanes.filter((x) => x.uid !== uid) : cur.subPanes
-      }))
+      applySubOp(paneId, kind, { op: 'remove', uid })
     },
-    [updateSubIndicators]
-  )
-
-  const patchSubIndicator = useCallback(
-    (
-      paneId: string,
-      kind: IndicatorKind,
-      uid: string,
-      patch: (inst: IndicatorInstance) => IndicatorInstance
-    ): void => {
-      updateSubIndicators(paneId, (cur) => ({
-        ...cur,
-        overlays:
-          kind === 'overlay' ? cur.overlays.map((x) => (x.uid === uid ? patch(x) : x)) : cur.overlays,
-        subPanes: kind === 'sub' ? cur.subPanes.map((x) => (x.uid === uid ? patch(x) : x)) : cur.subPanes
-      }))
-    },
-    [updateSubIndicators]
+    [applySubOp]
   )
 
   const setSubIndicatorParams = useCallback(
     (paneId: string, kind: IndicatorKind, uid: string, key: string, value: number): void => {
-      patchSubIndicator(paneId, kind, uid, (inst) => ({
-        ...inst,
-        params: { ...inst.params, [key]: value }
-      }))
+      applySubOp(paneId, kind, { op: 'params', uid, key, value })
     },
-    [patchSubIndicator]
+    [applySubOp]
   )
 
   const setSubIndicatorColor = useCallback(
     (paneId: string, kind: IndicatorKind, uid: string, slot: string, color: string): void => {
-      patchSubIndicator(paneId, kind, uid, (inst) => ({
-        ...inst,
-        colors: { ...(inst.colors ?? {}), [slot]: color }
-      }))
+      applySubOp(paneId, kind, { op: 'color', uid, slot, color })
     },
-    [patchSubIndicator]
+    [applySubOp]
   )
 
   const resetSubIndicator = useCallback(
     (paneId: string, kind: IndicatorKind, uid: string): void => {
-      // 和主图一致：参数和颜色一起回默认
-      patchSubIndicator(paneId, kind, uid, (inst) => ({
-        ...inst,
-        params: resolveParams(inst.id),
-        colors: undefined
-      }))
+      applySubOp(paneId, kind, { op: 'reset', uid })
     },
-    [patchSubIndicator]
+    [applySubOp]
   )
 
   const hideSubIndicator = useCallback(
     (paneId: string, kind: IndicatorKind, uid: string, hidden: boolean): void => {
-      patchSubIndicator(paneId, kind, uid, (inst) => {
-        if (hidden) return { ...inst, hidden: true }
-        const next = { ...inst }
-        delete next.hidden
-        return next
-      })
+      applySubOp(paneId, kind, { op: 'hidden', uid, hidden })
     },
-    [patchSubIndicator]
+    [applySubOp]
   )
 
   /**
@@ -1262,15 +1743,21 @@ export function TrainingPane(): React.JSX.Element {
    *
    * 主图 M30、副窗 M1 时，选中副窗按一下（或播放一格）就只走 1 分钟，
    * 副窗才能一根一根看；选中主图则还是原来的「一根 M30」。
-   * 日历周期（W1/MN1/Q1/Y1）没有固定秒数，返回 0，store 会退回「主图一根」的老口径。
+   * V26：日历周期（W1/MN1/Q1/Y1）不再返回 0，按当前游标现算下一根桶末尾，
+   * 和浮窗 `Shift+→` / `Enter` 完全同口径。
    */
   const stepTf = activeSub?.tf ?? timeframe
-  const advanceStep = timeframeSeconds(stepTf)
   /**
    * 回放的终点：最后一根也走完了（`partialBar` 为 null）。
    * 只看下标会在大周期最后一根还没走完时就把「下一根」禁掉。
    */
   const atReplayEnd = cursor >= bars.length - 1 && !partialBar
+  /**
+   * 回放起点：游标就在第一根、且没有更细的已揭示分钟可退。
+   * 到起点时「上一根」按钮禁用、Shift+← 由 store 的 retreat 兜底不动。
+   */
+  const atReplayStart =
+    cursor <= initialCursor && cursorTime <= (bars[Math.max(0, initialCursor)]?.time ?? 0)
 
   /**
    * 推进回放：步长跟着选中的窗口走。
@@ -1282,22 +1769,82 @@ export function TrainingPane(): React.JSX.Element {
    * 桶末尾，保证新出现的这根是完整的 5 根（M30 就是完整 30 根）。
    * 选中副窗时仍然按副窗周期走，主图出现未完成的粗周期 K 线是预期行为。
    */
-  const advanceSelected = useCallback((): void => {
-    if (activeSub) advance(advanceStep)
-    else advance()
-  }, [activeSub, advance, advanceStep])
+  /**
+   * V25 三个入口：
+   * ① advanceOnce(stepSeconds?) —— 单步 Shift+→ / 浮窗 nextBar 用，严格保留老语义：
+   *    传了秒数就按秒数；没传且选中副窗就按该副窗周期；选中主图走「整根主图 K 线」。
+   *    传 0（日历周期）也退回整根口径，与主窗一致。
+   */
+  const advanceOnce = useCallback(
+    (stepSeconds?: number, tf?: string): void => {
+      if (stepSeconds != null) {
+        if (stepSeconds > 0) advance(stepSeconds, tf)
+        else if (tf) advance(replayStepSeconds(cursorTime, tf), tf)
+        else advance()
+        return
+      }
+      if (activeSub) advance(replayStepSeconds(cursorTime, stepTf), stepTf)
+      else advance()
+    },
+    [activeSub, advance, cursorTime, stepTf]
+  )
+
+  /**
+   * 「上一个」K 线：与 advanceOnce 严格镜像。
+   * Shift+← / 浮窗 prevBar 走这里；步长同样跟着选中的窗口周期，
+   * 主图走整根口径。起始边界与到起点禁用由 store 的 retreat 兜底。
+   */
+  const retreatOnce = useCallback(
+    (stepSeconds?: number, tf?: string): void => {
+      if (stepSeconds != null) {
+        if (stepSeconds > 0) retreat(stepSeconds, tf)
+        else if (tf) retreat(replayStepSeconds(cursorTime, tf), tf)
+        else retreat()
+        return
+      }
+      if (activeSub) retreat(replayStepSeconds(cursorTime, stepTf), stepTf)
+      else retreat()
+    },
+    [activeSub, retreat, cursorTime, stepTf]
+  )
+
+  /** ② advancePlayback() —— 定时器用；日历周期每 tick 按当前游标现算，不缓存固定秒数 */
+  const advancePlayback = useCallback((): void => {
+    const st = useTrainingStore.getState()
+    if (st.playStepTf) {
+      advance(replayStepSeconds(st.cursorTime, st.playStepTf), st.playStepTf)
+      return
+    }
+    advanceOnce(st.playStepSeconds > 0 ? st.playStepSeconds : undefined)
+  }, [advance, advanceOnce])
+
+  /** ③ togglePlayLocal() —— 主窗自己按 Enter：先归零外部步长，再切换播放 */
+  const togglePlayLocal = useCallback((): void => {
+    setPlayStep(0, null)
+    togglePlay()
+  }, [setPlayStep, togglePlay])
+
+  /** 浮窗发来的 togglePlay：设置本窗周期后切换；暂停再播仍带这个周期，直到主窗自己按 Enter */
+  const togglePlayWithStep = useCallback(
+    (stepSeconds: number, tf: string): { ok: boolean } => {
+      setPlayStep(stepSeconds, tf)
+      togglePlay()
+      return { ok: true }
+    },
+    [setPlayStep, togglePlay]
+  )
 
   useEffect(() => {
     void loadDatasets()
     void loadSessions()
   }, [loadDatasets, loadSessions])
 
-  // 回放定时器：每一格走「选中窗口」的一根 K 线；选中主图时走完整的主图 K 线
+  // 回放定时器：每一格走「发起播放那一窗」的周期；主窗自己按 Enter 时是选中格口径
   useEffect(() => {
     if (!playing) return
-    const interval = window.setInterval(() => advanceSelected(), 1000 / barsPerSec)
+    const interval = window.setInterval(() => advancePlayback(), 1000 / barsPerSec)
     return () => window.clearInterval(interval)
-  }, [playing, barsPerSec, advanceSelected])
+  }, [playing, barsPerSec, advancePlayback])
 
   useEffect(() => {
     return () => {
@@ -1309,7 +1856,7 @@ export function TrainingPane(): React.JSX.Element {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setTool(null)
-        setIndicatorMenu(false)
+        // 指标菜单的 Esc 关闭已由 IndicatorMenuButton 自己处理
         setConfirmDeleteId(null)
       }
     }
@@ -1331,12 +1878,27 @@ export function TrainingPane(): React.JSX.Element {
    * 用户后来写进框里的备注、点亮的标签全部丢掉。用 ref 转一手，永远调到最新那版。
    */
   const submitOrderRef = useRef<(withNote: boolean) => void>(() => {})
+  /** V25：浮窗 noteSubmit 直达最新 submitOrder（带 payload，不走 NoteModal handle） */
+  const submitOrderDirectRef = useRef<(withNote: boolean, payload: NoteModalPayload) => void>(
+    () => {}
+  )
+  /** 主窗自己的共享 NoteModal；热键第二次 B/S 经 handle 取最新 payload */
+  const noteModalRef = useRef<NoteModalHandle>(null)
+  const orderSideRef = useRef<'buy' | 'sell' | null>(null)
+  orderSideRef.current = orderSide
+
+  /** 手数步进：默认 0.01，按住 Shift 走 0.1（主窗热键与浮窗指令共用） */
+  const stepLot = (dir: 1 | -1, big = false): void => {
+    const delta = (big ? 0.1 : 0.01) * dir
+    setLot(Math.max(0.01, Math.round((lot + delta) * 100) / 100))
+  }
 
   const beginOrder = (side: 'buy' | 'sell'): void => {
     // 注意：这里不再拦「已有持仓」—— 允许同向加仓，也允许同时开反向单对冲
     // 交易时段外直接拦掉：连备注浮窗都不弹，避免用户填完才发现下不了单
     const block = tradeWindowBlock()
     if (block) {
+      orderSideRef.current = null
       setOrderSide(null)
       setOrderDraft(null)
       flash(translateLabel(locale, block))
@@ -1352,6 +1914,7 @@ export function TrainingPane(): React.JSX.Element {
     if (orderDraft?.side === side) {
       const st = useTrainingStore.getState()
       if (st.playing) st.setPlaying(false)
+      orderSideRef.current = side
       setOrderSide(side)
       return
     }
@@ -1380,37 +1943,36 @@ export function TrainingPane(): React.JSX.Element {
       sl: null,
       tp: null
     })
+    orderSideRef.current = null
     setOrderSide(null)
     setOrderNote('')
     setOrderTags([])
-    setTagDraft('')
-    setTagEditing(false)
+    noteSeqRef.current += 1
   }
 
-  const submitOrder = (withNote: boolean): void => {
-    if (!orderSide) return
+  /** payload 省略时用本窗当前草稿；浮窗 noteSubmit 经 IPC 注入 payload */
+  const submitOrder = (withNote: boolean, payload?: NoteModalPayload): void => {
+    const activeSide = orderSideRef.current ?? orderSide
+    if (!activeSide) return
     // 浮窗开着的时候行情可能已经跑出时段，提交前再判一次
     const block = tradeWindowBlock()
     if (block) {
+      orderSideRef.current = null
       setOrderSide(null)
       setOrderDraft(null)
       flash(translateLabel(locale, block))
       return
     }
-    // 输入框里还没回车的标签也一起带上：点「确认下单」时输入框先失焦，
-    // 状态更新未必赶在这一次 click 之前，这里兜一次底
-    const pending = tagDraft.trim().slice(0, MAX_TRADE_TAG_LEN)
-    const tags =
-      pending && !orderTags.includes(pending) && orderTags.length < MAX_TRADE_TAGS
-        ? [...orderTags, pending]
-        : orderTags
+    // NoteModal 提交时已经把未回车的标签结算进 payload（resolveTags），这里直接用
+    const noteValue = payload?.note ?? orderNote
+    const tags = payload?.tags ?? orderTags
     /**
      * 成交价 / 手数 / 止损止盈都取图上那张待确认单的 —— 用户在图上看到什么，
      * 成交就是什么。没有待确认单（老路径，理论上走不到）就交给 store 按当前 K 线算。
      */
     openPosition(
-      orderSide,
-      withNote ? orderNote : undefined,
+      activeSide,
+      withNote ? noteValue : undefined,
       tags,
       orderDraft
         ? {
@@ -1422,38 +1984,21 @@ export function TrainingPane(): React.JSX.Element {
           }
         : undefined
     )
+    // V26.2：下单完成——递增序号，让三端图表无条件解开拖风险线时锁住的横向缩放
+    setOrderSubmitSeq((n) => n + 1)
+    orderSideRef.current = null
     setOrderSide(null)
     setOrderDraft(null)
     setOrderNote('')
     setOrderTags([])
-    setTagDraft('')
-    setTagEditing(false)
+    noteSeqRef.current += 1
   }
 
-  // 每次渲染后把 ref 指向最新那版 submitOrder（它闭包里的备注/标签/方向都是最新的）
+  // 每次渲染后把 ref 指向最新那版提交函数（闭包里的备注/标签/方向都是最新的）
   useEffect(() => {
-    submitOrderRef.current = submitOrder
+    submitOrderRef.current = (withNote: boolean) => noteModalRef.current?.submit(withNote)
+    submitOrderDirectRef.current = submitOrder
   })
-
-  /** 确认当前输入框里的标签 */
-  const commitTag = (): void => {
-    const value = tagDraft.trim().slice(0, MAX_TRADE_TAG_LEN)
-    setTagDraft('')
-    setTagEditing(false)
-    if (!value) return
-    setOrderTags((prev) =>
-      prev.includes(value) || prev.length >= MAX_TRADE_TAGS ? prev : [...prev, value]
-    )
-  }
-
-  const removeTag = (tag: string): void => {
-    setOrderTags((prev) => prev.filter((tagItem) => tagItem !== tag))
-  }
-
-  // 展开标签输入框后立刻聚焦，省一次点击
-  useEffect(() => {
-    if (tagEditing) tagInputRef.current?.focus()
-  }, [tagEditing])
 
   // 备注框【不自动聚焦】。
   // 原因：焦点一旦落进 textarea，react-hotkeys-hook 就不再响应表单元素里的按键，
@@ -1470,7 +2015,10 @@ export function TrainingPane(): React.JSX.Element {
     if (active && active !== document.body && typeof active.blur === 'function') active.blur()
 
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setOrderSide(null)
+      if (e.key === 'Escape') {
+        orderSideRef.current = null
+        setOrderSide(null)
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -1745,13 +2293,54 @@ export function TrainingPane(): React.JSX.Element {
     confirmDraft: () => {
       // 与票面上「确认」完全同一条路：交给主窗口的备注浮窗，成交仍发生在那里
       if (!orderDraft) return { ok: false, error: '没有待确认单' }
+      orderSideRef.current = orderDraft.side
       setOrderSide(orderDraft.side)
       return { ok: true }
     },
-    cancelDraft: () => setOrderDraft(null),
+    cancelDraft: () => {
+      orderSideRef.current = null
+      setOrderDraft(null)
+    },
     focusTradeByRef: (trade) => {
       if (trade) setFocusedTrade(trade as ClosedTrade)
+    },
+    changeNoteDraft: (changedNote, changedTags) => {
+      setOrderNote(changedNote)
+      setOrderTags([...changedTags])
+      noteSeqRef.current += 1
+      return { ok: true, noteSeq: noteSeqRef.current }
+    },
+    submitNote: (withNote, submittedNote, submittedTags) => {
+      if (!orderSideRef.current) return { ok: false, error: '备注框未打开' }
+      submitOrderDirectRef.current(withNote, { note: submittedNote, tags: submittedTags })
+      return { ok: true }
+    },
+    closeNoteModal: () => {
+      orderSideRef.current = null
+      if (orderSide) setOrderSide(null)
     }
+  })
+
+  /** V25：浮窗回放指令的执行端，映射回本窗既有热键所用的同一批函数 */
+  useReplayCommandIngress({
+    togglePlayWithStep,
+    advanceOnceByStep: (stepSeconds, tf) => {
+      advanceOnce(stepSeconds, tf)
+      return { ok: true }
+    },
+    retreatOnceByStep: (stepSeconds, tf) => {
+      retreatOnce(stepSeconds, tf)
+      return { ok: true }
+    },
+    nextWindow: () => {
+      jumpToNextWindow()
+      return { ok: true }
+    },
+    lotStep: (dir, big) => {
+      stepLot(dir, big)
+      return { ok: true }
+    },
+    clearFocus: () => setFocusedTrade(null)
   })
 
   /**
@@ -1778,7 +2367,12 @@ export function TrainingPane(): React.JSX.Element {
       sessionStart: s?.start_time ?? 0,
       sessionEnd: s?.end_time ?? 0,
       fetchStart: s?.start_time ? Math.max(0, s.start_time - warmupSeconds(st.timeframe)) : 0,
+      // 主窗实际加载的 K 线首末：浮窗据此取数，与主窗同一批数据（主窗唯一真源）
+      barsFirst: st.rawBars[0]?.time ?? 0,
+      barsLast: st.rawBars[st.rawBars.length - 1]?.time ?? 0,
       cursorTime: st.cursorTime,
+      // V4：当前回放步长周期（焦点窗周期），null 时消费方回退为主图周期
+      stepTf: st.replayStepTf ?? st.timeframe,
       playing: st.playing,
       revealTime: st.cursorTime || 0,
       positions: st.positions,
@@ -1794,9 +2388,23 @@ export function TrainingPane(): React.JSX.Element {
       focusedTrade: st.focusedTrade ?? null,
       focusSeq: st.focusSeq,
       recenterSeq,
+      recenterPaneId,
+      orderSubmitSeq,
+      // V25：备注框双窗同开；草稿真源在本组件，seq 给浮窗判回声/新值
+      noteModalOpen: !!orderSide,
+      noteDraft: orderSide
+        ? { side: orderSide, note: orderNote, tags: [...orderTags], seq: noteSeqRef.current }
+        : null,
+      tagLibrary: [...tagLibrary],
       timezone: useTimezoneStore.getState().effective,
       locale,
-      paneStates: Object.fromEntries(subCharts.map((sub) => [sub.id, sub]))
+      paneStates: Object.fromEntries(subCharts.map((sub) => [sub.id, sub])),
+      // F8/C4：快照只带版本号与开关（数字/布尔），不带 SavedDrawing[]，
+      // 避免 150ms 高频广播每帧全量序列化几百条画线。
+      drawingsVersion: st.drawingsVersion,
+      drawingSync: st.drawingSync,
+      // 全局画线工具武装态：浮窗据此跟随主窗，浮窗改工具也回写到这里
+      drawingTool: tool
     }
     return snap
   })
@@ -1867,9 +2475,11 @@ export function TrainingPane(): React.JSX.Element {
   const scrollToLatest = useCallback(() => {
     // 选中副窗时归位的是副窗 —— 否则按空格画面一动不动，用户会以为快捷键坏了
     if (activeSub) {
+      setRecenterPaneId(activeSub.id)
       setRecenterSeq((n) => n + 1)
       return
     }
+    setRecenterPaneId('main')
     const chart = mainChart
     if (!chart) return
     const ts = chart.timeScale()
@@ -1886,9 +2496,9 @@ export function TrainingPane(): React.JSX.Element {
       e.preventDefault()
       // 备注浮窗开着时不响应：否则会在弹窗背后偷偷开始/暂停回放
       if (orderSide || orderDraft) return
-      if (activeSession) togglePlay()
+      if (activeSession) togglePlayLocal()
     },
-    [activeSession, togglePlay, orderSide, orderDraft]
+    [activeSession, togglePlayLocal, orderSide, orderDraft]
   )
   // 空格 = 归位到最新一根；播放/暂停挪到「回车」上（原来占着空格的正是它）
   useHotkeys(
@@ -1900,16 +2510,24 @@ export function TrainingPane(): React.JSX.Element {
     },
     [activeSession, scrollToLatest, orderSide, orderDraft]
   )
-  // 回放控制：Shift+→ 逐根前进（步长按选中的窗口）、回车 播放/暂停
-  // 回测不允许回退（不提供「上一根」），避免用户反悔已发生的行情
+  // 回放控制：Shift+→ 逐根前进 / Shift+← 逐根回退（步长按选中的窗口）、回车 播放/暂停
   useHotkeys(
     'shift+arrowright',
     (e) => {
       e.preventDefault()
       if (orderSide || orderDraft) return
-      if (activeSession) advanceSelected()
+      if (activeSession) advanceOnce()
     },
-    [activeSession, advanceSelected, orderSide, orderDraft]
+    [activeSession, advanceOnce, orderSide, orderDraft]
+  )
+  useHotkeys(
+    'shift+arrowleft',
+    (e) => {
+      e.preventDefault()
+      if (orderSide || orderDraft) return
+      if (activeSession) retreatOnce()
+    },
+    [activeSession, retreatOnce, orderSide, orderDraft]
   )
   // T = 跳到下一个交易时段。只在「当前不在时段内」时生效；
   // 没设交易时段的会话按了不生效（只弹一句为什么）。
@@ -1961,11 +2579,6 @@ export function TrainingPane(): React.JSX.Element {
     [positions.length, orderSide, orderDraft, closeAllPositions, closeOldestPosition]
   )
 
-  /** 手数步进：默认 0.01，按住 Shift 走 0.1 */
-  const stepLot = (dir: 1 | -1, big = false): void => {
-    const delta = (big ? 0.1 : 0.01) * dir
-    setLot(Math.max(0.01, Math.round((lot + delta) * 100) / 100))
-  }
   useHotkeys('up', (e) => { e.preventDefault(); if (activeSession && !orderSide) stepLot(1) }, [lot, activeSession, orderSide])
   useHotkeys('down', (e) => { e.preventDefault(); if (activeSession && !orderSide) stepLot(-1) }, [lot, activeSession, orderSide])
   useHotkeys('shift+up', (e) => { e.preventDefault(); if (activeSession && !orderSide) stepLot(1, true) }, [lot, activeSession, orderSide])
@@ -2268,7 +2881,10 @@ export function TrainingPane(): React.JSX.Element {
                             onClick={() => void openSession(s.id)}
                             className="min-w-0 flex-1 text-left"
                           >
-                            <div className="truncate text-[13px] font-medium leading-tight text-[var(--text-primary)]">
+                            <div
+                              className="truncate text-[13px] font-medium leading-tight text-[var(--text-primary)]"
+                              title={s.name}
+                            >
                               {s.name}
                             </div>
                             <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--text-faint)]">
@@ -2539,130 +3155,72 @@ export function TrainingPane(): React.JSX.Element {
               )}
             </div>
 
-            <div className="relative">
+            <IndicatorMenuButton
+              targetLabel={activePaneName}
+              overlays={activeOverlays}
+              subPanes={activeSubPanes}
+              onAdd={addIndicatorToActive}
+            />
+
+            {/* 图表布局：下拉直选 4 种排版（单图 / 上下 / 左右 / 田字格） */}
+            <div ref={layoutMenuRef} className="relative shrink-0">
               <button
-                onClick={() => setIndicatorMenu((v) => !v)}
+                onClick={() => setLayoutMenuOpen((v) => !v)}
+                disabled={bars.length === 0}
+                title={t('training.panesHint', { n: paneCount })}
+                aria-haspopup="menu"
+                aria-expanded={layoutMenuOpen}
                 className={clsx(
-                  'flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[11.5px] transition-colors',
-                  indicatorMenu
+                  'flex items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[11.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                  paneCount > 1
                     ? 'border-[var(--c-accent)] bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
-                    : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  barNarrow && 'px-1.5'
                 )}
               >
-                <SlidersHorizontal size={11} />
-                {t('training.indicators')}
+                <PanelRight size={11} />
+                {!barNarrow && t('training.panes')}
+                <span
+                  className={clsx(
+                    'rounded px-1 font-mono text-[9.5px]',
+                    paneCount > 1
+                      ? 'bg-[var(--c-accent)] text-white'
+                      : 'bg-[var(--surface-3)] text-[var(--text-muted)]'
+                  )}
+                >
+                  {paneCount}
+                </span>
+                <ChevronDown size={10} className={clsx('transition-transform', layoutMenuOpen && 'rotate-180')} />
               </button>
 
-              {indicatorMenu && (
-                <div className="absolute left-0 top-full z-30 mt-1 w-[206px] rounded-md border border-[var(--border-strong)] bg-[var(--surface-1)] p-2 shadow-xl">
-                  {/* 指标加到哪个窗口：主图 / 窗口2 / 窗口3，一眼可见 */}
-                  <div className="mb-2 flex items-center gap-1 border-b border-[var(--border-subtle)] pb-1.5 text-[9px] uppercase tracking-wider text-[var(--text-faint)]">
-                    {t('training.indicatorTarget')}
-                    <span className="ml-auto rounded bg-[var(--c-accent-tint)] px-1.5 py-0.5 font-mono text-[9.5px] normal-case tracking-normal text-[var(--c-accent)]">
-                      {activePaneName}
-                    </span>
+              {layoutMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full z-50 mt-1 w-[168px] rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] p-1 shadow-2xl"
+                >
+                  <div className="px-2 py-1 text-[10px] font-medium text-[var(--text-muted)]">
+                    {t('training.layoutTitle')}
                   </div>
-
-                  <div className="mb-1 flex items-center gap-1 text-[9px] uppercase tracking-wider text-[var(--text-faint)]">
-                    {t('settings.indicator.overlay')}
-                    <span className="ml-auto normal-case tracking-normal text-[9px] opacity-70">
-                      {t('training.repeatable')}
-                    </span>
-                  </div>
-                  {OVERLAYS.map((o) => {
-                    const count = activeOverlays.filter((x) => x.id === o.id).length
-                    return (
-                      <button
-                        key={o.id}
-                        type="button"
-                        onClick={() => addIndicatorToActive('overlay', o.id)}
-                        title={t('training.addOverlay', { name: translateLabel(locale, o.label) })}
-                        className="flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]"
-                      >
-                        <Plus size={10} className="shrink-0 text-[var(--text-faint)]" />
-                        <span className="h-0.5 w-3 shrink-0 rounded" style={{ background: o.color }} />
-                        <span className="truncate">{translateLabel(locale, o.label)}</span>
-                        {count > 0 && (
-                          <span className="ml-auto shrink-0 rounded-full bg-[var(--c-accent-tint)] px-1 font-mono text-[9px] text-[var(--c-accent)]">
-                            {count}
-                          </span>
-                        )}
-                      </button>
-                    )
-                  })}
-
-                  <div className="mb-1 mt-2 flex items-center gap-1 text-[9px] uppercase tracking-wider text-[var(--text-faint)]">
-                    {t('settings.indicator.subPane')}
-                    <span className="ml-auto font-mono normal-case tracking-normal text-[9px] opacity-70">
-                      {activeSubPanes.length}/{MAX_SUB_PANES}
-                    </span>
-                  </div>
-                  {SUB_PANES.map((sp) => {
-                    const count = activeSubPanes.filter((x) => x.id === sp.id).length
-                    const full = activeSubPanes.length >= MAX_SUB_PANES
-                    return (
-                      <button
-                        key={sp.id}
-                        type="button"
-                        onClick={() => addIndicatorToActive('sub', sp.id)}
-                        disabled={full}
-                        title={
-                          full
-                            ? t('training.subPaneLimit', { n: MAX_SUB_PANES })
-                            : t('training.addSubPane', { name: translateLabel(locale, sp.label) })
-                        }
-                        className={clsx(
-                          'flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] transition-colors',
-                          full
-                            ? 'cursor-not-allowed text-[var(--text-faint)] opacity-50'
-                            : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
-                        )}
-                      >
-                        <Plus size={10} className="shrink-0 text-[var(--text-faint)]" />
-                        <span className="truncate">{translateLabel(locale, sp.label)}</span>
-                        {count > 0 && (
-                          <span className="ml-auto shrink-0 rounded-full bg-[var(--c-accent-tint)] px-1 font-mono text-[9px] text-[var(--c-accent)]">
-                            {count}
-                          </span>
-                        )}
-                      </button>
-                    )
-                  })}
-
-                  <p className="mt-2 border-t border-[var(--border-subtle)] pt-1.5 text-[9.5px] leading-relaxed text-[var(--text-faint)]">
-                    {t('training.indicatorMenuNote')}
-                  </p>
+                  {LAYOUT_CYCLE.map((value) => (
+                    <button
+                      key={value}
+                      role="menuitem"
+                      onClick={() => selectLayout(value)}
+                      className={clsx(
+                        'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] transition-colors',
+                        chartLayout === value
+                          ? 'bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
+                      )}
+                    >
+                      <LayoutThumb value={value} active={chartLayout === value} />
+                      <span className="flex-1 whitespace-nowrap">{t(LAYOUT_LABEL_KEY[value])}</span>
+                      {chartLayout === value && <span className="text-[var(--c-accent)]">✓</span>}
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
-
-            {/* 窗口数量：单图 → 双图 → 三图 循环。
-                每个副窗抬头上有自己的「跟随 / 独立」开关，决定它的时间范围跟不跟主图。 */}
-            <button
-              onClick={cyclePanes}
-              disabled={bars.length === 0}
-              title={t('training.panesHint', { n: paneCount })}
-              className={clsx(
-                'flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[11.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-40',
-                paneCount > 1
-                  ? 'border-[var(--c-accent)] bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
-                  : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                barNarrow && 'px-1.5'
-              )}
-            >
-              <PanelRight size={11} />
-              {!barNarrow && t('training.panes')}
-              <span
-                className={clsx(
-                  'rounded px-1 font-mono text-[9.5px]',
-                  paneCount > 1
-                    ? 'bg-[var(--c-accent)] text-white'
-                    : 'bg-[var(--surface-3)] text-[var(--text-muted)]'
-                )}
-              >
-                {paneCount}
-              </span>
-            </button>
 
             <div className="h-4 w-px bg-[var(--border-subtle)]" />
 
@@ -2675,9 +3233,17 @@ export function TrainingPane(): React.JSX.Element {
                 {playing ? <Pause size={14} /> : <Play size={14} />}
               </button>
               <IconButton
+                // 步长跟着选中的窗口走：在 M1 副窗上就是「上一分钟」，在主图上就是主图周期
+                title={`${t('training.prevBar')} · ${timeframeCode(stepTf)}`}
+                onClick={() => retreatOnce()}
+                disabled={atReplayStart}
+              >
+                <SkipBack size={14} />
+              </IconButton>
+              <IconButton
                 // 步长跟着选中的窗口走：在 M1 副窗上就是「下一分钟」，在主图上就是主图周期
                 title={`${t('training.nextBar')} · ${timeframeCode(stepTf)}`}
-                onClick={advanceSelected}
+                onClick={() => advanceOnce()}
                 disabled={atReplayEnd}
               >
                 <SkipForward size={14} />
@@ -2805,9 +3371,16 @@ export function TrainingPane(): React.JSX.Element {
             </IconButton>
           </div>
 
-          {/* 图表区：左侧固定画图工具栏（TradingView 式：光标 / 工具浮层 / 清空） */}
+          {/* 图表区：左侧固定画图工具栏（TradingView 式 13 分组，组图标记忆上次工具） */}
           <div className="flex min-h-0 flex-1">
-            <DrawingToolbar tool={tool} onToolChange={setTool} onClearAll={() => setDrawings([])} />
+            <GroupedDrawingToolbar
+              tool={tool}
+              onToolChange={setTool}
+              onClearAll={() => clearFocusedDrawings()}
+              drawingSync={drawingSync}
+              onToggleSync={toggleDrawingSync}
+              syncWindowCount={syncWindowCount}
+            />
 
             {/*
               图表容器必须加 min-w-0。
@@ -2859,8 +3432,32 @@ export function TrainingPane(): React.JSX.Element {
                   compact
                   tool={tool}
                   onToolChange={setTool}
-                  onClearAll={() => setDrawings([])}
+                  onClearAll={() => clearFocusedDrawings()}
+                  drawingSync={drawingSync}
+                  onToggleSync={toggleDrawingSync}
+                  syncWindowCount={syncWindowCount}
                 />
+                {/* F4/A2：已弹出窗口的收回入口（占位块删除后的唯一收回途径） */}
+                {poppedPanes.length > 0 && (
+                  <>
+                    <div className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
+                    {poppedPanes.map((pid) => {
+                      const sub = subCharts.find((s) => s.id === pid)
+                      const label = sub?.tf || pid
+                      return (
+                        <button
+                          key={pid}
+                          onClick={() => void window.api.popupClose(pid)}
+                          title={`${t('chart.popoutRestore')} · ${label}`}
+                          className="flex h-6 items-center gap-1 rounded px-1.5 text-[10.5px] text-[var(--c-accent)] hover:bg-[var(--c-accent-tint)]"
+                        >
+                          <PictureInPicture2 size={12} />
+                          <span className="max-w-[64px] truncate">{label}</span>
+                        </button>
+                      )
+                    })}
+                  </>
+                )}
               </div>
 
               {/* 一闪而过的提示（交易时段外点买入/卖出时用） */}
@@ -2873,14 +3470,17 @@ export function TrainingPane(): React.JSX.Element {
                 </div>
               )}
 
-              {/* 图表网格：主图 + 副图按所选布局平铺（参照 TradingView Multiple Charts）。
-                  弹出的格子在主窗里显示占位，内容由独立 OS 窗口接手，可拖到副屏。 */}
+              {/* 图表网格：主图 + 仍留在主窗的副图按所选布局平铺（参照 TradingView Multiple Charts）。
+                  F4：弹出的副窗不再留占位黑区，剩余图表铺满；收回入口移到主图抬头。 */}
               {(() => {
-                const visibleSubs = subCharts.slice(0, layoutSubSlots)
-                const gridCols =
-                  chartLayout === '1x1' || chartLayout === '2x1' ? '1fr' : '1fr 1fr'
-                const gridRows =
-                  chartLayout === '1x1' || chartLayout === '1x2' ? '1fr' : '1fr 1fr'
+                // 只有未弹出的副窗才占主窗格子
+                const inWindowSubs = subCharts.filter((s) => !poppedPanes.includes(s.id))
+                const visibleSubs = inWindowSubs.slice(0, layoutSubSlots)
+                // 实际格子数 = 主图 1 + 剩余副窗；按布局方向收缩，避免留空行/列
+                const totalCells = visibleSubs.length + 1
+                const horizontal = chartLayout === '2x1' || chartLayout === '2x2'
+                const gridCols = horizontal && totalCells >= 2 ? '1fr 1fr' : '1fr'
+                const gridRows = !horizontal && totalCells >= 2 ? '1fr 1fr' : '1fr'
                 return (
                   <div
                     className="grid min-h-0 min-w-0 flex-1 gap-px bg-[var(--border-subtle)]"
@@ -2892,7 +3492,7 @@ export function TrainingPane(): React.JSX.Element {
                       onMouseDownCapture={() => setActivePane('main')}
                       onWheelCapture={() => setActivePane('main')}
                     >
-                      {visibleSubs.length > 0 && activePane === 'main' && (
+                      {visibleSubs.length > 0 && focusedPane === 'main' && (
                         <div className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]" />
                       )}
                       {loading ? (
@@ -2910,9 +3510,13 @@ export function TrainingPane(): React.JSX.Element {
                           active={activePane === 'main'}
                           // 主图实例递出去，跟随中的副窗要靠它同步时间范围
                           onChartReady={onMainChartReady}
-                          // 最后一根只画到已揭示的分钟，别把这一格的收盘价提前露出来
-                          partialBar={partialBar}
+                          // V4：仅当主图周期 > 回放步长时才显示"进行中"；否则只画已收盘。
+                          // store 里的 partialBar 不动，下单价/浮盈/止损止盈仍按当前已揭示价。
+                          partialBar={
+                            isPeriodLarger(timeframe, replayStepTf ?? timeframe) ? partialBar : null
+                          }
                           revealIndex={revealIndex}
+                          revealTime={cursorTime}
                           positions={positions}
                           activePositionId={activePosition?.id ?? null}
                           onSelectPosition={selectPosition}
@@ -2930,7 +3534,7 @@ export function TrainingPane(): React.JSX.Element {
                           onIndicatorRemove={removeIndicator}
                           onIndicatorHidden={setIndicatorHidden}
                           drawings={drawings}
-                          onDrawingsChange={setDrawings}
+                          onDrawingsChange={onMainDrawingsChange}
                           activeTool={tool}
                           onToolChange={setTool}
                           watermark={`${activeSession.dataset_symbol ?? ''} · ${timeframeCode(timeframe)}`}
@@ -2938,6 +3542,7 @@ export function TrainingPane(): React.JSX.Element {
                           trades={closedTrades}
                           focusedTrade={focusedTrade}
                           focusSeq={focusSeq}
+                          orderSubmitSeq={orderSubmitSeq}
                           onClearFocus={() => setFocusedTrade(null)}
                           // 待确认单只画在“当前选中的窗口”：选中副窗时主图不再显示票面
                           pendingOrder={activeSub ? null : pendingView}
@@ -2946,7 +3551,10 @@ export function TrainingPane(): React.JSX.Element {
                           onPendingConfirm={() => {
                             // 票面上的「确认」只是把这张单子交给备注浮窗，
                             // 真正的成交发生在浮窗里点「确认下单」的那一刻
-                            if (orderDraft) setOrderSide(orderDraft.side)
+                            if (orderDraft) {
+                              orderSideRef.current = orderDraft.side
+                              setOrderSide(orderDraft.side)
+                            }
                           }}
                           onPendingCancel={() => setOrderDraft(null)}
                         />
@@ -2958,31 +3566,21 @@ export function TrainingPane(): React.JSX.Element {
                       visibleSubs.map((sub, i) => (
                         <div
                           key={sub.id}
-                          className="relative min-h-0 min-w-0 bg-[#0b0b0b]"
+                          className="relative min-h-0 min-w-0 bg-[var(--surface-0)]"
                           onMouseDownCapture={() => setActivePane(sub.id)}
                           onWheelCapture={() => setActivePane(sub.id)}
                         >
-                          {activePane === sub.id && (
+                          {focusedPane === sub.id && (
                             <div className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]" />
                           )}
-                          {poppedPanes.includes(sub.id) ? (
-                            /* 已弹出：内容由独立 OS 窗口接手，这里只留占位 */
-                            <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
-                              <PictureInPicture2 size={16} className="text-[var(--text-faint)]" />
-                              <span>{t('chart.poppedPlaceholder', { n: i + 2 })}</span>
-                              <button
-                                onClick={() => void window.api.popupClose(sub.id)}
-                                className="rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]"
-                              >
-                                {t('chart.popoutRestore')}
-                              </button>
-                            </div>
-                          ) : (
+                          {
                             <SecondaryChart
+                              paneId={sub.id}
                               rawBars={rawBars}
                               // 只画到当前回放进度，别把以后的 K 线漏出来
                               revealTime={cursorTime}
                               timeframe={sub.tf}
+                              stepTf={replayStepTf ?? timeframe}
                               digits={priceDigits}
                               symbol={activeSession.dataset_symbol ?? ''}
                               mainChart={mainChart}
@@ -3023,29 +3621,38 @@ export function TrainingPane(): React.JSX.Element {
                               onPendingSlChange={(price) => setPendingRisk('sl', price)}
                               onPendingTpChange={(price) => setPendingRisk('tp', price)}
                               onPendingConfirm={() => {
-                                if (orderDraft) setOrderSide(orderDraft.side)
+                                if (orderDraft) {
+                              orderSideRef.current = orderDraft.side
+                              setOrderSide(orderDraft.side)
+                            }
                               }}
                               onPendingCancel={() => setOrderDraft(null)}
                               focusedTrade={focusedTrade}
                               focusSeq={focusSeq}
                               recenterSeq={recenterSeq}
+                              recenterPaneId={recenterPaneId}
+                              orderSubmitSeq={orderSubmitSeq}
                               onTimeframeChange={(tf) => setSubTf(sub.id, tf)}
                               onToggleFollow={() => toggleSubFollow(sub.id)}
                               onPopout={() =>
                                 togglePopout(sub, t('chart.subPaneLabel', { n: i + 2 }))
                               }
+                              onDragPopout={(bounds) =>
+                                dragPopoutSub(sub, t('chart.subPaneLabel', { n: i + 2 }), bounds)
+                              }
                               popped={poppedPanes.includes(sub.id)}
-                              // 画线：每窗独立一份，只有「选中的窗口」响应画线工具
+                              // bug7 B3：每窗显示列表本身已是「共享 + 本窗私有」
                               drawings={sub.drawings ?? []}
-                              onDrawingsChange={(list) => setSubDrawings(sub.id, list)}
+                              onDrawingsChange={(list) => onSubDrawingsChange(sub.id, list)}
                               activeTool={activePane === sub.id ? tool : null}
+                              onToolChange={setTool}
                               onClose={() => {
                                 // 收格子时顺手关掉它的弹窗（若有），占位不会悬空
                                 if (poppedPanes.includes(sub.id)) void window.api.popupClose(sub.id)
                                 removeSubChart(sub.id)
                               }}
                             />
-                          )}
+                          }
                         </div>
                       ))}
                   </div>
@@ -3378,135 +3985,7 @@ export function TrainingPane(): React.JSX.Element {
                 </button>
               </div>
 
-              {/* 持仓：可以有多笔，多空并存时按「多 x 手 / 空 y 手」显示净敞口 */}
-              <div
-                className={clsx(
-                  'flex shrink-0 flex-col justify-center gap-1 rounded-md border px-2.5 py-1.5',
-                  positions.length > 0
-                    ? 'min-w-[236px] max-w-[330px] border-[var(--border-strong)] bg-[var(--surface-2)]'
-                    : 'min-w-[150px] border-[var(--border-subtle)] bg-[var(--surface-2)]'
-                )}
-              >
-                {positions.length === 0 ? (
-                  <span className="text-[11px] text-[var(--text-faint)]">
-                    {t('training.noPositions')}
-                  </span>
-                ) : (
-                  <>
-                    <div className="flex items-center gap-2">
-                      <span className="shrink-0 text-[9.5px] text-[var(--text-faint)]">
-                        {t('training.positionsCount', { n: positions.length })}
-                      </span>
-                      {/* 净敞口：只做多是「多 0.30」，对冲时两边都写出来 */}
-                      <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
-                        {exposure.short > 0
-                          ? t('training.exposureBoth', {
-                              long: exposure.long.toFixed(2),
-                              short: exposure.short.toFixed(2)
-                            })
-                          : t('training.exposureLong', { long: exposure.long.toFixed(2) })}
-                      </span>
-                      <span
-                        title={t('training.floatingSum', { n: positions.length })}
-                        className={clsx(
-                          'ml-auto shrink-0 font-mono text-[11.5px] font-semibold tabular-nums',
-                          floatingPnl >= 0 ? 'text-[var(--c-neg)]' : 'text-[var(--c-pos)]'
-                        )}
-                      >
-                        {formatSigned(floatingPnl)}
-                      </span>
-                      <button
-                        onClick={() => closeAllPositions('manual')}
-                        title={t('training.closeAllHint', { n: positions.length })}
-                        className="flex shrink-0 items-center gap-1 rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      >
-                        {t('training.closeAll')}
-                        {/* 提示「连按两次 C」而不是单个 C：单击 C 只平最早一笔 */}
-                        <span className="flex items-center gap-0.5">
-                          <Kbd>C</Kbd>
-                          <Kbd>C</Kbd>
-                        </span>
-                      </button>
-                    </div>
-
-                    {/*
-                      每一笔一行：点行 = 选中（图表可拖它的 SL/TP、价格卡显示它的止损止盈），
-                      ✕ = 只平这一笔。
-
-                      行高固定 20px、容器上限正好 3 行（60px）：
-                      这样再多持仓也只会出现滚动条，不会露出半截被切的行。
-                    */}
-                    <div ref={posListRef} className="max-h-[60px] overflow-y-auto pr-0.5">
-                      {positions.map((p) => {
-                        const isActive = p.id === activePosition?.id
-                        // 一次算出「现在全平」的明细：净额给行内，价差和成本给 tooltip
-                        const bd = currentBar ? closeAt(p, p.lot, currentBar.close, true) : null
-                        const pnl = bd ? bd.net : 0
-                        return (
-                          <div
-                            key={p.id}
-                            data-pos-row={p.id}
-                            onClick={() => selectPosition(p.id)}
-                            title={t('training.positionRowHint', {
-                              side: p.side === 'buy' ? t('training.long') : t('training.short'),
-                              lot: p.lot.toFixed(2),
-                              entry: formatPrice(p.entryPrice, p.digits),
-                              sl: formatPrice(p.sl, p.digits),
-                              tp: formatPrice(p.tp, p.digits),
-                              pnl: formatSigned(pnl),
-                              gross: bd ? formatSigned(bd.gross) : '--',
-                              cost: bd ? `$${bd.commission.toFixed(2)}` : '--'
-                            })}
-                            className={clsx(
-                              'group flex h-5 cursor-pointer items-center gap-1.5 rounded px-1 text-[10.5px] transition-colors',
-                              isActive
-                                ? 'bg-[var(--c-accent-tint)]'
-                                : 'hover:bg-[var(--surface-3)]'
-                            )}
-                          >
-                            <span
-                              className={clsx(
-                                'shrink-0 rounded px-1 py-px font-medium',
-                                p.side === 'buy'
-                                  ? 'bg-[var(--c-neg-tint)] text-[var(--c-neg)]'
-                                  : 'bg-[var(--c-pos-tint)] text-[var(--c-pos)]'
-                              )}
-                            >
-                              {p.side === 'buy' ? t('training.long') : t('training.short')}
-                            </span>
-                            <span className="shrink-0 font-mono tabular-nums text-[var(--text-secondary)]">
-                              {p.lot.toFixed(2)}
-                            </span>
-                            <span className="shrink-0 font-mono tabular-nums text-[var(--text-faint)]">
-                              {formatPrice(p.entryPrice, p.digits)}
-                            </span>
-                            <span
-                              className={clsx(
-                                'ml-auto shrink-0 font-mono tabular-nums',
-                                pnl >= 0 ? 'text-[var(--c-neg)]' : 'text-[var(--c-pos)]'
-                              )}
-                            >
-                              {formatSigned(pnl)}
-                            </span>
-                            <button
-                              onClick={(e) => {
-                                // 别让点「平这一笔」顺带把行选中
-                                e.stopPropagation()
-                                closePosition(p.id, 'manual')
-                              }}
-                              title={t('training.closeThisOne')}
-                              // 常驻低透明度而不是完全隐藏：多持仓时得让人看得出「单笔平仓」在这儿
-                              className="shrink-0 rounded px-0.5 text-[var(--text-faint)] opacity-45 transition-opacity hover:text-[var(--c-neg)] group-hover:opacity-100"
-                            >
-                              <X size={10} />
-                            </button>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </>
-                )}
-              </div>
+              {/* bug10④：下单条里的持仓卡片已去掉，持仓移到下方「交易」Tab 的表格里 */}
 
               {/* 统计 */}
               <div className="ml-auto flex shrink-0 items-center gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-1.5 text-center">
@@ -3565,64 +4044,9 @@ export function TrainingPane(): React.JSX.Element {
               />
             </div>
 
-            {/* 快捷键提示 */}
-            <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 border-t border-[var(--border-subtle)] bg-[var(--surface-0)]/50 px-3 py-1.5 text-[10.5px] text-[var(--text-secondary)]">
-              <span className="flex items-center gap-1.5">
-                <Kbd>B</Kbd>
-                <span className="font-medium text-[var(--c-neg)]">{t('training.buy')}</span>
-              </span>
-              <span className="flex items-center gap-1.5">
-                <Kbd>S</Kbd>
-                <span className="font-medium text-[var(--c-pos)]">{t('training.sell')}</span>
-              </span>
-              <span
-                className="flex items-center gap-1.5"
-                title={t('training.closeSequentialHint')}
-              >
-                <Kbd>C</Kbd>
-                <span className="font-medium text-[var(--c-accent)]">
-                  {t('training.closeSequential')}
-                </span>
-              </span>
-              <span
-                className="flex items-center gap-1.5"
-                title={t('training.closeAllHotkeyHint')}
-              >
-                <Kbd>C</Kbd>
-                <Kbd>C</Kbd>
-                <span className="font-medium text-[var(--c-accent)]">
-                  {t('training.closeAllShort')}
-                </span>
-              </span>
-              <span className="flex items-center gap-1.5">
-                <Kbd>Enter</Kbd>
-                {t('training.playPause')}
-              </span>
-              <span className="flex items-center gap-1.5" title={t('training.scrollLatest')}>
-                <Kbd>Space</Kbd>
-                {t('training.backToLatest')}
-              </span>
-              <span className="flex items-center gap-1.5">
-                <Kbd>←</Kbd>
-                <Kbd>→</Kbd>
-                {t('training.switchTfHotkey')}
-              </span>
-              <span className="flex items-center gap-1.5">
-                <Kbd>Shift</Kbd>
-                <Kbd>→</Kbd>
-                {t('training.nextBarHotkey')}
-              </span>
-              <span className="flex items-center gap-1.5">
-                <Kbd>↑</Kbd>
-                <Kbd>↓</Kbd>
-                {t('training.lotHotkey')}
-                <span className="font-mono text-[var(--text-primary)]">±0.01</span>
-                <span className="text-[var(--text-faint)]">{t('training.shiftLotsHint')}</span>
-              </span>
-            </div>
           </div>
 
-          {/* 平仓记录（拖动上边缘可调整高度） */}
+          {/* bug10④：交易 / 历史（竖排 Tab，两个 Tab 共用同一个面板高度） */}
           <div
             className="flex shrink-0 flex-col border-t border-[var(--border-subtle)] transition-[height] duration-150"
             style={{ height: tradePanelCollapsed ? COLLAPSED_TRADE_PANEL_H : tradePanelH }}
@@ -3646,46 +4070,271 @@ export function TrainingPane(): React.JSX.Element {
               <span className="h-[3px] w-9 rounded-full bg-[var(--border-strong)] transition-colors group-hover:bg-[var(--c-accent)]" />
             </div>
 
-            <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--text-muted)]">
-                {t('training.closedTradesTitle')}
-              </span>
-              <span
-                className="rounded-full bg-[var(--surface-3)] px-1.5 py-px font-mono text-[10px] text-[var(--text-secondary)]"
-                title={
-                  tradeTags.filtering
-                    ? t('training.filteredBy', { label: tradeTags.label })
-                    : undefined
-                }
-              >
-                {tradeTags.filtering
-                  ? `${tradeTags.filtered.length} / ${closedTrades.length}`
-                  : closedTrades.length}
-              </span>
-              <span className="ml-auto text-[11px] text-[var(--text-faint)]">
-                {t('training.initialCapital', { value: money(initialBalance) })}
-              </span>
-              <button
-                type="button"
-                onClick={() => setTradePanelCollapsed((v) => !v)}
-                aria-expanded={!tradePanelCollapsed}
-                title={
-                  tradePanelCollapsed
-                    ? t('training.expandClosedTradesHint')
-                    : t('training.collapseClosedTradesHint')
-                }
-                className="flex shrink-0 items-center gap-1 rounded border border-[var(--c-neg)] bg-[var(--c-neg-tint)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--c-neg)] transition-colors hover:border-[var(--c-neg)] hover:bg-[var(--c-neg)] hover:text-white"
-              >
-                {tradePanelCollapsed ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-                <span>
-                  {tradePanelCollapsed
-                    ? t('training.expandClosedTrades')
-                    : t('training.hideClosedTrades')}
-                </span>
-              </button>
-            </div>
+            <div className="flex min-h-0 flex-1">
+              {/* 竖排窄条：与图 2 一致，选中态 accent 底白字 */}
+              <div className="flex w-8 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--surface-1)]">
+                {(['positions', 'history'] as const).map((id) => {
+                  const on = tradePanelTab === id
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-selected={on}
+                      onClick={() => {
+                        setTradePanelTab(id)
+                        // 折叠时点任一 Tab 自动展开，切 Tab 和折叠是两件独立的事
+                        if (tradePanelCollapsed) setTradePanelCollapsed(false)
+                      }}
+                      onKeyDown={(e) => {
+                        // 焦点在竖排 Tab 上时，左右键只切 Tab，不冒泡去切图表周期
+                        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setTradePanelTab(e.key === 'ArrowLeft' ? 'positions' : 'history')
+                        }
+                      }}
+                      className={clsx(
+                        'flex flex-1 items-center justify-center py-2 text-[11px] tracking-[3px] transition-colors',
+                        on
+                          ? 'bg-[var(--c-accent)] font-semibold text-white'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
+                      )}
+                      title={t(id === 'positions' ? 'training.tab.trades' : 'training.tab.history')}
+                    >
+                      <span style={{ writingMode: 'vertical-rl' }}>
+                        {t(id === 'positions' ? 'training.tab.trades' : 'training.tab.history')}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
 
-            {!tradePanelCollapsed && (
+              <div className="flex min-w-0 flex-1 flex-col">
+                <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5">
+                  {tradePanelTab === 'positions' ? (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--text-muted)]">
+                        {t('training.positionsTitle')}
+                      </span>
+                      <span className="rounded-full bg-[var(--surface-3)] px-1.5 py-px font-mono text-[10px] text-[var(--text-secondary)]">
+                        {positions.length}
+                      </span>
+                      <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-[var(--text-muted)]">
+                        {exposure.short > 0
+                          ? t('training.exposureBoth', {
+                              long: exposure.long.toFixed(2),
+                              short: exposure.short.toFixed(2)
+                            })
+                          : t('training.exposureLong', { long: exposure.long.toFixed(2) })}
+                      </span>
+                      <span
+                        title={t('training.floatingSum', { n: positions.length })}
+                        className={clsx(
+                          'font-mono text-[11.5px] font-semibold tabular-nums',
+                          floatingPnl >= 0 ? 'text-[var(--c-neg)]' : 'text-[var(--c-pos)]'
+                        )}
+                      >
+                        {formatSigned(floatingPnl)}
+                      </span>
+                      <div className="ml-auto flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => closeAllPositions('manual')}
+                          title={t('training.closeAllHint', { n: positions.length })}
+                          className="flex shrink-0 items-center gap-1 rounded border border-[var(--border-strong)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        >
+                          {t('training.closeAll')}
+                          <Kbd>C</Kbd>
+                          <Kbd>C</Kbd>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTradePanelCollapsed((v) => !v)}
+                          aria-expanded={!tradePanelCollapsed}
+                          title={
+                            tradePanelCollapsed
+                              ? t('training.expandClosedTradesHint')
+                              : t('training.collapseClosedTradesHint')
+                          }
+                          className="flex shrink-0 items-center gap-1 rounded border border-[var(--c-neg)] bg-[var(--c-neg-tint)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--c-neg)] transition-colors hover:border-[var(--c-neg)] hover:bg-[var(--c-neg)] hover:text-white"
+                        >
+                          {tradePanelCollapsed ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                          <span>
+                            {tradePanelCollapsed
+                              ? t('training.expandClosedTrades')
+                              : t('training.hideClosedTrades')}
+                          </span>
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--text-muted)]">
+                        {t('training.closedTradesTitle')}
+                      </span>
+                      <span className="rounded-full bg-[var(--surface-3)] px-1.5 py-px font-mono text-[10px] text-[var(--text-secondary)]">
+                        {closedTrades.length}
+                      </span>
+                      <span className="ml-auto text-[11px] text-[var(--text-faint)]">
+                        {t('training.initialCapital', { value: money(initialBalance) })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setTradePanelCollapsed((v) => !v)}
+                        aria-expanded={!tradePanelCollapsed}
+                        title={
+                          tradePanelCollapsed
+                            ? t('training.expandClosedTradesHint')
+                            : t('training.collapseClosedTradesHint')
+                        }
+                        className="flex shrink-0 items-center gap-1 rounded border border-[var(--c-neg)] bg-[var(--c-neg-tint)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--c-neg)] transition-colors hover:border-[var(--c-neg)] hover:bg-[var(--c-neg)] hover:text-white"
+                      >
+                        {tradePanelCollapsed ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                        <span>
+                          {tradePanelCollapsed
+                            ? t('training.expandClosedTrades')
+                            : t('training.hideClosedTrades')}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {!tradePanelCollapsed && (
+                  <>
+            {tradePanelTab === 'positions' && (
+              <div ref={posListRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-auto">
+                {positions.length === 0 ? (
+                  <div className="py-7 text-center text-[12px] text-[var(--text-faint)]">
+                    {t('training.noPositionsHint')}
+                  </div>
+                ) : (
+                  <table className="trade-table w-full min-w-[922px] table-fixed text-left">
+                    {/* bug15 V2：与平仓记录表同一套列宽比例（130:44:46:74×4:60:240:74:32 @922），两表列上下对齐 */}
+                    <colgroup>
+                      <col style={{ width: '14.4%' }} />
+                      <col style={{ width: '4.8%' }} />
+                      <col style={{ width: '5.0%' }} />
+                      <col style={{ width: '8.0%' }} />
+                      <col style={{ width: '8.0%' }} />
+                      <col style={{ width: '8.0%' }} />
+                      <col style={{ width: '8.0%' }} />
+                      <col style={{ width: '6.5%' }} />
+                      <col style={{ width: '25.7%' }} />
+                      <col style={{ width: '8.0%' }} />
+                      <col style={{ width: '3.5%' }} />
+                    </colgroup>
+                    <thead>
+                      <tr className="text-[10.5px] uppercase tracking-wider text-[var(--text-faint)]">
+                        <th className="px-3 py-1.5 font-medium">{t('training.col.openTime')}</th>
+                        <th className="px-3 py-1.5 font-medium">{t('training.col.side')}</th>
+                        <th className="px-3 py-1.5 text-right font-medium">{t('training.col.lot')}</th>
+                        <th className="px-3 py-1.5 text-right font-medium">{t('training.col.entry')}</th>
+                        <th className="px-3 py-1.5 text-right font-medium">{t('training.stopLoss')}</th>
+                        <th className="px-3 py-1.5 text-right font-medium">{t('training.takeProfit')}</th>
+                        <th className="px-3 py-1.5 text-right font-medium">{t('training.col.current')}</th>
+                        <th className="px-3 py-1.5 font-medium">{t('training.col.reason')}</th>
+                        <th className="px-3 py-1.5 font-medium">{t('training.col.tags')}</th>
+                        <th className="px-3 py-1.5 text-right font-medium">{t('training.col.floating')}</th>
+                        <th className="w-[40px] py-1.5 pl-1 pr-2.5 font-medium">
+                          <span className="sr-only">{t('training.col.actions')}</span>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {positions.map((p) => {
+                        const isActive = p.id === activePosition?.id
+                        // 一次算出「现在全平」的明细：净额给行内，价差和成本给 tooltip
+                        const bd = currentBar ? closeAt(p, p.lot, currentBar.close, true) : null
+                        const pnl = bd ? bd.net : 0
+                        return (
+                          <tr
+                            key={p.id}
+                            data-pos-row={p.id}
+                            onClick={() => selectPosition(p.id)}
+                            title={t('training.positionRowHint', {
+                              side: p.side === 'buy' ? t('training.long') : t('training.short'),
+                              lot: p.lot.toFixed(2),
+                              entry: formatPrice(p.entryPrice, p.digits),
+                              sl: formatPrice(p.sl, p.digits),
+                              tp: formatPrice(p.tp, p.digits),
+                              pnl: formatSigned(pnl),
+                              gross: bd ? formatSigned(bd.gross) : '--',
+                              cost: bd ? `$${bd.commission.toFixed(2)}` : '--'
+                            })}
+                            className={clsx(
+                              'cursor-pointer border-t border-[var(--border-subtle)] text-[12px] transition-colors',
+                              isActive
+                                ? 'bg-[var(--c-accent-tint)] shadow-[inset_2px_0_0_0_var(--c-accent)]'
+                                : 'hover:bg-[var(--surface-2)]'
+                            )}
+                          >
+                            <td className="px-3 py-1.5 font-mono tabular-nums text-[var(--text-muted)]">
+                              {fmtOpenTime(p.entryTime, timezone)}
+                            </td>
+                            <td className="px-3 py-1.5">
+                              <span
+                                className={clsx(
+                                  'rounded px-1.5 py-px text-[10.5px] font-medium',
+                                  p.side === 'buy'
+                                    ? 'bg-[var(--c-neg-tint)] text-[var(--c-neg)]'
+                                    : 'bg-[var(--c-pos-tint)] text-[var(--c-pos)]'
+                                )}
+                              >
+                                {p.side === 'buy' ? t('training.long') : t('training.short')}
+                              </span>
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                              {p.lot.toFixed(2)}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                              {formatPrice(p.entryPrice, p.digits)}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--c-neg)]">
+                              {p.sl == null ? '--' : formatPrice(p.sl, p.digits)}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--c-pos)]">
+                              {p.tp == null ? '--' : formatPrice(p.tp, p.digits)}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                              {currentBar ? formatPrice(currentBar.close, priceDigits) : '--'}
+                            </td>
+                            <td className="px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+                              {t('training.positionStatus')}
+                            </td>
+                            <td className="px-3 py-1.5">
+                              <TagChipsCell tags={p.tags} compact />
+                            </td>
+                            <td
+                              className={clsx(
+                                'px-3 py-1.5 text-right font-mono text-[12px] font-semibold tabular-nums',
+                                pnl >= 0 ? 'text-[var(--c-neg)]' : 'text-[var(--c-pos)]'
+                              )}
+                            >
+                              {formatSigned(pnl)}
+                            </td>
+                            <td className="py-1.5 pl-1 pr-2.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  closePosition(p.id, 'manual')
+                                }}
+                                title={t('training.closeThisOne')}
+                                className="rounded p-1 text-[var(--text-faint)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--c-neg)]"
+                              >
+                                <X size={13} />
+                              </button>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+            {tradePanelTab === 'history' && (
               <>
             {/* 定位被拦下来的原因：只在这笔单「还没发生」或「不属于这一集」时出现 */}
             {focusNote && (
@@ -3703,46 +4352,37 @@ export function TrainingPane(): React.JSX.Element {
               </div>
             )}
 
-            {/* 标签筛选：打过标签才出现，不打标签就完全不占高度 */}
-            {tradeTags.tags.length > 0 && (
-              <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1">
-                <TagFilter
-                  dense
-                  tags={tradeTags.tags}
-                  counts={tradeTags.counts}
-                  value={tradeTags.selected}
-                  onChange={tradeTags.select}
-                  total={closedTrades.length}
-                />
-                {tradeTags.filtering && (
-                  <button
-                    type="button"
-                    onClick={tradeTags.clear}
-                    className="ml-auto shrink-0 rounded border border-[var(--border-subtle)] px-1.5 py-[1px] text-[10px] text-[var(--text-muted)] transition-colors hover:border-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    {t('training.clearFilter')}
-                  </button>
-                )}
-              </div>
-            )}
+            {/* bug15 V2：标签筛选条已删除 —— 按标签查询统一到「交易统计」页 */}
 
             <div className="min-h-0 flex-1 overflow-y-auto overflow-x-auto">
             {closedTrades.length === 0 ? (
               <div className="py-7 text-center text-[12px] text-[var(--text-faint)]">
                 {t('training.noClosedTrades')}
               </div>
-            ) : tradeTags.filtered.length === 0 ? (
-              <div className="py-7 text-center text-[12px] text-[var(--text-faint)]">
-                {t('training.noTradesWithTag', { tag: tradeTags.label })}
-              </div>
             ) : (
-              <table className="w-full min-w-[580px] text-left">
+              <table className="trade-table w-full min-w-[922px] table-fixed text-left">
+                {/* 列宽比例与上方持仓表一致（130:44:46:74×4:60:240:74:32 @922 基准），宽窗等比铺满、窄窗横向滚动 */}
+                <colgroup>
+                  <col style={{ width: '14.4%' }} />
+                  <col style={{ width: '4.8%' }} />
+                  <col style={{ width: '5.0%' }} />
+                  <col style={{ width: '8.0%' }} />
+                  <col style={{ width: '8.0%' }} />
+                  <col style={{ width: '8.0%' }} />
+                  <col style={{ width: '8.0%' }} />
+                  <col style={{ width: '6.5%' }} />
+                  <col style={{ width: '25.7%' }} />
+                  <col style={{ width: '8.0%' }} />
+                  <col style={{ width: '3.5%' }} />
+                </colgroup>
                 <thead>
                   <tr className="text-[10.5px] uppercase tracking-wider text-[var(--text-faint)]">
                     <th className="px-3 py-1.5 font-medium">{t('training.col.openTime')}</th>
                     <th className="px-3 py-1.5 font-medium">{t('training.col.side')}</th>
                     <th className="px-3 py-1.5 text-right font-medium">{t('training.col.lot')}</th>
                     <th className="px-3 py-1.5 text-right font-medium">{t('training.col.entry')}</th>
+                    <th className="px-3 py-1.5 text-right font-medium">{t('training.stopLoss')}</th>
+                    <th className="px-3 py-1.5 text-right font-medium">{t('training.takeProfit')}</th>
                     <th className="px-3 py-1.5 text-right font-medium">{t('training.col.exit')}</th>
                     <th className="px-3 py-1.5 font-medium">{t('training.col.reason')}</th>
                     <th className="px-3 py-1.5 font-medium">{t('training.col.tags')}</th>
@@ -3753,7 +4393,7 @@ export function TrainingPane(): React.JSX.Element {
                   </tr>
                 </thead>
                 <tbody>
-                  {[...tradeTags.filtered].reverse().map((trade) => {
+                  {[...closedTrades].reverse().map((trade) => {
                     const isFocused = focusedTrade?.id === trade.id
                     return (
                     <tr
@@ -3770,7 +4410,7 @@ export function TrainingPane(): React.JSX.Element {
                       )}
                     >
                       <td className="px-3 py-1.5 font-mono tabular-nums text-[var(--text-muted)]">
-                        {fmtTime(trade.entryTime, timezone)}
+                        {fmtOpenTime(trade.entryTime, timezone)}
                       </td>
                       <td className="px-3 py-1.5">
                         <span
@@ -3790,6 +4430,12 @@ export function TrainingPane(): React.JSX.Element {
                       <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {formatPrice(trade.entryPrice, trade.digits)}
                       </td>
+                      <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--c-neg)]">
+                        {trade.sl == null ? '--' : formatPrice(trade.sl, trade.digits)}
+                      </td>
+                      <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--c-pos)]">
+                        {trade.tp == null ? '--' : formatPrice(trade.tp, trade.digits)}
+                      </td>
                       <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {formatPrice(trade.exitPrice, trade.digits)}
                       </td>
@@ -3805,39 +4451,7 @@ export function TrainingPane(): React.JSX.Element {
                                 : t('training.reasonManual')}
                       </td>
                       <td className="px-3 py-1.5">
-                        {trade.tags.length > 0 ? (
-                          <span className="flex flex-wrap gap-1">
-                            {trade.tags.map((tag) => {
-                              const active = tradeTags.selected.includes(tag)
-                              return (
-                                <button
-                                  key={tag}
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    // 和筛选条一致：点一下点亮，再点一下取消
-                                    tradeTags.toggle(tag)
-                                  }}
-                                  title={
-                                    active
-                                      ? t('tagFilter.offHint', { tag })
-                                      : t('tagFilter.onHint', { tag })
-                                  }
-                                  className={clsx(
-                                    'rounded border px-1 py-px text-[10px] leading-none transition-colors',
-                                    active
-                                      ? 'border-[var(--c-accent)] bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
-                                      : 'border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]'
-                                  )}
-                                >
-                                  {tag}
-                                </button>
-                              )
-                            })}
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-[var(--text-faint)]">—</span>
-                        )}
+                        <TagChipsCell tags={trade.tags} compact />
                       </td>
                       <td
                         className={clsx(
@@ -3878,6 +4492,10 @@ export function TrainingPane(): React.JSX.Element {
             </div>
               </>
             )}
+                  </>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       ) : (
@@ -3996,202 +4614,30 @@ export function TrainingPane(): React.JSX.Element {
         </div>
       )}
 
-      {orderSide && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-          onMouseDown={() => setOrderSide(null)}
-        >
-          <div
-            className="w-[400px] rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] p-4 shadow-2xl"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-baseline gap-2">
-              <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-                {t('training.orderNoteTitle')}
-              </h3>
-              <span className="ml-auto text-[10px] text-[var(--text-faint)]">
-                {t('training.orderNoteHotkeyHint', { key: orderSide === 'buy' ? 'B' : 'S' })}
-              </span>
-            </div>
-            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-              {t('training.orderSummaryBefore', {
-                side: orderSide === 'buy' ? t('training.buy') : t('training.sell'),
-                symbol: symbol ?? '',
-                lot: lot.toFixed(2)
-              })}{' '}
-              <span className="font-mono">
-                {/* 显示图上那张待确认单定的价：浮窗里写的价必须和用户看到的线一致 */}
-                {orderDraft
-                  ? formatPrice(orderDraft.entry, priceDigits)
-                  : currentBar
-                    ? formatPrice(currentBar.close, priceDigits)
-                    : '--'}
-              </span>
-            </p>
-            <textarea
-              value={orderNote}
-              onChange={(e) => setOrderNote(e.target.value)}
-              onKeyDown={(e) => {
-                /**
-                 * 备注框里的 B / S 默认就是普通字符（要写 "B 浪"、"sell" 都行）。
-                 *
-                 * 唯一的例外：**还没开始写**备注时再按一次同方向键 —— 等同于「跳过备注，
-                 * 直接下单」。这是给「点了框又不想写」的人留的退路；一旦写了内容，
-                 * 提交用「确认下单」按钮，或者鼠标点一下框外再按 B。
-                 *
-                 * 中文输入法组字中（isComposing）不抢键，否则拼音首字母会被吃掉。
-                 */
-                const key = e.key.toLowerCase()
-                const hotkey = orderSide === 'buy' ? 'b' : 's'
-                if (
-                  key === hotkey &&
-                  !e.nativeEvent.isComposing &&
-                  orderNote.trim() === '' &&
-                  !e.ctrlKey &&
-                  !e.metaKey &&
-                  !e.altKey
-                ) {
-                  e.preventDefault()
-                  submitOrder(false)
-                  return
-                }
-                if (e.key === 'Escape') setOrderSide(null)
-              }}
-              rows={4}
-              placeholder={t('training.orderNotePlaceholder')}
-              className="mt-2.5 w-full resize-none rounded-md border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-2 text-[12px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)] focus:border-[var(--c-accent)]"
-            />
-            {/* 标签：设置页维护的常用标签可一键点亮，末尾小加号临时加一个（最多 10 个） */}
-            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <span className="shrink-0 text-[10px] text-[var(--text-faint)]">
-                {t('training.tags')}
-              </span>
-
-              {tagLibrary.map((tag) => {
-                const on = orderTags.includes(tag)
-                return (
-                  <button
-                    key={`lib-${tag}`}
-                    onClick={() =>
-                      on
-                        ? removeTag(tag)
-                        : setOrderTags((prev) =>
-                            prev.length >= MAX_TRADE_TAGS ? prev : [...prev, tag]
-                          )
-                    }
-                    title={on ? t('training.tagCancelHint') : t('training.tagAddHint')}
-                    className={clsx(
-                      'inline-flex items-center gap-1 rounded border px-1.5 py-[1px] text-[10.5px] leading-none transition-colors',
-                      on
-                        ? 'border-[var(--c-accent)] bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
-                        : 'border-dashed border-[var(--border-subtle)] text-[var(--text-faint)] hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]'
-                    )}
-                  >
-                    {tag}
-                    {on && <X size={9} />}
-                  </button>
-                )
-              })}
-
-              {/* 临时敲进去、不在标签库里的标签 */}
-              {orderTags
-                .filter((tagItem) => !tagLibrary.includes(tagItem))
-                .map((tag) => (
-                  <button
-                    key={`own-${tag}`}
-                    onClick={() => removeTag(tag)}
-                    title={t('training.removeTag')}
-                    className="inline-flex items-center gap-1 rounded border border-[var(--c-accent)] bg-[var(--c-accent-tint)] px-1.5 py-[1px] text-[10.5px] leading-none text-[var(--c-accent)]"
-                  >
-                    {tag}
-                    <X size={9} />
-                  </button>
-                ))}
-
-              {tagEditing ? (
-                <input
-                  ref={tagInputRef}
-                  value={tagDraft}
-                  maxLength={MAX_TRADE_TAG_LEN}
-                  onChange={(e) => setTagDraft(e.target.value)}
-                  onBlur={commitTag}
-                  onKeyDown={(e) => {
-                    // Enter / Esc 只作用于这个输入框，别冒泡去关弹窗或触发下单热键
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      commitTag()
-                    } else if (e.key === 'Escape') {
-                      e.stopPropagation()
-                      setTagDraft('')
-                      setTagEditing(false)
-                    }
-                  }}
-                  placeholder={t('settings.tags.placeholder')}
-                  className="w-[72px] rounded border border-[var(--c-accent)] bg-[var(--surface-2)] px-1.5 py-[1px] text-[10.5px] leading-none text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)]"
-                />
-              ) : orderTags.length < MAX_TRADE_TAGS ? (
-                <button
-                  onClick={() => setTagEditing(true)}
-                  title={t('settings.tags.add', { max: MAX_TRADE_TAGS })}
-                  className="inline-flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded border border-dashed border-[var(--border-strong)] text-[var(--text-faint)] transition-colors hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]"
-                >
-                  <Plus size={11} />
-                </button>
-              ) : null}
-
-              {orderTags.length > 0 && (
-                <span className="ml-auto shrink-0 text-[9.5px] leading-none text-[var(--text-faint)]">
-                  {orderTags.length}/{MAX_TRADE_TAGS}
-                </span>
-              )}
-            </div>
-
-            {/* 底部：快捷键提示 + 按钮，整体水平居中，行内垂直居中 */}
-            <div className="mt-2.5 flex flex-col items-center gap-2">
-              <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-center text-[10.5px] leading-none text-[var(--text-faint)]">
-                <span
-                  className="flex items-center gap-1.5"
-                  title={t('training.orderNoteAgainHint')}
-                >
-                  {t('training.orderNotePressKey')}
-                  <Kbd>{orderSide === 'buy' ? 'B' : 'S'}</Kbd>
-                  {t('training.orderNoteSubmit')}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <Kbd>Esc</Kbd>
-                  {t('training.escCancel')}
-                </span>
-              </div>
-              <div className="flex items-center justify-center gap-2">
-                <button
-                  onClick={() => setOrderSide(null)}
-                  className="inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md border border-[var(--border-subtle)] px-3 text-[11.5px] leading-none text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                >
-                  {t('training.cancel')}
-                </button>
-                <button
-                  onClick={() => submitOrder(false)}
-                  title={t('training.orderNoteSkipHint')}
-                  className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--border-strong)] px-3 text-[11.5px] leading-none text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                >
-                  {t('training.orderNoteSkip')}
-                </button>
-                <button
-                  onClick={() => submitOrder(true)}
-                  title={t('training.orderNoteConfirmHint')}
-                  className={clsx(
-                    'inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md px-3 text-[11.5px] font-medium leading-none text-white transition hover:brightness-110',
-                    orderSide === 'buy' ? 'bg-[var(--c-neg)]' : 'bg-[var(--c-pos)]'
-                  )}
-                >
-                  {t('training.orderNoteConfirm')}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* V25：共享备注框，主窗与浮窗各渲染一份；草稿真源在本组件，经快照下发 */}
+      <NoteModal
+        ref={noteModalRef}
+        open={!!orderSide}
+        side={orderSide}
+        symbol={symbol ?? ''}
+        lot={lot}
+        entryPrice={orderDraft?.entry ?? (currentBar ? currentBar.close : null)}
+        priceDigits={priceDigits}
+        tagLibrary={tagLibrary}
+        maxTags={MAX_TRADE_TAGS}
+        note={orderNote}
+        tags={orderTags}
+        onChange={(payload) => {
+          setOrderNote(payload.note)
+          setOrderTags(payload.tags)
+          noteSeqRef.current += 1
+        }}
+        onSubmit={(withNote, payload) => submitOrder(withNote, payload)}
+        onCancel={() => {
+          orderSideRef.current = null
+          setOrderSide(null)
+        }}
+      />
 
       {reportOpen && activeSession && (
         <TrainingReport
@@ -4597,6 +5043,13 @@ function fmtTime(ts: number, tz: string): string {
   if (!ts) return '--'
   const parts = tzPartsFromSec(ts, tz)
   return `${pad2(parts.month)}-${pad2(parts.day)} ${pad2(parts.hour)}:${pad2(parts.minute)}`
+}
+
+/** V4：开仓时间专用 YYYY-MM-DD HH:mm（会话时区，秒级时间戳）；只用于两处"开仓时间"格 */
+function fmtOpenTime(ts: number, tz: string): string {
+  if (!ts) return '--'
+  const p = tzPartsFromSec(ts, tz)
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)} ${pad2(p.hour)}:${pad2(p.minute)}`
 }
 
 /** 快捷键小标签 */

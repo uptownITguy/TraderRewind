@@ -5,13 +5,26 @@
 // ============================================================
 
 /** 单笔订单最多打几个标签 */
-export const MAX_TRADE_TAGS = 10
+export const MAX_TRADE_TAGS = 30
 
 /** 单个标签最多几个字符 */
-export const MAX_TRADE_TAG_LEN = 12
+export const MAX_TRADE_TAG_LEN = 50
+
+/** emoji 本体、变体选择符、ZWJ、旗帜、肤色、keycap 组合符 */
+const EMOJI_RE = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\uFE0F\u200D\u20E3]/gu
+
+/** 只去 emoji，不 trim / 不截断 —— 供输入框 onChange 实时调用，避免打断中文 IME 组合 */
+export function stripEmoji(value: string): string {
+  return value.replace(EMOJI_RE, '')
+}
+
+/** 标签输入统一整备：去 emoji → 去空白 → 按 Unicode 码点截断（不切出半个代理对） */
+export function normalizeTagInput(value: string): string {
+  return Array.from(stripEmoji(value).trim()).slice(0, MAX_TRADE_TAG_LEN).join('')
+}
 
 /** 标签库里最多存几个 */
-export const MAX_TAG_LIBRARY = 20
+export const MAX_TAG_LIBRARY = 100
 
 /**
  * 内置默认标签库：打包装好之后开箱就有的那套常用标签。
@@ -42,7 +55,7 @@ export function normalizeTags(value: unknown, limit = MAX_TRADE_TAGS): string[] 
   const out: string[] = []
   for (const v of list) {
     if (typeof v !== 'string') continue
-    const t = v.trim().slice(0, MAX_TRADE_TAG_LEN)
+    const t = normalizeTagInput(v)
     if (!t || out.includes(t)) continue
     out.push(t)
     if (out.length >= limit) break

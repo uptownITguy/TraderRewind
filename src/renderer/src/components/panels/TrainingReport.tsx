@@ -16,6 +16,7 @@ import { useTimezoneStore } from '../../stores/timezone-store'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import { useT } from '../../i18n'
 import { TagFilter, useTagFilter } from '../common/TagFilter'
+import { TagChipsCell } from '../common/TagChipsCell'
 import { TradeTimeEdge } from './TradeTimeEdge'
 
 interface Props {
@@ -376,7 +377,7 @@ export function ReportContent({
                       </th>
                       <th className="px-2.5 py-1.5 text-right font-medium">R</th>
                       <th className="px-2.5 py-1.5 font-medium">{t('report.col.reason')}</th>
-                      <th className="px-2.5 py-1.5 font-medium">{t('report.col.tags')}</th>
+                      <th className="min-w-[240px] px-2 py-1.5 font-medium">{t('report.col.tags')}</th>
                       <th className="px-2.5 py-1.5 text-right font-medium">
                         {t('report.col.pnl')}
                       </th>
@@ -479,40 +480,13 @@ export function ReportContent({
                                   ? t('report.reason.partial')
                                   : t('report.reason.manual')}
                         </td>
-                        <td className="px-2.5 py-1">
-                          {trade.tags.length > 0 ? (
-                            <span className="flex flex-wrap gap-1">
-                              {trade.tags.map((g) => {
-                                const active = selected.includes(g)
-                                return (
-                                  <button
-                                    key={g}
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      // 和筛选条一致：点一下点亮，再点一下取消
-                                      toggle(g)
-                                    }}
-                                    title={
-                                      active
-                                        ? t('tagFilter.offHint', { tag: g })
-                                        : t('tagFilter.onHint', { tag: g })
-                                    }
-                                    className={clsx(
-                                      'rounded border px-1 py-px text-[10.5px] leading-none transition-colors',
-                                      active
-                                        ? 'border-[var(--c-accent)] bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
-                                        : 'border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]'
-                                    )}
-                                  >
-                                    {g}
-                                  </button>
-                                )
-                              })}
-                            </span>
-                          ) : (
-                            <span className="text-[11px] text-[var(--text-faint)]">—</span>
-                          )}
+                        <td className="min-w-[240px] px-2 py-1">
+                          <TagChipsCell
+                            tags={trade.tags}
+                            selected={selected}
+                            onToggle={toggle}
+                            compact
+                          />
                         </td>
                         <td
                           className={clsx(

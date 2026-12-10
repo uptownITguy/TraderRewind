@@ -24,6 +24,7 @@ import {
   type UTCTimestamp,
   type WhitespaceData
 } from 'lightweight-charts'
+import { usePriceAxisZoom, followPriceOnReveal } from '../../hooks/usePriceAxisZoom'
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
   overlayLines as calcOverlayLines,
@@ -41,9 +42,19 @@ import {
 } from '@shared/types/drawing'
 import { estimateTextWidth, type ChartMapping } from './drawings'
 import { DrawingBridge } from './drawing-bridge'
+import { HANDLE_SCALE_NORMAL } from './chart-scale-options'
+import {
+  TIME_AXIS_HIT_BAND_PX,
+  PRICE_AXIS_STUB_PX,
+  computeTimeAxisResetSpan
+} from './chart-axis-reset'
+import { AutoScaleButton } from './AutoScaleButton'
+import { useDrawingProperties } from './drawing-properties/useDrawingProperties'
+import { normalizeInterval } from './drawing-properties/visibility-meta'
 import type { DrawingKind } from 'lightweight-charts-drawing'
 import type { SavedDrawing } from '../../stores/training-store'
 import { drawTrades, focusLogicalRange } from './trade-lines'
+import { buildTradeMapping } from './trade-mapping'
 import {
   ENTRY_BUY_COLOR,
   ENTRY_SELL_COLOR,
@@ -150,6 +161,11 @@ interface ReplayChartProps {
   /** 定位序号：同一笔交易被反复点选时用它强制重新定位 */
   focusSeq?: number
   /**
+   * V26.2：下单完成序号。变化时无条件强制解锁横向缩放——
+   * 拖风险线期间若 mouseup 恢复链路丢掉，下单完成这个确定节点保证解开。
+   */
+  orderSubmitSeq?: number
+  /**
    * 当前允许显示到哪一根 K 线（含）—— 回放没走完时就是游标那一根。
    *
    * 由上层用 `revealIndexOf(bars, cursor, completedAt)` 算好传进来：
@@ -157,6 +173,8 @@ interface ReplayChartProps {
    * 去展示还没走到的 K 线。不传就按整段都可见处理（老行为）。
    */
   revealIndex?: number
+  /** 当前回放揭示到的真实时间（秒）；Q3 回归趋势线门控用，落点口径与游标一致 */
+  revealTime?: number
   /** 点击图表 / 按 Esc 时通知外部清掉聚焦交易 */
   onClearFocus?: () => void
   /**
@@ -621,7 +639,9 @@ export function ReplayChart({
   trades,
   focusedTrade,
   focusSeq,
+  orderSubmitSeq,
   revealIndex,
+  revealTime,
   onClearFocus,
   pendingOrder,
   onPendingSlChange,
@@ -782,6 +802,21 @@ export function ReplayChart({
   const prevLenRef = useRef(0)
   const prevBarsRef = useRef<Bar[] | null>(null)
   const dragRef = useRef<'sl' | 'tp' | 'risk' | null>(null)
+  /** V25：拖线锁死恢复函数（每个图表实例一份），供 blur / 切周期兜底调用 */
+  const restoreInteractionRef = useRef<(() => void) | null>(null)
+  /** V26/Q2：拖线横向锁 owner（组件级，effect 重建不丢锁） */
+  const scrollLockedByDragRef = useRef(false)
+
+  /**
+   * F3：主图右轴滚轮只做 Y 轴价格缩放。
+   * 命中判定在宿主右侧固定像素带内；拖拽持仓线时跳过。
+   */
+  usePriceAxisZoom({
+    containerRef,
+    chartRef,
+    seriesRef,
+    shouldIgnore: () => dragRef.current !== null
+  })
 
   /** 当前可视窗口里有多少根 K 线（只在读不到 userWindowRef 时兜底用） */
   const viewSpanRef = useRef(110)
@@ -806,6 +841,14 @@ export function ReplayChart({
   const drawingsRef = useRef<SavedDrawing[]>(drawings)
   const toolRef = useRef<DrawingKind | null>(activeTool)
   const bridgeRef = useRef<DrawingBridge | null>(null)
+  // 建桥 effect 不依赖 locale（加依赖会重建整张图）；用 ref 让闭包读到当前语言
+  const localeRef = useRef(locale)
+  localeRef.current = locale
+  // 画线属性框（三端共用同一 hook）；onDblClickDrawing 稳定引用，交给 bridge
+  const { onDblClickDrawing, dialogNode } = useDrawingProperties({
+    bridgeRef,
+    timeframe: timeframe ?? ''
+  })
   const onDrawingsChangeRef = useRef(onDrawingsChange)
   onDrawingsChangeRef.current = onDrawingsChange
   const onToolChangeRef = useRef(onToolChange)
@@ -941,6 +984,13 @@ export function ReplayChart({
     redrawRef.current()
   }, [drawings])
 
+  // Q3：揭示时间 → 画线桥。回归趋势线终点超出揭示时间时整根临时隐藏；
+  // 后退不改写画线数据，前进回去原位恢复。三窗同一口径。
+  useEffect(() => {
+    bridgeRef.current?.setRevealTime(revealTime ?? null)
+    redrawRef.current()
+  }, [revealTime])
+
   // 工具武装状态 → 画线桥
   useEffect(() => {
     toolRef.current = activeTool
@@ -949,6 +999,11 @@ export function ReplayChart({
     bridgeRef.current?.setTool(activeTool)
     redrawRef.current()
   }, [activeTool])
+
+  // 界面语言 → 画线库运行时标签（尺子统计框等），切语言即时重绘，不重建图表
+  useEffect(() => {
+    bridgeRef.current?.setLocale(locale)
+  }, [locale])
 
   // ---------- 指标计算（只依赖 bars / 实例配置，回放推进时不重算） ----------
   /**
@@ -1299,8 +1354,12 @@ export function ReplayChart({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, m.w, m.h)
 
-    const map = buildMapping()
-    if (!map) return
+    /**
+     * 成交连线用共用的严格映射：端点越界就不画，不钳位、不外推。
+     * 画线仍走各自的 buildMapping（主图要在未来区外推），两者不要混。
+     */
+    const tradeMap = buildTradeMapping({ chart, series, bars: barsRef.current })
+    if (!tradeMap) return
 
     /**
      * 只画主图那一块。
@@ -1322,14 +1381,14 @@ export function ReplayChart({
      * 不再经 canvas 这层。这里只画交易 overlay。
      */
 
-    drawTrades(ctx, tradesRef.current, map, view, focusedRef.current?.id ?? null, null)
+    drawTrades(ctx, tradesRef.current, tradeMap, view, focusedRef.current?.id ?? null, null)
 
     ctx.restore()
 
     // 记下这次用的是哪一版价格轴。如果价格轴其实还没算到最终值，
     // 看门狗会在下一帧发现指纹变了，再补一帧（见下面的 watchPriceScale）。
     scaleSigRef.current = priceScaleSignature(series)
-  }, [buildMapping])
+  }, [])
 
   /**
    * 请求重绘 —— 合并到下一帧只画一次。
@@ -1382,6 +1441,10 @@ export function ReplayChart({
         borderColor: '#2a2a2a',
         scaleMargins: { top: 0.12, bottom: 0.12 }
       },
+      // 关掉原生时间轴双击复位：LWC 的 restoreDefault 锚在 baseIndex（含未来占位），
+      // 拖拽续长后双击会把视野甩到几万根未来空白区。改为自己在 dblclick 里复位到
+      // 当前 K 线（rangeRef.lastIndex）。价格轴双击复位保留原生行为。
+      handleScale: HANDLE_SCALE_NORMAL,
       timeScale: {
         borderColor: '#2a2a2a',
         timeVisible: true,
@@ -1482,10 +1545,21 @@ export function ReplayChart({
         // 上一次若是 Esc 取消的，标记还挂着 —— 打开新的编辑前先清掉
         textEditCancelRef.current = false
         setTextEdit({ id, x, y, initial })
-      }
+      },
+      // 一次性工具：完成一次画线就撤下武装态，直到用户再次点击某个画线工具
+      onGestureEnd: () => {
+        if (toolRef.current === null) return
+        toolRef.current = null
+        onToolChangeRef.current?.(null)
+      },
+      // 双击属性框：库 textEdit 只覆盖文字工具，其余双击由桥的 bubbling 监听接管
+      onDblClickDrawing,
+      getElement: () => containerRef.current,
+      locale: localeRef.current
     })
     // 把宿主已有的画线（含旧格式，迁移在桥内做）灌进新引擎，并恢复工具状态
     bridgeRef.current.syncFromHost(drawingsRef.current)
+    bridgeRef.current.setInterval(normalizeInterval(timeframe ?? ''))
     bridgeRef.current.setTool(toolRef.current)
 
     if (import.meta.env.DEV) {
@@ -1534,6 +1608,8 @@ export function ReplayChart({
       pointerDown = false
       pointerDownRef.current = false
       pointerDownAtRef.current = 0
+      // V25：拖线拖出窗口松手 / 失焦时同样恢复横向交互（owner 标记保护画线库）
+      restoreInteractionRef.current?.()
       if (!growPending) return
       growPending = false
       growAndRestore()
@@ -1593,6 +1669,29 @@ export function ReplayChart({
     const onCrosshair = () => onRange(false)
     chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeByUser)
     chart.subscribeCrosshairMove(onCrosshair)
+
+    /**
+     * 双击底部时间轴 → 复位到当前 K 线（回放游标所在的 lastIndex），横向
+     * 大小一起复位：每根回到默认 6px、可见根数随窗宽自适应（bug14①）。
+     * 原生 time 复位已关（见 handleScale），这里自己实现，视野锚点永远落在真实 K 线，
+     * 不再被未来占位的 baseIndex 甩到空白区。价格轴双击仍走 LWC 原生 price 复位。
+     * 命中带与价格轴宽度等口径见 chart-axis-reset.ts（主图/副图/浮窗共用）。
+     */
+    const onTimeAxisDblClick = (e: MouseEvent): void => {
+      const rect = el.getBoundingClientRect()
+      if (e.clientY < rect.bottom - TIME_AXIS_HIT_BAND_PX) return // 不在底部时间轴带
+      if (e.clientX > rect.right - PRICE_AXIS_STUB_PX) return // 右侧价格轴 stub，交给原生
+      const last = rangeRef.current.lastIndex
+      if (last <= 0) return
+      const span = computeTimeAxisResetSpan(rect.width, last)
+      const to = last + 6
+      const from = Math.max(0, to - span)
+      // 打时间戳，避免 onRange 把这次复位误判为用户操作、又触发未来占位续长
+      autoRangeAtRef.current = performance.now()
+      futureGrowAtRef.current = performance.now()
+      chart.timeScale().setVisibleLogicalRange({ from, to })
+    }
+    el.addEventListener('dblclick', onTimeAxisDblClick)
     const ro = new ResizeObserver(() => {
       // 尺寸变了才重新量几何（paintNow 里的 metricsRef 缓存）
       metricsDirtyRef.current = true
@@ -1642,6 +1741,7 @@ export function ReplayChart({
       window.removeEventListener('blur', markUp)
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeByUser)
       chart.unsubscribeCrosshairMove(onCrosshair)
+      el.removeEventListener('dblclick', onTimeAxisDblClick)
       chart.remove()
       chartRef.current = null
       seriesRef.current = null
@@ -1958,6 +2058,10 @@ export function ReplayChart({
       })
     }
 
+    // V28/D2：回放越界时「跟随但不改变缩放」——Manual 模式等距平移价格范围，
+    // Auto 模式交给 LWC 原生跟随。平移后照常重绘覆盖线对齐。
+    const lastBar = bars[visibleCount - 1]
+    if (lastBar) followPriceOnReveal(series, lastBar.time as UTCTimestamp)
     redrawRef.current()
   }, [bars, cursor, partialBar, active])
 
@@ -2395,9 +2499,7 @@ export function ReplayChart({
       idxOut: timeToLogical(focusedTrade.exitTime)
     })
     if (range) {
-      // 价格高度归位：等价于双击右侧价格尺（重新打开 autoScale，按可视 K 线重算）。
-      // 先重置纵轴再设时间范围，下一帧价格轴就会按新的可视 K 线重新自动缩放。
-      series.priceScale().applyOptions({ autoScale: true })
+      // V28/D3：归位只挪时间轴，不碰价格轴缩放模式（Auto/Manual 由 A 按钮与用户操作决定）。
       // 这里故意不盖 autoRangeAtRef 的时间戳：定位之后的这一屏就是用户当下在看的窗口，
       // 让它记进 userWindowRef，接着切周期才会「留在这笔单子附近看」，而不是弹回原处。
       chart.timeScale().setVisibleLogicalRange(range)
@@ -2409,6 +2511,31 @@ export function ReplayChart({
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
+
+    /**
+     * V25：只有本实例因拖风险线锁死横向交互时才恢复；画线库的 holdChart()
+     * 管着同一组开关，没有 owner 标记就一律不碰，避免踩踏画线流程。
+     *
+     * V26.1：移除「库持锁就不恢复」的仲裁——savedScroll 残留时会把恢复挡死。
+     * 宿主拖风险线时 onMouseDown 已用 bridge.isActive() 给画线让路，两者不会同时持锁，
+     * 因此这里无条件恢复是安全的。
+     */
+    const restoreInteraction = (): void => {
+      if (!scrollLockedByDragRef.current) return
+      scrollLockedByDragRef.current = false
+      dragRef.current = null
+      dragPosRef.current = null
+      riskModeRef.current = null
+      riskKindRef.current = null
+      dragMovedRef.current = false
+      el.style.cursor = ''
+      chartRef.current?.applyOptions({
+        handleScroll: true,
+        // 与初始化一致：时间轴原生双击复位关闭，价格轴保留原生
+        handleScale: HANDLE_SCALE_NORMAL
+      })
+    }
+    restoreInteractionRef.current = restoreInteraction
 
     const localPoint = (e: MouseEvent) => {
       const rect = el.getBoundingClientRect()
@@ -2565,6 +2692,8 @@ export function ReplayChart({
         } else {
           riskModeRef.current = null
         }
+        scrollLockedByDragRef.current = true
+        // V26.1：无条件关锁；宿主与画线库不会同时持锁（上方 isActive() 已让路）
         chartRef.current?.applyOptions({ handleScroll: false, handleScale: false })
         el.style.cursor = 'ns-resize'
         e.preventDefault()
@@ -2761,15 +2890,7 @@ export function ReplayChart({
     }
 
     const finish = () => {
-      if (dragRef.current) {
-        dragRef.current = null
-        dragPosRef.current = null
-        riskModeRef.current = null
-        riskKindRef.current = null
-        dragMovedRef.current = false
-        el.style.cursor = ''
-        chartRef.current?.applyOptions({ handleScroll: true, handleScale: true })
-      }
+      restoreInteraction()
     }
 
     const onKey = (e: KeyboardEvent) => {
@@ -2805,8 +2926,62 @@ export function ReplayChart({
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', finish)
       window.removeEventListener('keydown', onKey)
+      // V26.1：不再在 cleanup 里归还锁。owner 已提到组件级，effect 重建不会丢；
+      // 拖线中途调用完整 restore 会清空 dragRef 导致拖拽中断（卡顿），
+      // 真正的恢复交给新 effect 的 mouseup / blur / 切周期兜底。
+      if (restoreInteractionRef.current === restoreInteraction) restoreInteractionRef.current = null
     }
   }, [onSlChange, onTpChange, onSelectPosition, onDrawingsChange, onToolChange, onClearFocus, buildMapping])
+
+  /** V25：拖线中切周期也恢复横向交互，避免锁死残留到下一周期 */
+  useEffect(() => {
+    restoreInteractionRef.current?.()
+  }, [timeframe])
+
+  /**
+   * V26.2：下单完成强制解锁。鼠标恢复链路不可靠（mouseup 丢失、effect 重建等），
+   * 但「下单完成」是确定发生的业务节点——拖完 SL/TP 后点确认，必然递增 orderSubmitSeq。
+   * 这里无条件把本图的横向缩放打开，不依赖 owner、不依赖鼠标事件。
+   */
+  useEffect(() => {
+    if (!orderSubmitSeq) return
+    const chart = chartRef.current
+    scrollLockedByDragRef.current = false
+    dragRef.current = null
+    dragPosRef.current = null
+    riskModeRef.current = null
+    riskKindRef.current = null
+    dragMovedRef.current = false
+    const el = containerRef.current
+    if (el) el.style.cursor = ''
+    chart?.applyOptions({
+      handleScroll: true,
+      handleScale: HANDLE_SCALE_NORMAL
+    })
+  }, [orderSubmitSeq])
+
+  /**
+   * V26.1：只读自检兜底 —— 无人持锁但选项残留 false 时，滚一下滚轮自愈。
+   * capture 阶段先于图表自身 wheel 处理；不 preventDefault / stopPropagation。
+   * 改用 isActive()（工具武装 / 悬停画线）判断，不再读库的私有 savedScroll；
+   * usePriceAxisZoom 的 stopPropagation 不影响同元素其他监听。
+   */
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const onWheel = (): void => {
+      if (scrollLockedByDragRef.current || bridgeRef.current?.isActive()) return
+      const chart = chartRef.current
+      const opts = chart?.options()
+      if (!opts || (opts.handleScroll !== false && opts.handleScale !== false)) return
+      chart?.applyOptions({
+        handleScroll: true,
+        handleScale: HANDLE_SCALE_NORMAL
+      })
+    }
+    el.addEventListener('wheel', onWheel, true)
+    return () => el.removeEventListener('wheel', onWheel, true)
+  }, [])
 
   // 点击空白处关闭右键菜单（画线菜单 / 仓位面板各认自己的 data 标记）
   useEffect(() => {
@@ -2905,6 +3080,11 @@ export function ReplayChart({
   return (
     <div ref={rootRef} className="relative h-full w-full">
       <div ref={containerRef} data-chart-container="1" className="h-full w-full" />
+      <AutoScaleButton
+        chartRef={chartRef}
+        hostRef={containerRef}
+        onToggle={() => redrawRef.current()}
+      />
 
       {watermark && (
         <div className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center overflow-hidden">
@@ -3117,6 +3297,9 @@ export function ReplayChart({
           <span className="ml-2 text-[var(--text-faint)]">{t('chart.hintReduce')}</span>
         </div>
       )}
+
+      {/* 画线属性框（双击触发，portal 到 body，三端一致） */}
+      {dialogNode}
     </div>
   )
 }

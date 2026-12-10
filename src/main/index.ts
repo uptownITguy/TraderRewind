@@ -6,6 +6,9 @@ import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { IPC } from '@shared/constants/ipc'
+import { resolveAppIcon } from './resolve-app-icon'
+import { getNativeTheme, applyNativeTheme } from './native-theme'
+import type { NativeTheme } from '@shared/types/multi-window'
 import { registerDbHandlers } from './ipc/db-handlers'
 import { registerFileHandlers } from './ipc/file-handlers'
 import { registerWindowHandlers } from './ipc/window-handlers'
@@ -15,6 +18,7 @@ import { registerUpdateHandlers } from './ipc/update-handlers'
 import { registerCtraderCredentialHandlers } from './ipc/ctrader-cred-handlers'
 import { registerMcpHandlers } from './ipc/mcp-handlers'
 import { registerPopupHandlers } from './ipc/popup-handlers'
+import { registerDisplayHandlers } from './ipc/display-handlers'
 import { PopupManager } from './windows/popup-manager'
 import { scheduleInstallerCleanup, scheduleStartupCheck } from './services/updater'
 import { initDatabases, closeDatabases } from './db/connection'
@@ -66,31 +70,34 @@ function createWindow(): void {
     minHeight: 640,
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: '#0b0b0b',
+    backgroundColor: getNativeTheme().backgroundColor,
     /**
-     * 标题栏融进界面：Windows 原生那条白色标题栏跟深色 UI 完全不搭。
+     * 标题栏融进界面：Windows 原生那条白色标题栏跟界面不搭。
      * 这里把它藏掉，只保留系统绘制的三个窗口按钮（最小化/最大化/关闭），
-     * 并让它们用界面的深色底 —— 这样既没有白条，又不用自己实现按钮，
+     * 并让它们用界面的底色 —— 这样既没有白条，又不用自己实现按钮，
      * 顺带保住 Windows 的贴边分屏（悬停最大化键弹出布局选择）和键盘行为。
      *
      * height 必须和渲染进程里 .title-bar 的高度一致，否则按钮会压到内容。
+     * C1：颜色不再写死，取原生主题状态，随主题切换更新。
      */
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: '#111111',
-      symbolColor: '#a3a3a3',
+      color: getNativeTheme().titleBarColor,
+      symbolColor: getNativeTheme().symbolColor,
       height: 36
     },
     /**
-     * 开发时窗口标题栏 / 任务栏会退回到 Electron 的默认图标，很难看。
-     * 打包后图标来自 exe 本身（build/icon.ico），所以只在 dev 这里兜一下。
+     * A3：与弹窗共用 resolveAppIcon()。dev 下传 resources/icon.png，
+     * 生产返回 undefined、沿用 exe 自带图标（不引用未打包的 build/icon.ico）。
      */
-    ...(is.dev ? { icon: join(__dirname, '../../resources/icon.png') } : {}),
+    ...(resolveAppIcon() ? { icon: resolveAppIcon() } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false,
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      // 失焦时禁用 Chromium 后台定时器节流：浮窗操作时主窗仍需 150ms 轮询广播快照
+      backgroundThrottling: false
     }
   })
 
@@ -175,11 +182,18 @@ if (!gotTheLock) {
     registerFileHandlers()
     registerWindowHandlers(() => mainWindow)
     registerDataHandlers()
-    registerSettingsHandlers()
+    registerSettingsHandlers(popupManager)
     registerUpdateHandlers()
     registerCtraderCredentialHandlers()
     registerMcpHandlers()
     registerPopupHandlers(() => mainWindow, popupManager)
+    // 工具栏响应式：跨屏 / 改分辨率 / 插拔显示器 → 按各窗所在显示器重算
+    registerDisplayHandlers()
+
+    // C1：渲染进程主题变化时更新原生标题栏/弹窗底色
+    ipcMain.on(IPC.THEME_UPDATE, (_e, theme: NativeTheme) => {
+      applyNativeTheme(theme, BrowserWindow.getAllWindows())
+    })
 
     createWindow()
 

@@ -5,7 +5,6 @@ import { useTimezoneStore } from './stores/timezone-store'
 import { useLocaleStore } from './i18n'
 import { useTrainingStore } from './stores/training-store'
 import { useUpdateStore } from './stores/update-store'
-import { Sidebar } from './components/common/Sidebar'
 import { TitleBar } from './components/common/TitleBar'
 import { HubPane } from './components/panels/HubPane'
 import { DataSourcePanel } from './components/panels/DataSourcePanel'
@@ -41,18 +40,19 @@ export default function App(): React.JSX.Element {
   }, [])
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0b0b] text-neutral-200">
+    <div className="flex h-screen flex-col overflow-hidden bg-[var(--surface-0)] text-[var(--text-primary)]">
       <TitleBar />
-      <div className="flex min-h-0 flex-1">
-        <Sidebar />
-        <main className="min-w-0 flex-1 overflow-hidden">
-          {activePane === 'hub' && <HubPane />}
-          {activePane === 'data' && <DataSourcePanel />}
-          {activePane === 'training' && <TrainingPane />}
-          {activePane === 'journal' && <JournalPane />}
-          {activePane === 'settings' && <SettingsPanel />}
-        </main>
-      </div>
+      {/* 顶栏底线画在标题栏下方第 37px：Windows titleBarOverlay 只遮 0–36px 的右上角
+          按钮区，线画在这里才能通栏不被遮；全程只有这一条线，不与旧 border-b 叠加。 */}
+      <div className="h-px w-full shrink-0 bg-[var(--border-subtle)]" />
+      {/* F1：模块导航已并入 TitleBar；主区域直接铺满，不再有全局 Sidebar */}
+      <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
+        {activePane === 'hub' && <HubPane />}
+        {activePane === 'data' && <DataSourcePanel />}
+        {activePane === 'training' && <TrainingPane />}
+        {activePane === 'journal' && <JournalPane />}
+        {activePane === 'settings' && <SettingsPanel />}
+      </main>
     </div>
   )
 }

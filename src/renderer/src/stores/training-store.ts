@@ -13,12 +13,15 @@ import {
   bufferToBars,
   indexAtTime,
   isChartTimeframe,
+  nextRealBarOpen,
   partialBucketBar,
+  prevRealBarOpen,
   timeframeSeconds,
   type Bar
 } from '@shared/utils/timeframe'
 import type { DatasetRow } from './download-store'
 import type { Drawing } from '@shared/types/drawing'
+import { seedPrivateMeta, type DrawingMetaMap } from '@shared/utils/drawing-scope'
 import type { Drawing as LwcDrawing } from 'lightweight-charts-drawing'
 
 /**
@@ -28,9 +31,7 @@ import type { Drawing as LwcDrawing } from 'lightweight-charts-drawing'
  */
 export type SavedDrawing = Drawing | LwcDrawing
 import {
-  MAX_SUB_PANES,
-  makeInstance,
-  resolveParams,
+  applyIndicatorOp,
   type IndicatorId,
   type IndicatorInstance,
   type IndicatorKind
@@ -69,6 +70,11 @@ import { normalizeAutoShotTimeframes } from '@shared/types/auto-shot'
 import { enqueueAutoTradeShots } from '../components/chart/auto-trade-shot'
 
 export { MAX_TRADE_TAGS, MAX_TRADE_TAG_LEN }
+
+/** 临时诊断（定位后退 K 线无法回放，定位后移除）：经 IPC 落盘，失败不影响主流程 */
+function diagReplay(scope: string, msg: string): void {
+  try { void window.api.diagReplay(scope, msg) } catch { /* ignore */ }
+}
 export type { TradeWindow }
 
 export type { Bar }
@@ -338,6 +344,22 @@ interface TrainingState {
   // 回放
   playing: boolean
   barsPerSec: number
+  /**
+   * V25：浮窗发起播放时指定的步长（秒）。0 = 走主窗选中格原口径。
+   * 不进 persistState 白名单：重启后不残留上次的浮窗步长。
+   */
+  playStepSeconds: number
+  /**
+   * V26：发起播放那一窗的周期。日历周期靠它每 tick 现算下一根桶末尾，
+   * 不缓存固定秒数（月末/年末桶长不均）。同样不持久化。
+   */
+  playStepTf: string | null
+  /**
+   * V4：当前回放步长周期（焦点窗周期）。advance/retreat 收到 tf 时写入，
+   * 主图整根调用（无 tf）写 null。各图据它与自身周期 T 比较决定显示
+   * 进行中(T>S)还是已收盘(T<=S)。不进持久化白名单。
+   */
+  replayStepTf: string | null
 
   // 交易
   initialBalance: number
@@ -363,8 +385,21 @@ interface TrainingState {
   activePositionId: string | null
   closedTrades: ClosedTrade[]
 
-  /** 图表画线 */
+  /** 图表画线：这里是「主窗显示列表」（共享 + 私有），不是共享池本身 */
   drawings: SavedDrawing[]
+  /**
+   * 画线的旁挂归属表（bug7 B3）：id → shared/private + 画出它的窗。
+   * 不挂在线对象上（库对象不能安全加字段）；随会话生命周期存在，不持久化——
+   * 跨会话恢复的历史线一律 private。Map 引用稳定，由对账函数原地维护。
+   */
+  drawingMeta: DrawingMetaMap
+  /**
+   * 画线同步开关（当前会话内窗口共享画线）。
+   * 此开关只控制「新画的线是否进共享池」，不回溯改变已有线归属。
+   */
+  drawingSync: boolean
+  /** 画线版本号：每次共享池变化 +1，供弹窗判断是否需要拉全量/防回环 */
+  drawingsVersion: number
   /** 主图叠加指标（实例列表，同一指标可以有多个实例） */
   overlays: IndicatorInstance[]
   /** 副图指标（实例列表，多选；每个实例独占一个 pane） */
@@ -429,6 +464,8 @@ interface TrainingState {
 
   setPlaying: (playing: boolean) => void
   togglePlay: () => void
+  /** V25：只 set，不持久化；由浮窗播放指令或主窗 Enter 归零调用 */
+  setPlayStep: (n: number, tf?: string | null) => void
   setBarsPerSec: (n: number) => void
   /**
    * 推进回放。
@@ -437,8 +474,18 @@ interface TrainingState {
    *   不传 = 走完**下一根完整的主图 K 线**（落到桶末尾）；
    *   训练页在选中副窗时会按那个窗口的周期传进来 —— 主图 M30、副窗 M1 时选中副窗，
    *   一次就只走 1 分钟，主图出现未完成的 M30 是预期行为。
+   * @param tf 步进周期；传了就把落点对齐到该周期的真实开盘边界（下一根开盘），
+   *   消除裸 ±step 累积的分钟漂移。不传 = 主图整根口径，保持原样。
    */
-  advance: (stepSeconds?: number) => void
+  advance: (stepSeconds?: number, tf?: string) => void
+  /**
+   * 「上一个」K 线：与 advance 严格镜像的回退。
+   * 按成交时间回滚跨过区间内的平仓记录（删库）、区间内开的持仓（内存删）、
+   * 恢复跨区间持仓、回滚余额；画线/指标/备注草稿不碰。到起点时什么都不做。
+   * 浮窗经 ReplayCommand 调它，主窗 store 是唯一真源。
+   * @param tf 步进周期；传了就把落点对齐到该周期的真实开盘边界（上一根开盘）。
+   */
+  retreat: (stepSeconds?: number, tf?: string) => void
   markCompleted: () => void
   /**
    * 跳到下一个交易时段的开门那根 K 线（只在「当前不在时段内」时有效）。
@@ -449,6 +496,12 @@ interface TrainingState {
   resetSession: () => Promise<void>
 
   setDrawings: (next: SavedDrawing[]) => void
+  /** 用主进程分配的权威版本追平本地版本（发布画线补丁后调用） */
+  ackDrawingsVersion: (version: number) => void
+  /** 切换画线同步开关 */
+  setDrawingSync: (on: boolean) => void
+  /** 弹窗/副窗画线回写共享池（带来源与版本，供防回环） */
+  applyRemoteDrawings: (drawings: SavedDrawing[], version: number) => void
   /** 添加一个指标实例（同一指标可重复添加）；副图超过上限时返回 false */
   addIndicator: (kind: IndicatorKind, id: IndicatorId) => boolean
   /** 删掉某个指标实例 */
@@ -937,6 +990,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
 
   playing: false,
   barsPerSec: 2,
+  playStepSeconds: 0,
+  playStepTf: null,
+  replayStepTf: null,
 
   initialBalance: 10000,
   balance: 10000,
@@ -946,6 +1002,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   activePositionId: null,
   closedTrades: [],
   drawings: [],
+  drawingMeta: new Map(),
+  drawingSync: false,
+  drawingsVersion: 0,
   overlays: [],
   subPanes: [],
   indicatorPrefs: { ...DEFAULT_INDICATOR_PREFS },
@@ -1140,6 +1199,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         }
       }
       const crossRate = await loadCrossRate(datasets, dataset.symbol ?? '', warmFrom, to)
+      const restoredDrawings = parseDrawings(session.drawings_json)
 
       set({
         activeSession: { ...session, dataset_symbol: dataset.symbol },
@@ -1176,7 +1236,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         positions: [],
         activePositionId: null,
         closedTrades: ((await window.api.listClosedTrades(sessionId)) as any[]).map(rowToTrade),
-        drawings: parseDrawings(session.drawings_json),
+        drawings: restoredDrawings,
+        // 跨会话恢复的线一律私有（B3 待定点 B），不因曾经开过同步就突然共享
+        drawingMeta: seedPrivateMeta(restoredDrawings, 'main'),
         overlays: indicators.overlays,
         subPanes: indicators.subPanes,
         completedAt: session.completed_at ?? null,
@@ -1220,6 +1282,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       activePositionId: null,
       closedTrades: [],
       drawings: [],
+      drawingMeta: new Map(),
       focusedTrade: null,
       focusSeq: 0,
       focusNote: null,
@@ -1346,12 +1409,20 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     get().setPlaying(!get().playing)
   },
 
+  setPlayStep: (n, tf = null) => {
+    // V25/V26：临时步长，不持久化、不落库、不广播（只在本渲染进程内给定时器读）
+    set({
+      playStepSeconds: Math.max(0, Math.floor(Number.isFinite(n) ? n : 0)),
+      playStepTf: tf
+    })
+  },
+
   setBarsPerSec: (n) => {
     set({ barsPerSec: Math.max(1, Math.min(20, n)) })
     get().persistState()
   },
 
-  advance: (stepSeconds) => {
+  advance: (stepSeconds, tf) => {
     const { cursor, bars, rawBars, timeframe, cursorTime } = get()
     if (bars.length === 0) return
 
@@ -1373,8 +1444,16 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      * 日历周期没有固定秒数，也走这个分支。
      */
     const step = stepSeconds && stepSeconds > 0 ? stepSeconds : 0
+    // V4：记下本次步进周期，供各图按自身周期 T 与 S 比较决定进行中/收盘形态。
+    // 主图整根调用（无 tf）写 null，消费方回退为主图周期。
+    set({ replayStepTf: tf ?? null })
     let to: number
-    if (step > 0) {
+    if (tf) {
+      // V4：跟随步进周期 + 缺口安全。正常场景落"下一根开盘"（既有行为）；
+      // 名义桶是空桶时跳到下一根真实存在桶的收盘时刻，两窗一起跳过缺口。
+      to = Math.min(nextRealBarOpen(rawBars, from, tf), lastEnd)
+    } else if (step > 0) {
+      // 兼容旧调用方：只有秒数没有周期时，退回裸步进
       to = Math.min(from + step, lastEnd)
     } else {
       const nextBar = bars[Math.min(cursor + 1, bars.length - 1)]
@@ -1435,6 +1514,136 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     }
 
     get().persistSoon()
+  },
+
+  retreat: (stepSeconds, tf) => {
+    const { cursor, bars, rawBars, timeframe, cursorTime, initialCursor, activeSession } = get()
+    diagReplay('R.retreat', `ENTER session=${activeSession?.id ?? '-'} step=${stepSeconds ?? '整根'} cursor=${cursor} cursorTime=${cursorTime} completedAt=${get().completedAt}`)
+    if (bars.length === 0) { diagReplay('R.retreat', 'RETURN bars=0'); return }
+    const first = bars[0].time
+    const to = Math.max(cursorTime || bars[cursor]?.time || first, first)
+    if (to <= first) { diagReplay('R.retreat', `RETURN to<=first to=${to} first=${first}`); return }
+
+    /**
+     * 这一步往回跨过哪个区间。与 advance 对称：advance 把副作用落在 (from, to]，
+     * 回退就撤销 (from, to] 这段，to 是当前位置。
+     * 传了 stepSeconds（选中窗口周期）就精确减；没传（选中主图整根）就退到上一根桶末尾。
+     */
+    const step = stepSeconds && stepSeconds > 0 ? stepSeconds : 0
+    // V4：与 advance 同步记下步进周期，供各图形态判据使用。
+    set({ replayStepTf: tf ?? null })
+    let from: number
+    if (tf) {
+      // V4：跟随步进周期 + 缺口安全镜像。正常场景退"上一根开盘"（既有行为）；
+      // 上一桶是空桶时退到上一根真实存在桶的收盘时刻。
+      from = prevRealBarOpen(rawBars, to, tf)
+    } else if (step > 0) {
+      // 兼容旧调用方：只有秒数没有周期时，退回裸步进
+      from = to - step
+    } else {
+      const curBar = bars[cursor]
+      if (get().partialBar && curBar) {
+        const bs = bucketStart(curBar.time, timeframe)
+        if (bs < to) {
+          // 当前这根还没走完：退到它开始前（桶起点）
+          from = bs
+        } else {
+          // 桶起点零进度（会话起步恰好落在桶边界，如 2024-11-25 日K 起步）：
+          // 当前这根还没揭示任何内容，from 若取桶起点就等于 to，会被下面的
+          // from>=to 守卫拒掉，表现为「起步位置按上一根没有任何反应」。
+          // 整根退到上一根已收盘桶末，与前进一根之后再后退的行为对齐。
+          const prevBar = bars[Math.max(0, cursor - 1)]
+          from = prevBar ? bucketEndTime(prevBar.time, timeframe, rawBars) : first
+          diagReplay('R.retreat', `FALLBACK zero-progress bs=${bs} to=${to} from=${from}`)
+        }
+      } else {
+        const prevBar = bars[Math.max(0, cursor - 1)]
+        from = prevBar ? bucketEndTime(prevBar.time, timeframe, rawBars) : first
+      }
+    }
+    if (from < first || from >= to) {
+      diagReplay('R.retreat', `RETURN from<first||from>=to from=${from} to=${to} first=${first}`)
+      return
+    }
+    // 起步边界：游标回到起点就不动
+    if (from <= first && cursor <= initialCursor) {
+      diagReplay('R.retreat', `RETURN atStart from=${from} cursor=${cursor} initialCursor=${initialCursor}`)
+      return
+    }
+    diagReplay('R.retreat', `PROCEED from=${from} to=${to} caught=${get().closedTrades.filter((t) => t.exitTime > from && t.exitTime <= to).length}`)
+
+    // ---- 回滚区间 (from, to] 内的副作用 ----
+    const st = get()
+    const caught = st.closedTrades.filter((t) => t.exitTime > from && t.exitTime <= to)
+    const deleteIds = caught.map((t) => t.id)
+    const restored: Position[] = []
+    let refund = 0
+    for (const t of caught) {
+      // pnl 已含双边手续费（见 settlePosition），回滚只减 pnl，不能再减 commission
+      refund += Number.isFinite(t.pnl) ? t.pnl : 0
+      // Q6：区间前开仓、区间内平仓 → 恢复为持仓
+      if (t.entryTime <= from) {
+        restored.push({
+          id: `pos_restore_${t.id}_${Math.random().toString(36).slice(2, 6)}`,
+          side: t.side,
+          symbol: t.symbol,
+          lot: t.lot,
+          entryPrice: t.entryPrice,
+          entryTime: t.entryTime,
+          sl: t.sl,
+          tp: t.tp,
+          digits: t.digits,
+          contractSize: getContractSize(t.symbol),
+          // 原开仓佣金未单独存；pnl 回滚已撤销整笔手续费，这里按一半近似原开仓佣金
+          entryCommission: (t.commission ?? 0) / 2,
+          note: t.note,
+          tags: [...(t.tags ?? [])]
+        })
+      }
+    }
+    // 区间内开的仓（还没平）直接删掉，退回去等于没开过
+    const positions = st.positions.filter((p) => !(p.entryTime > from && p.entryTime <= to))
+    const nextPositions = [...positions, ...restored]
+    const nextCursor = Math.max(0, Math.min(cursor, indexAtTime(bars, from)))
+    const nextBar = bars[nextCursor]
+    const nextBalance = st.balance - refund
+    const clearCompleted = st.completedAt != null
+
+    set({
+      cursor: nextCursor,
+      cursorTime: from,
+      partialBar: partialAt(rawBars, timeframe, nextBar, from),
+      positions: nextPositions,
+      activePositionId:
+        st.activePositionId && nextPositions.some((p) => p.id === st.activePositionId)
+          ? st.activePositionId
+          : (nextPositions[nextPositions.length - 1]?.id ?? null),
+      closedTrades: st.closedTrades.filter((t) => !deleteIds.includes(t.id)),
+      balance: nextBalance,
+      completedAt: clearCompleted ? null : st.completedAt,
+      sessions: clearCompleted
+        ? st.sessions.map((s) =>
+            s.id === st.activeSession?.id ? { ...s, completed_at: null } : s
+          )
+        : st.sessions
+    })
+
+    diagReplay('R.retreat', `AFTER_SET nextCursor=${nextCursor} cursorTime=${from} nextBalance=${nextBalance} completedAt=${get().completedAt} clearCompleted=${clearCompleted}`)
+
+    // 落库：删平仓记录+截图、更新余额/游标、可清完成标记（一次事务）
+    if (st.activeSession) {
+      diagReplay('R.retreat', `SEND rollbackSession id=${st.activeSession.id} deleteIds=${deleteIds.length} clearCompleted=${clearCompleted}`)
+      void window.api.rollbackSession({
+        sessionId: st.activeSession.id,
+        deleteTradeIds: deleteIds,
+        balance: nextBalance,
+        currentIndex: nextCursor,
+        currentBarTime: from,
+        clearCompleted
+      })
+    }
+    // 画线/指标照常随游标落库；余额/游标以 rollback 那条事务为准，同值重复写无害
+    get().persistState()
   },
 
   skipToNextTradeWindow: () => {
@@ -1522,6 +1731,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   /** 回测集完成：游标走到区间最后一根时落库（幂等） */
   markCompleted: () => {
     const { activeSession, completedAt, cursorTime, sessions } = get()
+    diagReplay('R.markCompleted', `CALL session=${activeSession?.id ?? '-'} alreadyDone=${!!completedAt} at=${Date.now()}`)
     if (!activeSession || completedAt) return
     const at = Date.now()
     set({
@@ -1540,11 +1750,30 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
           : s
       )
     })
+    diagReplay('R.markCompleted', `SEND completeSession id=${activeSession.id} at=${at}`)
     void window.api.completeSession(activeSession.id)
   },
 
   setDrawings: (next) => {
+    // 版本号不再由本地自造：发布补丁成功后用主进程回执的权威版本追平（ackDrawingsVersion）
     set({ drawings: next })
+    get().persistState()
+  },
+
+  ackDrawingsVersion: (version) => {
+    // 只前进不回退：主进程分配的版本单调递增
+    if (version > get().drawingsVersion) set({ drawingsVersion: version })
+  },
+
+  setDrawingSync: (on) => {
+    // 关闭同步：以当前共享池快照作为各窗独立副本的起点（C4），由 UI 层负责复制到副窗
+    set({ drawingSync: on })
+  },
+
+  applyRemoteDrawings: (drawings, version) => {
+    // 只接受更新的版本，防止乱序/回环补丁让画线回退
+    if (version <= get().drawingsVersion) return
+    set({ drawings, drawingsVersion: version })
     get().persistState()
   },
 
@@ -1553,97 +1782,69 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
    * 用户一旦调过（哪怕是全部关掉），就把这套记到 settings.json，
    * 之后打开任何回测集都用它，而不是每个会话各存一份。
    */
+  // 六种指标操作统一走 applyIndicatorOp（主图 / 分屏副图 / 浮窗共用同一算法）；
+  // 这里只负责「取主图自己的 list → 写回 → 存用户级配置」，语义不在本文件里重复。
   addIndicator: (kind, id) => {
     const s = get()
-    if (kind === 'sub' && s.subPanes.length >= MAX_SUB_PANES) return false
-    const inst = makeInstance(id)
-    if (kind === 'overlay') set({ overlays: [...s.overlays, inst] })
-    else set({ subPanes: [...s.subPanes, inst] })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const r = applyIndicatorOp(kind === 'overlay' ? s.overlays : s.subPanes, { op: 'add', id }, kind)
+    if (!r.ok) return false
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
     return true
   },
 
   removeIndicator: (kind, uid) => {
     const s = get()
-    if (kind === 'overlay') set({ overlays: s.overlays.filter((x) => x.uid !== uid) })
-    else set({ subPanes: s.subPanes.filter((x) => x.uid !== uid) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const r = applyIndicatorOp(kind === 'overlay' ? s.overlays : s.subPanes, { op: 'remove', uid }, kind)
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
   setIndicatorParams: (kind, uid, key, value) => {
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) => (x.uid === uid ? { ...x, params: { ...x.params, [key]: value } } : x))
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const s = get()
+    const r = applyIndicatorOp(
+      kind === 'overlay' ? s.overlays : s.subPanes,
+      { op: 'params', uid, key, value },
+      kind
+    )
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
   setIndicatorColor: (kind, uid, slot, color) => {
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) =>
-        x.uid === uid ? { ...x, colors: { ...(x.colors ?? {}), [slot]: color } } : x
-      )
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const s = get()
+    const r = applyIndicatorOp(
+      kind === 'overlay' ? s.overlays : s.subPanes,
+      { op: 'color', uid, slot, color },
+      kind
+    )
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
   resetIndicatorParams: (kind, uid) => {
-    // 颜色也要跟着回默认，否则「恢复默认」之后线还是花的
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) => (x.uid === uid ? { ...x, params: resolveParams(x.id), colors: undefined } : x))
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    // 颜色也要跟着回默认——applyIndicatorOp 里 colors 整体清掉，语义与分屏/浮窗一致
+    const s = get()
+    const r = applyIndicatorOp(kind === 'overlay' ? s.overlays : s.subPanes, { op: 'reset', uid }, kind)
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
-  /**
-   * 图例上的小眼睛：隐藏 / 重新显示。
-   *
-   * 只改 hidden 标记，不动参数和颜色 —— 隐藏再点回来还是原来那条线。
-   * 隐藏的实例仍留在列表里，所以图例上一直有个暗色的名字可以点回来。
-   */
+  /** 小眼睛只改 hidden 标记，不动参数 / 颜色；隐藏实例仍留在 list 里可点回来 */
   setIndicatorHidden: (kind, uid, hidden) => {
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) => {
-        if (x.uid !== uid) return x
-        if (hidden) return { ...x, hidden: true }
-        const next = { ...x }
-        delete next.hidden
-        return next
-      })
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const s = get()
+    const r = applyIndicatorOp(
+      kind === 'overlay' ? s.overlays : s.subPanes,
+      { op: 'hidden', uid, hidden },
+      kind
+    )
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 

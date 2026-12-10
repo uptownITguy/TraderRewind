@@ -20,6 +20,12 @@ export interface OrderIngressOptions {
   confirmDraft: () => OrderResult
   cancelDraft: () => void
   focusTradeByRef: (trade: unknown) => void
+  /** V25：浮窗备注草稿回写（真源仍是主窗；返回主窗分配的序号） */
+  changeNoteDraft: (note: string, tags: string[]) => OrderResult
+  /** V25：浮窗提交备注；withNote=false 与主窗空备注快成交同义 */
+  submitNote: (withNote: boolean, note: string, tags: string[]) => OrderResult
+  /** V25：只关备注框，不撕待确认单 */
+  closeNoteModal: () => void
 }
 
 export function useOrderIngress(opts: OrderIngressOptions): void {
@@ -77,6 +83,15 @@ export function useOrderIngress(opts: OrderIngressOptions): void {
             break
           case 'pendingCancel':
             o.cancelDraft()
+            break
+          case 'noteDraftChange':
+            result = o.changeNoteDraft(rawIntent.note, rawIntent.tags)
+            break
+          case 'noteSubmit':
+            result = o.submitNote(rawIntent.withNote, rawIntent.note, rawIntent.tags)
+            break
+          case 'closeNoteModal':
+            o.closeNoteModal()
             break
           default:
             result = { ok: false, error: `未知意图: ${(rawIntent as { type: string }).type}` }

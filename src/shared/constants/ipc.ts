@@ -44,8 +44,16 @@ export const IPC = {
   DB_COMPLETE_SESSION: 'db:completeSession',
   /** 重置回测集：清空该会话全部订单 + 游标回到起点 + 余额复位 */
   DB_RESET_SESSION: 'db:resetSession',
-  /** 日志页：已完成的回测集 + 交易统计 */
+  /**
+   * 「上一个」K 线：按成交时间回滚一小段回放。
+   * 删除区间内的平仓记录（含截图）与区间内开仓的持仓、恢复跨区间持仓，
+   * 与 resetSession 的全删区分开。判定在主窗 store，IPC 只做明确的执行。
+   */
+  DB_ROLLBACK_SESSION: 'db:rollbackSession',
+  /** 统计页：已完成的回测集 + 交易统计 */
   DB_LIST_COMPLETED_SESSIONS: 'db:listCompletedSessions',
+  /** 统计页「进行中回测」：未完成（completed_at 为空）的回测集，行结构与 listCompletedSessions 一致 */
+  DB_LIST_ACTIVE_SESSIONS: 'db:listActiveSessions',
   DB_TOUCH_SESSION: 'db:touchSession',
   DB_UPDATE_TRAINING_SETTINGS: 'db:updateTrainingSessionSettings',
   DB_SET_SESSION_SYMBOLS: 'db:setSessionSymbols',
@@ -171,6 +179,8 @@ export const IPC = {
   SYNC_STATE_PUSH: 'sync:statePush',
   /** 主进程 → 弹窗（send）：回放快照广播 */
   SYNC_STATE_BROADCAST: 'sync:stateBroadcast',
+  /** 弹窗 → 主进程（invoke）：挂载后主动拉取最近一帧快照（首帧唯一可靠路径） */
+  SYNC_STATE_GET: 'sync:stateGet',
 
   // ----- 多窗口：下单意图中继 -----
   /** 任意窗口 → 主进程（invoke，带回执）：提交下单意图 */
@@ -180,9 +190,66 @@ export const IPC = {
   /** 主窗口 → 主进程（send）：意图执行结果（带回执 id） */
   ORDER_INTENT_RESULT: 'order:intentResult',
 
+  // ----- 多窗口：回放指令中继（V25，复用下单意图的三段式拓扑） -----
+  /** 浮窗 → 主进程（invoke，带回执）：提交回放指令（播放/单步/跳窗/手数/清焦点） */
+  REPLAY_COMMAND_SUBMIT: 'replay:commandSubmit',
+  /** 主进程 → 主窗口（send）：请执行回放指令（带回执 id） */
+  REPLAY_COMMAND_EXECUTE: 'replay:commandExecute',
+  /** 主窗口 → 主进程（send）：回放指令执行结果（带回执 id） */
+  REPLAY_COMMAND_RESULT: 'replay:commandResult',
+
+  // ----- 多窗口：指标操作中继（复用下单意图的三段式） -----
+  /** 主窗口 → 主进程（invoke，带回执）：把指标增删改发给指定浮窗执行 */
+  INDICATOR_COMMAND: 'indicator:command',
+  /** 主进程 → 目标浮窗（send）：执行指标操作（id 用于回执） */
+  INDICATOR_COMMAND_EXEC: 'indicator:commandExec',
+  /** 目标浮窗 → 主进程（send）：指标操作执行结果（带回执 id） */
+  INDICATOR_COMMAND_RESULT: 'indicator:commandResult',
+
+  // ----- 多窗口：画线同步开关三段式（浮窗可切，主窗仍是唯一真源） -----
+  /** 浮窗 → 主进程（invoke，带回执）：请求切换同步，随请求携带本窗画线快照 */
+  SYNC_TOGGLE_REQUEST: 'sync:toggleRequest',
+  /** 主进程 → 主窗口（send）：请执行切换（id 用于回执） */
+  SYNC_TOGGLE_EXECUTE: 'sync:toggleExecute',
+  /** 主窗口 → 主进程（send）：切换结果（id 用于回执） */
+  SYNC_TOGGLE_RESULT: 'sync:toggleResult',
+
+  // ----- 多窗口：显示器变化通知（工具栏按比例重算） -----
+  /** 主进程 → 所有窗（send）：本窗所在显示器的尺寸/缩放变化（跨屏、改分辨率、插拔显示器） */
+  DISPLAY_METRICS_CHANGED: 'display:metricsChanged',
+  /** 任意窗 → 主进程（invoke，带回执）：主动拉取本窗所在显示器度量（首帧用） */
+  DISPLAY_METRICS_GET: 'display:metricsGet',
+
   // ----- 多窗口：弹窗格子状态回写 -----
   /** 弹窗 → 主进程（send）→ 主窗口：格子的周期/指标/画线等本地状态变化 */
   SYNC_PANE_STATE: 'sync:paneState',
+
+  // ----- 多窗口：画线增量同步（不进 150ms 高频快照） -----
+  /**
+   * 任意窗 → 主进程（invoke）：发布一条画线补丁（add/update/remove/clear）。
+   * 主进程转发给主窗口与其余弹窗，并维护 author 版本号用于回环去重。
+   */
+  DRAWINGS_PATCH: 'sync:drawingsPatch',
+  /** 主进程 → 各窗（send）：画线补丁广播 */
+  DRAWINGS_PATCH_BROADCAST: 'sync:drawingsPatchBroadcast',
+  /** 任意窗 → 主进程（invoke）：按版本号取画线全量（新窗口/版本落后时用） */
+  DRAWINGS_GET: 'sync:drawingsGet',
+
+  // ----- 多窗口：焦点窗上报（焦点即画线广播源） -----
+  /** 浮窗 → 主进程 → 主窗（send）：浮窗改了画线工具，主窗据此更新全局武装态 */
+  DRAWING_TOOL_REPORT: 'sync:drawingToolReport',
+  /** 任意窗 → 主进程（send）：上报本窗取得/失去焦点 */
+  FOCUS_PANE_REPORT: 'focus:paneReport',
+  /** 主进程 → 所有窗（send）：当前焦点窗 + 参与同步的窗口数 */
+  FOCUS_PANE_BROADCAST: 'focus:paneBroadcast',
+
+  // ----- 原生标题栏主题跟随 -----
+  /** 渲染进程 → 主进程（send）：主题切换后同步原生标题栏/弹窗底色 */
+  THEME_UPDATE: 'theme:update',
+
+  // ----- 图表主题广播（主窗写盘成功后立即发给浮窗）-----
+  /** 主进程 → 所有浮窗（send）：主窗写盘成功后的最新图表主题 */
+  CHART_THEME_BROADCAST: 'chartTheme:broadcast',
 
   // ----- 图表 -----
   CHART_CAPTURE_COPY: 'chart:capture-copy',
@@ -268,6 +335,10 @@ export const IPC = {
   CTRADER_CRED_EXCHANGE: 'ctrader:credExchange',
   /** 接收用户从浏览器复制回来的 token JSON */
   CTRADER_CRED_ACCEPT: 'ctrader:credAccept',
+
+  // ----- 临时诊断（定位后退 K 线无法回放，定位后移除）-----
+  /** 渲染层 → 主进程：把一条回退诊断日志追加到 userData/replay-retreat-diagnostic.log */
+  DIAG_REPLAY_LOG: 'diag:replayLog',
 
   // ----- 数据库: 存储 -----
   DB_PERSISTENCE_RELEASE: 'db:persistenceRead:release'

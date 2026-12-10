@@ -17,14 +17,19 @@ import type { Locale } from '@shared/types/locale'
 import { zh as trainingZh, en as trainingEn } from './modules/training'
 import { zh as reportZh, en as reportEn } from './modules/report'
 import { zh as chartZh, en as chartEn } from './modules/chart'
+import { zh as drawingPropsZh, en as drawingPropsEn } from './modules/drawing-properties'
+import { zh as drawingLabelsZh, en as drawingLabelsEn } from './modules/drawing-labels'
+import { zh as noteModalZh, en as noteModalEn } from './modules/note-modal'
+import { zh as shortcutsZh, en as shortcutsEn } from './modules/shortcuts'
 
 const baseZh = {
   // 侧边栏导航
   'nav.hub': '工作台',
   'nav.data': '数据源',
   'nav.training': '训练',
-  'nav.journal': '日志',
+  'nav.journal': '统计',
   'nav.settings': '设置',
+  'nav.more': '更多模块',
   'nav.collapse': '收起侧边栏',
   'nav.expand': '展开侧边栏',
 
@@ -38,7 +43,7 @@ const baseZh = {
   'hub.quick.downloadDesc': 'cTrader 历史行情数据',
   'hub.quick.training': '开始训练',
   'hub.quick.trainingDesc': 'K 线回放 + 模拟下单',
-  'hub.quick.journal': '交易日志',
+  'hub.quick.journal': '交易统计',
   'hub.quick.journalDesc': '复盘与笔记',
   'hub.stats.title': '我的统计',
   'hub.stats.cumulative': '所有回测集累计',
@@ -64,6 +69,8 @@ const baseZh = {
   'settings.tab.chartDesc': 'K 线配色、网格与十字光标',
   'settings.tab.indicator': '指标',
   'settings.tab.indicatorDesc': '主图叠加与副图指标',
+  'settings.tab.shortcut': '快捷键',
+  'settings.tab.shortcutDesc': '主图、副图格与浮窗逐键同义',
   'settings.tab.mcp': 'MCP',
   'settings.tab.mcpDesc': '让外部 AI 只读访问回测集、订单与多周期 K 线',
 
@@ -223,10 +230,17 @@ const baseZh = {
   'common.tradesCount': '{n} 笔',
   'common.refresh': '刷新',
 
-  // ── 日志（已完成回测） ─────────────────────────────
-  'journal.title': '已完成回测',
+  // ── 统计（已完成回测） ─────────────────────────────
+  'journal.title': '统计',
+  'journal.tabCompleted': '已完成回测',
+  'journal.tabActive': '进行中回测',
+  'journal.inProgress': '进行中',
+  'journal.currentlyOpen': '当前打开',
+  'journal.emptyActive.title': '还没有进行中的回测',
+  'journal.emptyActive.desc':
+    '在训练页开始一次回放，这个回测集就会出现在这里；平仓、后退都会实时更新统计。',
   'journal.hideList': '隐藏列表',
-  'journal.resizeList': '拖动调整已完成列表宽度',
+  'journal.resizeList': '拖动调整回测集列表宽度',
   'journal.showList': '显示回测集列表',
   'journal.empty.title': '还没有完成的回测集',
   'journal.empty.desc': '在训练里把回放走到该区间最后一根 K 线，这次回测即记为完成，并出现在这里。',
@@ -361,6 +375,11 @@ const baseZh = {
   'tagFilter.andHint': '选中的标签之间是「且」：一笔交易要带上所有选中的标签才显示',
   'tagFilter.multi': '多选 {n} · 同时命中',
   'tagFilter.none': '无标签',
+  'tagFilter.more': '还有 {n} 个标签，点击展开',
+  'tagFilter.moreShort': '+{n}',
+  'tagFilter.moreHint': '还有 {n} 个标签，点击查看',
+  'tagFilter.filterThis': '筛选「{tag}」',
+  'tagFilter.filterThisShort': '筛选',
 
   // ── 指标图例 / 参数面板 ────────────────────────────
   'ind.paramsHint': '点击设置参数 / 颜色',
@@ -436,8 +455,9 @@ const baseEn: Record<keyof typeof baseZh, string> = {
   'nav.hub': 'Dashboard',
   'nav.data': 'Data',
   'nav.training': 'Training',
-  'nav.journal': 'Journal',
+  'nav.journal': 'Statistics',
   'nav.settings': 'Settings',
+  'nav.more': 'More modules',
   'nav.collapse': 'Collapse sidebar',
   'nav.expand': 'Expand sidebar',
 
@@ -450,7 +470,7 @@ const baseEn: Record<keyof typeof baseZh, string> = {
   'hub.quick.downloadDesc': 'cTrader market history',
   'hub.quick.training': 'Start training',
   'hub.quick.trainingDesc': 'Candle replay + paper orders',
-  'hub.quick.journal': 'Trading journal',
+  'hub.quick.journal': 'Trading statistics',
   'hub.quick.journalDesc': 'Reviews and notes',
   'hub.stats.title': 'My stats',
   'hub.stats.cumulative': 'Across all sessions',
@@ -476,6 +496,8 @@ const baseEn: Record<keyof typeof baseZh, string> = {
   'settings.tab.chartDesc': 'Candle colours, grid and crosshair',
   'settings.tab.indicator': 'Indicators',
   'settings.tab.indicatorDesc': 'Overlays and sub-panes',
+  'settings.tab.shortcut': 'Shortcuts',
+  'settings.tab.shortcutDesc': 'Same keys across main, split panes and popups',
   'settings.tab.mcp': 'MCP',
   'settings.tab.mcpDesc': 'Let external AI read sessions, trades and multi-timeframe candles',
 
@@ -635,9 +657,16 @@ const baseEn: Record<keyof typeof baseZh, string> = {
   'common.tradesCount': '{n} trades',
   'common.refresh': 'Refresh',
 
-  'journal.title': 'Completed backtests',
+  'journal.title': 'Statistics',
+  'journal.tabCompleted': 'Completed backtests',
+  'journal.tabActive': 'In-progress backtests',
+  'journal.inProgress': 'In progress',
+  'journal.currentlyOpen': 'Currently open',
+  'journal.emptyActive.title': 'No in-progress backtests yet',
+  'journal.emptyActive.desc':
+    'Start a replay in Training and it shows up here; the stats update live as trades close or roll back.',
   'journal.hideList': 'Hide list',
-  'journal.resizeList': 'Drag to resize the completed list',
+  'journal.resizeList': 'Drag to resize the session list',
   'journal.showList': 'Show session list',
   'journal.empty.title': 'No completed backtests yet',
   'journal.empty.desc':
@@ -772,6 +801,11 @@ const baseEn: Record<keyof typeof baseZh, string> = {
   'tagFilter.andHint': 'Selected tags are AND-ed: a trade shows only if it carries all of them',
   'tagFilter.multi': '{n} selected · all must match',
   'tagFilter.none': 'No tags',
+  'tagFilter.more': '{n} more tags — click to expand',
+  'tagFilter.moreShort': '+{n}',
+  'tagFilter.moreHint': '{n} more tags — click to view',
+  'tagFilter.filterThis': 'Filter "{tag}"',
+  'tagFilter.filterThisShort': 'Filter',
 
   'ind.paramsHint': 'Click to edit parameters and colours',
   'ind.removeHint': 'Remove this indicator',
@@ -846,19 +880,31 @@ export type MessageKey =
   | keyof typeof trainingZh
   | keyof typeof reportZh
   | keyof typeof chartZh
+  | keyof typeof drawingPropsZh
+  | keyof typeof drawingLabelsZh
+  | keyof typeof noteModalZh
+  | keyof typeof shortcutsZh
 
 const zh = {
   ...baseZh,
   ...trainingZh,
   ...reportZh,
-  ...chartZh
+  ...chartZh,
+  ...drawingPropsZh,
+  ...drawingLabelsZh,
+  ...noteModalZh,
+  ...shortcutsZh
 } as Record<MessageKey, string>
 
 const en = {
   ...baseEn,
   ...trainingEn,
   ...reportEn,
-  ...chartEn
+  ...chartEn,
+  ...drawingPropsEn,
+  ...drawingLabelsEn,
+  ...noteModalEn,
+  ...shortcutsEn
 } as Record<MessageKey, string>
 
 export const messages: Record<Locale, Record<MessageKey, string>> = { zh, en }

@@ -22,17 +22,25 @@ import {
   Copy,
   Check,
   Power,
-  Camera
+  Camera,
+  Keyboard
 } from 'lucide-react'
 import clsx from 'clsx'
+import { ShortcutHints } from '../common/ShortcutHints'
 import { formatBytes } from '../../utils/format'
+import { tagChipClass, sortTagsByText, useTagColors } from '../../utils/tag-color'
 import { useT, useLocaleStore, translateLabel, type MessageKey } from '../../i18n'
 import { useChartThemeStore } from '../../stores/chart-theme-store'
 import { useTimezoneStore } from '../../stores/timezone-store'
 import { useTrainingStore } from '../../stores/training-store'
 import { updatePercent, useUpdateStore } from '../../stores/update-store'
 import { indicatorTitle } from '@shared/utils/indicators'
-import { MAX_TAG_LIBRARY, MAX_TRADE_TAG_LEN } from '@shared/types/trade-tags'
+import {
+  MAX_TAG_LIBRARY,
+  MAX_TRADE_TAG_LEN,
+  normalizeTagInput,
+  stripEmoji
+} from '@shared/types/trade-tags'
 import {
   AUTO_SHOT_TIMEFRAMES,
   MAX_AUTO_SHOT_TIMEFRAMES
@@ -60,7 +68,7 @@ import {
 } from '@shared/types/chart-theme'
 
 /** 设置页的分栏：配置项太多，按类型切成 Tab */
-type TabId = 'general' | 'trading' | 'chart' | 'indicator' | 'mcp'
+type TabId = 'general' | 'trading' | 'chart' | 'indicator' | 'shortcut' | 'mcp'
 
 const TAB_STORE_KEY = 'rw.settings.tab'
 
@@ -78,6 +86,12 @@ const TABS: {
     labelKey: 'settings.tab.indicator',
     descKey: 'settings.tab.indicatorDesc',
     icon: Activity
+  },
+  {
+    id: 'shortcut',
+    labelKey: 'settings.tab.shortcut',
+    descKey: 'settings.tab.shortcutDesc',
+    icon: Keyboard
   },
   { id: 'mcp', labelKey: 'settings.tab.mcp', descKey: 'settings.tab.mcpDesc', icon: Cable }
 ]
@@ -136,6 +150,7 @@ export function SettingsPanel(): React.JSX.Element {
     }
   }, [tab])
 
+  useTagColors() // 跨窗首次分配新标签时刷新底色
   const timezone = useTimezoneStore((s) => s.timezone)
   const setTimezone = useTimezoneStore((s) => s.setTimezone)
   const [now, setNow] = useState(() => Date.now())
@@ -207,7 +222,7 @@ export function SettingsPanel(): React.JSX.Element {
   }, [tagInputOpen])
 
   const commitTag = (): void => {
-    const value = tagDraft.trim().slice(0, MAX_TRADE_TAG_LEN)
+    const value = normalizeTagInput(tagDraft)
     setTagDraft('')
     setTagInputOpen(false)
     if (!value || tagLibrary.includes(value) || tagLibrary.length >= MAX_TAG_LIBRARY) return
@@ -471,6 +486,7 @@ export function SettingsPanel(): React.JSX.Element {
                 {t('settings.indicator.overlay')}
               </span>
               <span
+                title={overlayNames}
                 className={clsx(
                   'truncate text-right text-[12px]',
                   noIndicator ? 'text-[var(--text-faint)]' : 'text-[var(--text-primary)]'
@@ -484,6 +500,7 @@ export function SettingsPanel(): React.JSX.Element {
                 {t('settings.indicator.subPane')}
               </span>
               <span
+                title={subPaneNames}
                 className={clsx(
                   'truncate text-right text-[12px]',
                   indicatorPrefs.subPanes.length > 0
@@ -523,12 +540,16 @@ export function SettingsPanel(): React.JSX.Element {
             <div className="flex flex-wrap items-center gap-1.5">
               <Tag size={11} className="shrink-0 text-[var(--text-faint)]" />
 
-              {tagLibrary.map((tag) => (
+              {sortTagsByText(tagLibrary).map((tag) => (
                 <span
                   key={tag}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[11px] leading-none text-[var(--text-secondary)]"
+                  title={tag}
+                  className={clsx(
+                    'inline-flex items-center gap-1 rounded border px-1.5 py-[2px] text-[11px] leading-none',
+                    tagChipClass(tag)
+                  )}
                 >
-                  {tag}
+                  <span className="min-w-0 break-all">{tag}</span>
                   <button
                     onClick={() => setTagLibrary(tagLibrary.filter((x) => x !== tag))}
                     title={t('settings.tags.remove')}
@@ -544,7 +565,8 @@ export function SettingsPanel(): React.JSX.Element {
                   ref={tagInputRef}
                   value={tagDraft}
                   maxLength={MAX_TRADE_TAG_LEN}
-                  onChange={(e) => setTagDraft(e.target.value)}
+                  onChange={(e) => setTagDraft(stripEmoji(e.target.value))}
+                  onCompositionEnd={(e) => setTagDraft(stripEmoji(e.currentTarget.value))}
                   onBlur={commitTag}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
@@ -877,6 +899,11 @@ export function SettingsPanel(): React.JSX.Element {
               full
             />
           </div>
+        </section>
+
+        {/* ── 快捷键（唯一键位表） ───────────────────── */}
+        <section className={clsx('mb-6', tab !== 'shortcut' && 'hidden')}>
+          <ShortcutHints />
         </section>
 
         {/* ── MCP（AI 接入） ─────────────────────── */}
