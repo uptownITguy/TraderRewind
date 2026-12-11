@@ -6,7 +6,7 @@
 //   弹窗 = 纯客户端：渲染靠快照广播，下单靠意图中继，格子状态回写主窗口。
 // ============================================================
 
-import { ipcMain, type WebContents } from 'electron'
+import { ipcMain, BrowserWindow, type WebContents } from 'electron'
 import { IPC } from '@shared/constants/ipc'
 import type {
   OrderIntent,
@@ -153,6 +153,18 @@ export function registerPopupHandlers(
     manager.setFocus(paneId)
   })
 
+  /**
+   * bug15③：十字线时刻+周期宽度上报 → 广播给除发起窗外的所有窗。
+   * 同窗格子不走这条（渲染进程内 pub-sub 直连）；rAF 节流在发起端，这里只转发。
+   */
+  ipcMain.on(IPC.CROSSHAIR_TIME_REPORT, (e, time: number | null, source: string, span: number) => {
+    if (typeof source !== 'string' || typeof span !== 'number') return
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed() || win.webContents === e.sender) continue
+      win.webContents.send(IPC.CROSSHAIR_TIME_BROADCAST, time, source, span)
+    }
+  })
+
   // ----- 弹窗格子状态回写（fire-and-forget，丢一帧不致命） -----
   ipcMain.on(IPC.SYNC_PANE_STATE, (e, paneId: string, state: unknown) => {
     if (isMainSender(e.sender)) return
@@ -165,6 +177,13 @@ export function registerPopupHandlers(
     const value = typeof tool === 'string' ? tool : null
     const main = getMainWindow()
     if (main && !main.isDestroyed()) main.webContents.send(IPC.DRAWING_TOOL_REPORT, value)
+  })
+
+  // ----- bug16：锁定绘图上报（浮窗 → 主窗，真源在主窗 store，经快照回显） -----
+  ipcMain.on(IPC.LOCK_DRAWINGS_REPORT, (e, on: unknown) => {
+    if (isMainSender(e.sender)) return
+    const main = getMainWindow()
+    if (main && !main.isDestroyed()) main.webContents.send(IPC.LOCK_DRAWINGS_REPORT, !!on)
   })
 
   // ----- 下单意图中继 -----

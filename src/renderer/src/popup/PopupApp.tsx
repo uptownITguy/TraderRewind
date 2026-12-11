@@ -46,6 +46,7 @@ import {
   type DrawingOwners
 } from '@shared/utils/drawing-scope'
 import type { DrawingKind } from 'lightweight-charts-drawing'
+import type { ToolKind } from '../components/chart/drawing-toolbar-groups'
 import type { SavedDrawing } from '../stores/training-store'
 import { useTimezoneStore } from '../stores/timezone-store'
 import { useLocaleStore, useT } from '../i18n'
@@ -87,7 +88,9 @@ export function PopupApp(): React.JSX.Element {
   const [drawings, setDrawings] = useState<SavedDrawing[]>([])
   const [drawingsVersion, setDrawingsVersion] = useState(0)
   const [drawingSync, setDrawingSync] = useState(false)
-  const [tool, setTool] = useState<DrawingKind | null>(null)
+  const [tool, setTool] = useState<ToolKind>('crosshair')
+  // bug16：锁定绘图（快照下发；浮窗点击经 IPC 上报主窗，真源在主窗 store）
+  const [locked, setLocked] = useState(false)
   // 焦点窗高亮 + 参与同步的窗口数（来自主进程广播）
   const [isFocusedPane, setIsFocusedPane] = useState(false)
   const [syncWindowCount, setSyncWindowCount] = useState(1)
@@ -111,10 +114,10 @@ export function PopupApp(): React.JSX.Element {
   /** 上一帧的同步开关：false→true 时无论版本是否变化都要拉一次共享池 */
   const prevSyncRef = useRef(false)
   /** 工具武装态：主窗快照是权威，浮窗点工具时先乐观更新并上报 */
-  const toolRef = useRef<DrawingKind | null>(tool)
+  const toolRef = useRef<ToolKind>(tool)
   toolRef.current = tool
   /** 已上报但还没在主窗快照里回显的工具，回显前不被旧快照覆盖 */
-  const toolIntentRef = useRef<{ value: DrawingKind | null; at: number } | null>(null)
+  const toolIntentRef = useRef<{ value: ToolKind; at: number } | null>(null)
 
   /** V25：浮窗本地归位序号（不读主窗快照，Space 只动本窗） */
   const [popupRecenterSeq, setPopupRecenterSeq] = useState(0)
@@ -135,7 +138,7 @@ export function PopupApp(): React.JSX.Element {
   const lastCPressRef = useRef(0)
 
   /** 浮窗点工具 / 落笔结束：本地先更新，同时上报主窗，由快照同步到其它窗 */
-  const setToolGlobal = useCallback((next: DrawingKind | null): void => {
+  const setToolGlobal = useCallback((next: ToolKind): void => {
     toolRef.current = next
     setTool(next)
     toolIntentRef.current = { value: next, at: performance.now() }
@@ -147,6 +150,15 @@ export function PopupApp(): React.JSX.Element {
    * 版本一推进就退订重订，重订之间的补丁会丢。
    */
   const drawingsVersionRef = useRef(0)
+
+  /** bug16：浮窗点锁定按钮——本地乐观切换 + 上报主窗（快照回显对齐） */
+  const toggleDrawingsLock = useCallback((): void => {
+    const next = !locked
+    setLocked(next)
+    window.api.reportDrawingsLocked(next)
+    if (next) setToolGlobal('crosshair')
+  }, [locked, setToolGlobal])
+
 
   // 主题/时区/语言：与主窗口同一套（设置经 IPC 读，会话时区随快照）
   useEffect(() => {
@@ -240,7 +252,9 @@ export function PopupApp(): React.JSX.Element {
       prevSyncRef.current = !!s.drawingSync
       setDrawingSync(!!s.drawingSync)
       // 画线工具：主窗快照是权威；自己刚上报还没回显的那一笔先不覆盖
-      const snapTool = (s.drawingTool ?? null) as DrawingKind | null
+      const snapTool = (s.drawingTool ?? null) as ToolKind | null
+      // bug16：锁定绘图快照回显（真源在主窗 store）
+      setLocked(!!s.drawingsLocked)
       const pending = toolIntentRef.current
       // 主窗没响应（例如正在关闭）时也不能一直挡着后续快照
       if (pending && performance.now() - pending.at > 1000) toolIntentRef.current = null
@@ -768,6 +782,8 @@ export function PopupApp(): React.JSX.Element {
         drawingSync={drawingSync}
         onToggleSync={requestSyncToggle}
         syncWindowCount={syncWindowCount}
+        drawingsLocked={locked}
+        onLockToggle={toggleDrawingsLock}
       />
       </div>
       <div className="min-w-0 flex-1">
@@ -811,6 +827,9 @@ export function PopupApp(): React.JSX.Element {
           }
         }}
         activeTool={tool}
+        // bug15③验：浮窗同样以十字线模式参与跨图联动
+        crosshairMode={tool === 'crosshair'}
+        drawingsLocked={locked}
         onToolChange={setToolGlobal}
         onIndicatorParams={onIndicatorParams}
         onIndicatorColor={onIndicatorColor}

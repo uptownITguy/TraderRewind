@@ -398,6 +398,9 @@ interface TrainingState {
    * 此开关只控制「新画的线是否进共享池」，不回溯改变已有线归属。
    */
   drawingSync: boolean
+  /** bug16：锁定绘图（库 view-only）：所有图表所有绘图不可选中/拖拽/编辑，也不可画新线 */
+  drawingsLocked: boolean
+  setDrawingsLocked: (on: boolean) => void
   /** 画线版本号：每次共享池变化 +1，供弹窗判断是否需要拉全量/防回环 */
   drawingsVersion: number
   /** 主图叠加指标（实例列表，同一指标可以有多个实例） */
@@ -1004,6 +1007,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   drawings: [],
   drawingMeta: new Map(),
   drawingSync: false,
+  drawingsLocked: false,
   drawingsVersion: 0,
   overlays: [],
   subPanes: [],
@@ -1477,37 +1481,41 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     /**
      * 区间内逐笔判止损 / 止盈。
      *
-     * 用 `(from, to]` 这段 1 分钟原始 K 线的最高 / 最低，而不是只看 `bars[next]` 整根：
-     * 一步跨一根时两者完全等价；一步只走几分钟时，就不会漏掉这几分钟里的插针，
-     * 也不会因为「拿整根去判」而提前把后面的行情算进来。
-     *
-     * 同一段里可能有多笔同时被扫掉（对冲时更是常见 —— 一根大阳线会让多头止盈、
-     * 空头止损一起触发），各笔独立结算。单段行情无法还原盘中路径，采用保守规则：
-     * 每笔都先判止损。止损落在成本价的盈利侧时按「移动止盈」记（trail）。
+     * bug15②验三（根因修复）：旧口径「整段 (from,to] 判一次 + fillTime=本步新桶起点」，
+     * 大步/跨桶触发时 exitTime 会落到价格尚未触及的桶里 → 三角悬空在蜡烛外（diag trade-tri
+     * 实锤：SL=2663.737 配了 [2657.77, 2658.92] 桶）。现改为 (from, to] **逐根扫描**：
+     * 首次满足触发条件的那根 M1 就是成交根，fillTime = 该根起点——挂单价必在触发根
+     * 所在聚合桶的范围内（三角必然压在 K 线上），成交时间也精确到分钟。
+     * 触发结果与旧整段判断等价（整段满足 ⇔ 逐根累计首次满足）；同根内的路径歧义
+     * 仍按保守规则：每根都先判止损，止损落在成本价的盈利侧时按「移动止盈」记（trail）。
      */
     const range = rangeBetween(rawBars, from, to)
     if (range) {
-      /**
-       * 成交时间：只是一根内部往前推了几分钟，就按这一分钟记；
-       * 一步跨进了新的一根，就按那根的起点记（跟以前逐根推进的口径一致）。
-       */
-      const fillTime = next === cursor ? to : bar.time
-      for (const pos of [...get().positions]) {
-        const stopIsProfit =
-          pos.sl != null &&
-          (pos.side === 'buy' ? pos.sl > pos.entryPrice : pos.sl < pos.entryPrice)
-        const slReason: CloseReason = stopIsProfit ? 'trail' : 'sl'
-        if (pos.side === 'buy') {
-          if (pos.sl != null && range.low <= pos.sl) {
-            get().closePosition(pos.id, slReason, pos.sl, fillTime)
-          } else if (pos.tp != null && range.high >= pos.tp) {
-            get().closePosition(pos.id, 'tp', pos.tp, fillTime)
+      let i = indexAtTime(rawBars, from)
+      if (rawBars[i] && rawBars[i].time <= from) i += 1
+      let accHigh = -Infinity
+      let accLow = Infinity
+      const open = [...get().positions]
+      for (; i < rawBars.length && rawBars[i].time <= to && open.length > 0; i++) {
+        const b = rawBars[i]
+        if (b.high > accHigh) accHigh = b.high
+        if (b.low < accLow) accLow = b.low
+        for (const pos of [...open]) {
+          const stopIsProfit =
+            pos.sl != null &&
+            (pos.side === 'buy' ? pos.sl > pos.entryPrice : pos.sl < pos.entryPrice)
+          const slReason: CloseReason = stopIsProfit ? 'trail' : 'sl'
+          let hit: { reason: CloseReason; price: number } | null = null
+          if (pos.side === 'buy') {
+            if (pos.sl != null && accLow <= pos.sl) hit = { reason: slReason, price: pos.sl }
+            else if (pos.tp != null && accHigh >= pos.tp) hit = { reason: 'tp', price: pos.tp }
+          } else {
+            if (pos.sl != null && accHigh >= pos.sl) hit = { reason: slReason, price: pos.sl }
+            else if (pos.tp != null && accLow <= pos.tp) hit = { reason: 'tp', price: pos.tp }
           }
-        } else {
-          if (pos.sl != null && range.high >= pos.sl) {
-            get().closePosition(pos.id, slReason, pos.sl, fillTime)
-          } else if (pos.tp != null && range.low <= pos.tp) {
-            get().closePosition(pos.id, 'tp', pos.tp, fillTime)
+          if (hit) {
+            get().closePosition(pos.id, hit.reason, hit.price, b.time)
+            open.splice(open.indexOf(pos), 1)
           }
         }
       }
@@ -1768,6 +1776,11 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   setDrawingSync: (on) => {
     // 关闭同步：以当前共享池快照作为各窗独立副本的起点（C4），由 UI 层负责复制到副窗
     set({ drawingSync: on })
+  },
+
+  /** bug16：锁定绘图——真源在本窗 store，浮窗经 IPC 上报切换后由快照回显对齐 */
+  setDrawingsLocked: (on) => {
+    set({ drawingsLocked: on })
   },
 
   applyRemoteDrawings: (drawings, version) => {

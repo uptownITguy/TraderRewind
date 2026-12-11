@@ -48,6 +48,16 @@ import {
   PRICE_AXIS_STUB_PX,
   computeTimeAxisResetSpan
 } from './chart-axis-reset'
+import {
+  publishCrosshair,
+  subscribeCrosshair,
+  drawCrosshairBand,
+  accentColorOf,
+  nextCrosshairSource
+} from './chart-crosshair'
+import type { ToolKind } from './drawing-toolbar-groups'
+import { timeframeSeconds } from '@shared/utils/timeframe'
+import type { MouseEventParams } from 'lightweight-charts'
 import { AutoScaleButton } from './AutoScaleButton'
 import { useDrawingProperties } from './drawing-properties/useDrawingProperties'
 import { normalizeInterval } from './drawing-properties/visibility-meta'
@@ -147,9 +157,11 @@ interface ReplayChartProps {
   drawings: SavedDrawing[]
   onDrawingsChange: (next: SavedDrawing[]) => void
   /** 当前武装的画线工具（null = 光标）；工具全集见 DrawingToolbar */
-  activeTool: DrawingKind | null
+  activeTool: ToolKind
+  /** bug16：锁定绘图（库 view-only） */
+  drawingsLocked?: boolean
   /** 画线完成或取消后通知父级退出画线模式 */
-  onToolChange?: (tool: DrawingKind | null) => void
+  onToolChange?: (tool: ToolKind) => void
   /** 图表中央水印文字（标的 · 周期） */
   watermark?: string
   /** 当前显示周期（切周期时用来保留缩放比例，避免视野跳到默认位置） */
@@ -528,42 +540,36 @@ const WEEKDAY_KEYS = [
 ] as const
 
 /**
- * 订单时间 MM-DD HH:MM（默认 UTC+8，跟成交列表一致）；withDate=false 只留 HH:MM。
- *
- * `withWeekday` 打开时在日期后面缀上星期 —— 十字线横着拉的时候，
- * 「今天周几」比「几号」更影响对行情的判断（周末 / 周一跳空）。
+ * bug15③：十字线时间标签 —— TradingView 式「周一 2026-08-31 19:15」（验收拍板去逗号）。
  */
-function fmtClock(ts: number, withDate = true, t?: Translator, withWeekday = false): string {
+function fmtCrosshairTime(ts: number, t?: Translator): string {
   const parts = tzPartsFromSec(ts, currentTimezone())
   const p = (n: number): string => String(n).padStart(2, '0')
-  const hm = `${p(parts.hour)}:${p(parts.minute)}`
-  if (!withDate) return hm
-  const wd =
-    withWeekday && t ? ` ${t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')}` : ''
-  return `${p(parts.month)}-${p(parts.day)}${wd} ${hm}`
+  const wd = t ? `${t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')} ` : ''
+  return `${wd}${p(parts.year)}-${p(parts.month)}-${p(parts.day)} ${p(parts.hour)}:${p(parts.minute)}`
 }
 
 /**
  * 坐标轴刻度：按设置里的时区渲染（lightweight-charts 默认走 UTC，会跟成交列表差 8 小时）。
  *
- * `withWeekday` 打开时，日期刻度后面缀上星期（「2日 周一」）；
- * 日内周期下只有「日界刻度」（00:00 那个）带星期 —— 每小时都挂一个「周一」会把轴挤满。
+ * bug15③验二：日界刻度只留年月日（用户拍板），时刻刻度 HH:mm；`wd`/`withWeekday`
+ * 仅保留参数兼容（十字线标签用 fmtCrosshairTime，星期在那里输出）。
  */
 function fmtTickMark(ts: number, type: TickMarkType, t: Translator, withWeekday: boolean): string {
   const parts = tzPartsFromSec(ts, currentTimezone())
   const p = (n: number): string => String(n).padStart(2, '0')
-  const wd = withWeekday ? ` ${t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')}` : ''
+  void withWeekday
   switch (type) {
     case TickMarkType.Year:
       return String(parts.year)
     case TickMarkType.Month:
       return t('chart.axisMonth', { m: parts.month })
     case TickMarkType.DayOfMonth:
-      return `${t('chart.axisDay', { d: parts.day })}${wd}`
+      // bug15③验二：日界刻度只留年月日（用户拍板去星期）
+      return `${parts.year}-${p(parts.month)}-${p(parts.day)}`
     case TickMarkType.Time: {
-      const hm = `${p(parts.hour)}:${p(parts.minute)}`
-      // 日内图上 00:00 就是换日那根，标出星期用户才知道跳到哪一天了
-      return parts.hour === 0 && parts.minute === 0 ? `${hm}${wd}` : hm
+      // 时刻刻度只显示 HH:mm，星期/日期由日界刻度承担（TradingView 式）
+      return `${p(parts.hour)}:${p(parts.minute)}`
     }
     case TickMarkType.TimeWithSeconds:
       return `${p(parts.hour)}:${p(parts.minute)}:${p(parts.second)}`
@@ -633,6 +639,7 @@ export function ReplayChart({
   drawings,
   onDrawingsChange,
   activeTool,
+  drawingsLocked = false,
   onToolChange,
   watermark,
   timeframe,
@@ -839,7 +846,11 @@ export function ReplayChart({
   // 画线状态：渲染与交互全部交给画线桥（lightweight-charts-drawing），
   // 这里只保留宿主侧的最小状态（工具选择、文字编辑、右键小菜单）
   const drawingsRef = useRef<SavedDrawing[]>(drawings)
-  const toolRef = useRef<DrawingKind | null>(activeTool)
+  const toolRef = useRef<ToolKind>(activeTool)
+  /** bug15③：跨图十字线联动 —— 其他窗的悬停时刻+周期宽度（null = 无高亮）与本窗实例 id */
+  const crosshairRemoteRef = useRef<{ time: number; source: string; span: number } | null>(null)
+  const crosshairIdRef = useRef(nextCrosshairSource())
+  const crosshairRafRef = useRef(0)
   const bridgeRef = useRef<DrawingBridge | null>(null)
   // 建桥 effect 不依赖 locale（加依赖会重建整张图）；用 ref 让闭包读到当前语言
   const localeRef = useRef(locale)
@@ -991,14 +1002,39 @@ export function ReplayChart({
     redrawRef.current()
   }, [revealTime])
 
-  // 工具武装状态 → 画线桥
+  // 工具武装状态 → 画线桥（十字线不是画线工具，bridge 按 null 处理；bug15③）
   useEffect(() => {
     toolRef.current = activeTool
     const el = containerRef.current
     if (el) el.style.cursor = activeTool ? 'crosshair' : ''
-    bridgeRef.current?.setTool(activeTool)
+    bridgeRef.current?.setTool(activeTool === 'crosshair' ? null : (activeTool as DrawingKind | null))
+    // 离开十字线模式：清掉本窗在其他图上的联动高亮
+    if (activeTool !== 'crosshair') {
+      crosshairRemoteRef.current = null
+      publishCrosshair(null, crosshairIdRef.current, 0)
+    }
     redrawRef.current()
   }, [activeTool])
+
+  // bug16：锁定绘图 → 库 view-only（不可选中/拖拽/编辑，也不可画新线）
+  useEffect(() => {
+    bridgeRef.current?.setLocked(!!drawingsLocked)
+  }, [drawingsLocked])
+
+  // bug15③：跨图十字线联动 —— 接收其他窗的悬停时刻并重画高亮带
+  useEffect(() => {
+    const off = subscribeCrosshair((time, source, span) => {
+      if (source === crosshairIdRef.current) return
+      crosshairRemoteRef.current = time == null ? null : { time, source, span }
+      redrawRef.current()
+    })
+    return () => {
+      off()
+      // bug15③验：主图卸载（切布局/关浮窗）时清掉其他窗的本窗高亮，不留残影
+      publishCrosshair(null, crosshairIdRef.current, 0)
+      crosshairRemoteRef.current = null
+    }
+  }, [])
 
   // 界面语言 → 画线库运行时标签（尺子统计框等），切语言即时重绘，不重建图表
   useEffect(() => {
@@ -1381,7 +1417,25 @@ export function ReplayChart({
      * 不再经 canvas 这层。这里只画交易 overlay。
      */
 
-    drawTrades(ctx, tradesRef.current, tradeMap, view, focusedRef.current?.id ?? null, null)
+    // bug15③：其他窗十字线联动 —— 在对应时间段上画半透明高亮竖带
+    const remoteCross = crosshairRemoteRef.current
+    if (remoteCross) {
+      drawCrosshairBand(
+        ctx,
+        barsRef.current,
+        remoteCross.time,
+        remoteCross.span,
+        chart,
+        m.paneTop,
+        m.paneBottom - m.paneTop,
+        accentColorOf(containerRef.current)
+      )
+    }
+
+    drawTrades(ctx, tradesRef.current, tradeMap, view, focusedRef.current?.id ?? null, null, {
+      // bug16：三角描边跟随主题文字色（浅色深灰 / 深色亮灰）
+      stroke: useChartThemeStore.getState().theme?.textColor || '#8b8b8b'
+    })
 
     ctx.restore()
 
@@ -1476,9 +1530,8 @@ export function ReplayChart({
       },
       localization: {
         locale: 'zh-CN',
-        // 十字线标签同样按本地时间，跟成交列表对齐
-        timeFormatter: (time: Time): string =>
-          fmtClock(Number(time), true, t, t0.axisWeekday)
+        // bug15③：十字线时间标签 TradingView 式「周一, 2026-08-31 19:15」（按本地/设置时区）
+        timeFormatter: (time: Time): string => fmtCrosshairTime(Number(time), t)
       }
     })
 
@@ -1560,7 +1613,7 @@ export function ReplayChart({
     // 把宿主已有的画线（含旧格式，迁移在桥内做）灌进新引擎，并恢复工具状态
     bridgeRef.current.syncFromHost(drawingsRef.current)
     bridgeRef.current.setInterval(normalizeInterval(timeframe ?? ''))
-    bridgeRef.current.setTool(toolRef.current)
+    bridgeRef.current.setTool(toolRef.current === 'crosshair' ? null : (toolRef.current as DrawingKind | null))
 
     if (import.meta.env.DEV) {
       ;(window as any).__rw_chart = { chart, series }
@@ -1670,6 +1723,19 @@ export function ReplayChart({
     chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeByUser)
     chart.subscribeCrosshairMove(onCrosshair)
 
+    // bug15③：十字线模式下把「悬停时刻 + 本窗周期宽度」广播给其他图（rAF 节流）。
+    // 周期宽度让接收方圈出整段对应 K 线：大周期悬停 → 小周期标出整段，反之单根。
+    const onCrosshairSync = (param: MouseEventParams): void => {
+      if (toolRef.current !== 'crosshair') return
+      if (crosshairRafRef.current) return
+      crosshairRafRef.current = requestAnimationFrame(() => {
+        crosshairRafRef.current = 0
+        const t = param.time != null ? Number(param.time) : null
+        publishCrosshair(t, crosshairIdRef.current, timeframeSeconds(timeframe ?? 'M1'))
+      })
+    }
+    chart.subscribeCrosshairMove(onCrosshairSync)
+
     /**
      * 双击底部时间轴 → 复位到当前 K 线（回放游标所在的 lastIndex），横向
      * 大小一起复位：每根回到默认 6px、可见根数随窗宽自适应（bug14①）。
@@ -1741,6 +1807,8 @@ export function ReplayChart({
       window.removeEventListener('blur', markUp)
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeByUser)
       chart.unsubscribeCrosshairMove(onCrosshair)
+      chart.unsubscribeCrosshairMove(onCrosshairSync)
+      if (crosshairRafRef.current) cancelAnimationFrame(crosshairRafRef.current)
       el.removeEventListener('dblclick', onTimeAxisDblClick)
       chart.remove()
       chartRef.current = null
@@ -1789,8 +1857,8 @@ export function ReplayChart({
       },
       localization: {
         locale: 'zh-CN',
-        timeFormatter: (time: Time): string =>
-          fmtClock(Number(time), true, t, theme.axisWeekday)
+        // bug15③：与建图时保持一致——十字线标签 TradingView 式「周一, 2026-08-31 19:15」
+        timeFormatter: (time: Time): string => fmtCrosshairTime(Number(time), t)
       },
       grid: {
         vertLines: { color: theme.gridColor, visible: theme.gridVisible },

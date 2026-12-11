@@ -97,12 +97,23 @@ export const THEME_PRESETS: { id: string; label: string; patch: Partial<ChartThe
   {
     id: 'light',
     label: '浅色背景',
-    patch: { background: '#ffffff', textColor: '#334155', gridColor: 'rgba(0,0,0,0.06)' }
+    // bug15②验：切主题时十字线默认色跟随（浅色背景用深色虚线，否则看不见）
+    patch: {
+      background: '#ffffff',
+      textColor: '#334155',
+      gridColor: 'rgba(0,0,0,0.06)',
+      crosshairColor: 'rgba(42,42,42,0.35)'
+    }
   },
   {
     id: 'dark',
     label: '深色背景',
-    patch: { background: '#0b0b0b', textColor: '#8b8b8b', gridColor: 'rgba(255,255,255,0.05)' }
+    patch: {
+      background: '#0b0b0b',
+      textColor: '#8b8b8b',
+      gridColor: 'rgba(255,255,255,0.05)',
+      crosshairColor: 'rgba(255,255,255,0.25)'
+    }
   }
 ]
 
@@ -120,6 +131,23 @@ const RGBA_RE = /^rgba?\([\d\s.,%]+\)$/i
 /** 颜色是否合法（#hex 或 rgb(a)） */
 export function isValidColor(v: unknown): v is string {
   return typeof v === 'string' && (HEX_RE.test(v) || RGBA_RE.test(v))
+}
+
+/** 背景亮度 > 0.5 视为浅色背景（bug15③验二：十字线默认色跟随主题用） */
+function isLightBackground(bg: string): boolean {
+  const hex = /#([0-9a-f]{6})$/i.exec(bg) ?? /#([0-9a-f]{3})$/i.exec(bg)
+  if (hex) {
+    const h = hex[1].length === 3 ? hex[1].split('').map((c) => c + c).join('') : hex[1]
+    const r = parseInt(h.slice(0, 2), 16)
+    const g = parseInt(h.slice(2, 4), 16)
+    const b = parseInt(h.slice(4, 6), 16)
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.5
+  }
+  const rgb = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/.exec(bg)
+  if (rgb) {
+    return (0.299 * Number(rgb[1]) + 0.587 * Number(rgb[2]) + 0.114 * Number(rgb[3])) / 255 > 0.5
+  }
+  return false
 }
 
 /** 合并并校验主题，非法字段回退默认值 */
@@ -156,6 +184,15 @@ export function normalizeTheme(input: unknown): ChartTheme {
     raw.crosshairStyle <= 4
   ) {
     out.crosshairStyle = raw.crosshairStyle as CrosshairStyle
+  }
+  // bug15③验二：出厂默认/历史存档的白系十字线在浅色背景下看不见——按背景亮度
+  // 自动换深色；用户显式选择的中性/深色不受影响。深浅预设切换也会带正确默认值。
+  const whiteLike =
+    out.crosshairColor === DEFAULT_CHART_THEME.crosshairColor ||
+    /^#ffffff$/i.test(out.crosshairColor) ||
+    /^rgba\(\s*255,\s*255,\s*255/.test(out.crosshairColor)
+  if (whiteLike && isLightBackground(out.background)) {
+    out.crosshairColor = 'rgba(42,42,42,0.4)'
   }
   return out
 }

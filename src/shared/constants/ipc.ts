@@ -238,8 +238,13 @@ export const IPC = {
   // ----- 多窗口：焦点窗上报（焦点即画线广播源） -----
   /** 浮窗 → 主进程 → 主窗（send）：浮窗改了画线工具，主窗据此更新全局武装态 */
   DRAWING_TOOL_REPORT: 'sync:drawingToolReport',
+  /** bug16：锁定绘图上报（浮窗 → 主进程转主窗执行，真源在主窗 store，经快照回显） */
+  LOCK_DRAWINGS_REPORT: 'sync:lockDrawingsReport',
   /** 任意窗 → 主进程（send）：上报本窗取得/失去焦点 */
   FOCUS_PANE_REPORT: 'focus:paneReport',
+  /** bug15③：十字线时刻上报（发起窗 → 主进程转发给其他窗），跨图联动高亮 */
+  CROSSHAIR_TIME_REPORT: 'crosshair:timeReport',
+  CROSSHAIR_TIME_BROADCAST: 'crosshair:timeBroadcast',
   /** 主进程 → 所有窗（send）：当前焦点窗 + 参与同步的窗口数 */
   FOCUS_PANE_BROADCAST: 'focus:paneBroadcast',
 

@@ -154,7 +154,7 @@ export const NoteModal = forwardRef<NoteModalHandle, NoteModalProps>(function No
       }}
     >
       <div
-        className="flex max-h-[calc(100vh-32px)] w-[400px] max-w-[calc(100vw-24px)] flex-col rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] p-4 shadow-2xl"
+        className="flex max-h-[calc(100vh-32px)] w-full max-w-[min(560px,calc(100vw-24px))] flex-col rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] p-4 shadow-2xl"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-baseline gap-2">

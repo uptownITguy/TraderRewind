@@ -14,16 +14,12 @@ import clsx from 'clsx'
 import { Camera, Loader2, RotateCcw, X } from 'lucide-react'
 import {
   CandlestickSeries,
-  LineSeries,
   LineStyle,
   TickMarkType,
   createChart,
-  createSeriesMarkers,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
-  type ISeriesMarkersPluginApi,
-  type SeriesMarker,
   type Time,
   type UTCTimestamp
 } from 'lightweight-charts'
@@ -35,6 +31,8 @@ import { useChartThemeStore } from '../../stores/chart-theme-store'
 import { useT } from '../../i18n'
 import { formatPrice, formatSigned } from '../../utils/format'
 import { composeTradeShot, loadTradeBars, snapBarTime, stampTime } from './trade-shot'
+// bug16：标记风格与主图统一（尖锚定三角 + 尖到尖连线），复用同一套绘制函数与配色
+import { drawTriangle, TRADE_WIN_COLOR, TRADE_LOSS_COLOR } from './trade-lines'
 
 /** 可选周期：数据本身是 M1 才能往上聚合 */
 const ALL_TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1']
@@ -73,9 +71,11 @@ export function TradeSnapshotDialog({
   const hostRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
-  const connectorRef = useRef<ISeriesApi<'Line'> | null>(null)
-  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
+  /** bug16：自绘标记层（尖锚定三角 + 尖到尖连线），替代 LWC 原生 marker */
+  const overlayRef = useRef<HTMLCanvasElement | null>(null)
   const priceLinesRef = useRef<IPriceLine[]>([])
+  /** 持有最新的重画函数（视野变化订阅在建图 effect 里，避免闭包过期） */
+  const paintMarkOverlayRef = useRef<() => void>(() => {})
 
   /** 数据集的原始周期（决定能聚合成哪些周期） */
   const [baseTf, setBaseTf] = useState<string | null>(null)
@@ -98,6 +98,48 @@ export function TradeSnapshotDialog({
     () => (baseTf && baseTf !== 'M1' ? [baseTf] : ALL_TIMEFRAMES),
     [baseTf]
   )
+
+  // ---------- bug16：自绘标记层（尖锚定三角 + 尖到尖连线，与主图成交连线同风格） ----------
+  const paintMarkOverlay = useCallback((): void => {
+    const chart = chartRef.current
+    const series = seriesRef.current
+    const overlay = overlayRef.current
+    if (!chart || !series || !overlay) return
+    const el = hostRef.current
+    const dpr = window.devicePixelRatio || 1
+    const cssW = el?.clientWidth || overlay.width
+    const cssH = el?.clientHeight || overlay.height
+    if (cssW < 2 || cssH < 2) return
+    if (overlay.width !== Math.round(cssW * dpr)) overlay.width = Math.round(cssW * dpr)
+    if (overlay.height !== Math.round(cssH * dpr)) overlay.height = Math.round(cssH * dpr)
+    const octx = overlay.getContext('2d')
+    if (!octx) return
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    octx.clearRect(0, 0, cssW, cssH)
+    if (bars.length === 0) return
+    const entryT = snapBarTime(bars, trade.entryTime)
+    const exitT = snapBarTime(bars, Math.max(trade.exitTime, trade.entryTime))
+    const ex = entryT != null ? chart.timeScale().timeToCoordinate(entryT as UTCTimestamp) : null
+    const xx = exitT != null ? chart.timeScale().timeToCoordinate(exitT as UTCTimestamp) : null
+    const ey = series.priceToCoordinate(trade.entryPrice)
+    const xy = series.priceToCoordinate(trade.exitPrice)
+    if (ex == null || ey == null || xx == null || xy == null) return
+    const lineColor = trade.pnl >= 0 ? TRADE_WIN_COLOR : TRADE_LOSS_COLOR
+    const stroke = theme.textColor || '#8b8b8b'
+    octx.strokeStyle = lineColor
+    octx.fillStyle = lineColor
+    octx.lineWidth = 1
+    octx.setLineDash([4, 3])
+    octx.beginPath()
+    octx.moveTo(ex as number, ey as number)
+    octx.lineTo(xx as number, xy as number)
+    octx.stroke()
+    octx.setLineDash([])
+    const entryUp = trade.side === 'buy'
+    drawTriangle(octx, ex as number, ey as number, entryUp ? -1 : 1, false, stroke)
+    drawTriangle(octx, xx as number, xy as number, entryUp ? 1 : -1, false, stroke)
+  }, [bars, theme, trade])
+  paintMarkOverlayRef.current = paintMarkOverlay
 
   // Esc 只关这张截图弹窗。编辑交易框的 Esc 在它外面，不拦的话会连编辑框一起关掉
   useEffect(() => {
@@ -176,31 +218,40 @@ export function TradeSnapshotDialog({
       priceFormat: { type: 'price', precision: digits, minMove: Math.pow(10, -digits) }
     })
 
-    // 开→平的虚线连线：不参与价格自动缩放，位置由开平仓价决定
-    const connector = chart.addSeries(LineSeries, {
-      color: '#38bdf8',
-      lineWidth: 1,
-      lineStyle: LineStyle.Dotted,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-      autoscaleInfoProvider: () => null
-    })
+    // bug16：开→平连线改到自绘 overlay（与主图成交连线同风格），不再用 LWC LineSeries
 
     chartRef.current = chart
     seriesRef.current = series
-    connectorRef.current = connector
-    markersRef.current = createSeriesMarkers(series, [])
+    // bug16：自绘标记层 —— 尖锚定三角 + 尖到尖连线，覆盖在图表上
+    const overlay = document.createElement('canvas')
+    overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:5;'
+    el.appendChild(overlay)
+    overlayRef.current = overlay
     setChartSeq((n) => n + 1)
 
+    // 视野变化（fitContent / 缩放 / 平移）时坐标会漂移，跟着重画标记层
+    const repaintOnRange = (): void => {
+      requestAnimationFrame(() => paintMarkOverlayRef.current())
+    }
+    chart.timeScale().subscribeVisibleLogicalRangeChange(repaintOnRange)
+
+    // bug16②：容器尺寸就绪/变化时补画（首帧容器可能还是 0 尺寸，首画会早退）
+    const ro = new ResizeObserver(() => paintMarkOverlayRef.current())
+    ro.observe(el)
+
     return () => {
-      markersRef.current?.detach()
-      markersRef.current = null
+      ro.disconnect()
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(repaintOnRange)
+      try {
+        overlay.remove()
+      } catch {
+        // 图表已经销毁时忽略
+      }
+      overlayRef.current = null
       priceLinesRef.current = []
       chart.remove()
       chartRef.current = null
       seriesRef.current = null
-      connectorRef.current = null
     }
   }, [digits, tz])
 
@@ -261,12 +312,11 @@ export function TradeSnapshotDialog({
     }
   }, [datasetId, tf, baseTf, trade.entryTime, trade.exitTime])
 
-  // ---------- 数据到位后画 K 线、开平仓线、标记、连线 ----------
+  // ---------- 数据到位后画 K 线、开平仓线、自绘标记层 ----------
   useEffect(() => {
     const chart = chartRef.current
     const series = seriesRef.current
-    const connector = connectorRef.current
-    if (!chartSeq || !chart || !series || !connector) return
+    if (!chartSeq || !chart || !series) return
 
     series.setData(
       bars.map((b) => ({
@@ -288,19 +338,16 @@ export function TradeSnapshotDialog({
     priceLinesRef.current = []
 
     if (bars.length === 0) {
-      markersRef.current?.setMarkers([])
-      connector.setData([])
+      paintMarkOverlay()
       return
     }
 
-    const entryT = snapBarTime(bars, trade.entryTime)
-    const exitT = snapBarTime(bars, Math.max(trade.exitTime, trade.entryTime))
-    const entryColor = trade.side === 'buy' ? '#38bdf8' : '#f97316'
+    const lineColor = trade.pnl >= 0 ? TRADE_WIN_COLOR : TRADE_LOSS_COLOR
 
     priceLinesRef.current.push(
       series.createPriceLine({
         price: trade.entryPrice,
-        color: entryColor,
+        color: lineColor,
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
@@ -308,7 +355,7 @@ export function TradeSnapshotDialog({
       }),
       series.createPriceLine({
         price: trade.exitPrice,
-        color: '#eab308',
+        color: lineColor,
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
@@ -316,41 +363,10 @@ export function TradeSnapshotDialog({
       })
     )
 
-    const markers: SeriesMarker<Time>[] = []
-    if (entryT != null) {
-      markers.push({
-        time: entryT as UTCTimestamp,
-        position: trade.side === 'buy' ? 'belowBar' : 'aboveBar',
-        color: entryColor,
-        shape: trade.side === 'buy' ? 'arrowUp' : 'arrowDown',
-        text: t('tradeShot.entry')
-      })
-    }
-    if (exitT != null && exitT !== entryT) {
-      markers.push({
-        time: exitT as UTCTimestamp,
-        position: trade.side === 'buy' ? 'aboveBar' : 'belowBar',
-        color: '#eab308',
-        shape: 'circle',
-        text: t('tradeShot.exit')
-      })
-    }
-    markersRef.current?.setMarkers(
-      [...markers].sort((a, b) => Number(a.time) - Number(b.time))
-    )
-
-    if (entryT != null && exitT != null && exitT > entryT) {
-      connector.applyOptions({ color: entryColor })
-      connector.setData([
-        { time: entryT as UTCTimestamp, value: trade.entryPrice },
-        { time: exitT as UTCTimestamp, value: trade.exitPrice }
-      ])
-    } else {
-      connector.setData([])
-    }
-
+    // bug16：标记与连线已迁到自绘 overlay（见 paintMarkOverlay），视野变化订阅重画
     chart.timeScale().fitContent()
-  }, [bars, chartSeq, trade, digits, t])
+    requestAnimationFrame(() => paintMarkOverlay())
+  }, [bars, chartSeq, trade, digits, t, paintMarkOverlay])
 
   /** 重置视野：把整段重新铺满 */
   const resetView = useCallback(() => {
@@ -370,9 +386,25 @@ export function TradeSnapshotDialog({
     setSaving(true)
     setSaveError(null)
     try {
+      // bug16：合成前先按当前视野重画一遍标记层，保证截图与屏幕所见一致
+      paintMarkOverlay()
       const shot = chart.takeScreenshot()
       if (!shot || shot.width === 0 || shot.height === 0) throw new Error('empty-shot')
-      const image = composeTradeShot(shot, {
+      // bug16：takeScreenshot 只含 LWC 画布，把自绘标记层合成进输出图
+      const overlay = overlayRef.current
+      let source: HTMLCanvasElement = shot
+      if (overlay && overlay.width > 0) {
+        const merged = document.createElement('canvas')
+        merged.width = shot.width
+        merged.height = shot.height
+        const mctx = merged.getContext('2d')
+        if (mctx) {
+          mctx.drawImage(shot, 0, 0)
+          mctx.drawImage(overlay, 0, 0, shot.width, shot.height)
+          source = merged
+        }
+      }
+      const image = composeTradeShot(source, {
         trade,
         timeframe: tf,
         tz,
@@ -388,7 +420,7 @@ export function TradeSnapshotDialog({
     } finally {
       setSaving(false)
     }
-  }, [saving, theme, trade, sideText, tf, tz, onCapture, t])
+  }, [saving, theme, trade, sideText, tf, tz, onCapture, t, paintMarkOverlay])
 
   const pill = (id: string): React.JSX.Element => {
     const on = id === tf
@@ -447,7 +479,7 @@ export function TradeSnapshotDialog({
         </div>
 
         <div className="relative min-h-0 flex-1 bg-[#0b0b0b]">
-          <div ref={hostRef} className="h-full w-full" />
+          <div ref={hostRef} className="relative h-full w-full" />
           {loading && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 bg-black/40 text-[12px] text-[var(--text-muted)]">
               <Loader2 size={14} className="animate-spin" />

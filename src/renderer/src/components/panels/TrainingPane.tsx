@@ -59,6 +59,7 @@ import { useTrainingClock } from '../../hooks/use-training-clock'
 import { useDraggable } from '../../hooks/use-draggable'
 import { DateRangePicker } from '../common/DateRangePicker'
 import { TagChipsCell } from '../common/TagChipsCell'
+import type { ToolKind } from '../chart/drawing-toolbar-groups'
 import { TrainingReport } from './TrainingReport'
 import { useAppStore } from '../../stores/app-store'
 import {
@@ -482,6 +483,16 @@ export function TrainingPane(): React.JSX.Element {
   const setTp = useTrainingStore((s) => s.setTp)
   const drawings = useTrainingStore((s) => s.drawings)
   const drawingSync = useTrainingStore((s) => s.drawingSync)
+  /** bug16：锁定绘图（真源在 store；主窗本地切，浮窗经 IPC 上报回写） */
+  const drawingsLocked = useTrainingStore((s) => s.drawingsLocked)
+  const toggleDrawingsLock = useCallback((): void => {
+    const next = !useTrainingStore.getState().drawingsLocked
+    useTrainingStore.getState().setDrawingsLocked(next)
+    // 锁定时解除画线武装（十字线不是画线工具，保留）
+    if (next) {
+      setTool((cur) => (cur != null && cur !== 'crosshair' ? null : cur))
+    }
+  }, [])
   const drawingsVersion = useTrainingStore((s) => s.drawingsVersion)
   const overlays = useTrainingStore((s) => s.overlays)
   const subPanes = useTrainingStore((s) => s.subPanes)
@@ -555,12 +566,22 @@ export function TrainingPane(): React.JSX.Element {
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
   /** 重置确认浮窗 */
   const [confirmReset, setConfirmReset] = useState(false)
-  const [tool, setTool] = useState<DrawingKind | null>(null)
+  // bug15③：默认光标 = 十字线（多图联动 + TradingView 式时间标签）
+  const [tool, setTool] = useState<ToolKind>('crosshair')
   // 浮窗点工具/落笔结束后上报，这里作为全局武装态的唯一真源更新，
   // 再由快照下发到副图与其它浮窗，保证三端工具状态一致。
   useEffect(() => {
     return window.api.onDrawingToolReport((next: string | null) => {
-      setTool((next as DrawingKind | null) ?? null)
+      setTool((next as ToolKind | null) ?? null)
+    })
+  }, [])
+  // bug16：浮窗点锁定按钮 → 主进程转来切换请求（真源在本窗 store，快照回显对齐浮窗）
+  useEffect(() => {
+    return window.api.onDrawingsLockReport((on: boolean) => {
+      useTrainingStore.getState().setDrawingsLocked(on)
+      if (on) {
+        setTool((cur) => (cur != null && cur !== 'crosshair' ? null : cur))
+      }
     })
   }, [])
   // 指标下拉的 open / 点外部 / Esc 已移入 IndicatorMenuButton（主窗与浮窗共用）
@@ -1855,7 +1876,8 @@ export function TrainingPane(): React.JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setTool(null)
+        // bug15③：取消武装后回到默认光标（十字线）
+        setTool('crosshair')
         // 指标菜单的 Esc 关闭已由 IndicatorMenuButton 自己处理
         setConfirmDeleteId(null)
       }
@@ -2403,6 +2425,8 @@ export function TrainingPane(): React.JSX.Element {
       // 避免 150ms 高频广播每帧全量序列化几百条画线。
       drawingsVersion: st.drawingsVersion,
       drawingSync: st.drawingSync,
+      // bug16：锁定绘图全局态（浮窗经 IPC 上报切换，这里回显下发）
+      drawingsLocked: st.drawingsLocked,
       // 全局画线工具武装态：浮窗据此跟随主窗，浮窗改工具也回写到这里
       drawingTool: tool
     }
@@ -3379,6 +3403,8 @@ export function TrainingPane(): React.JSX.Element {
               onClearAll={() => clearFocusedDrawings()}
               drawingSync={drawingSync}
               onToggleSync={toggleDrawingSync}
+              drawingsLocked={drawingsLocked}
+              onLockToggle={toggleDrawingsLock}
               syncWindowCount={syncWindowCount}
             />
 
@@ -3435,6 +3461,8 @@ export function TrainingPane(): React.JSX.Element {
                   onClearAll={() => clearFocusedDrawings()}
                   drawingSync={drawingSync}
                   onToggleSync={toggleDrawingSync}
+                  drawingsLocked={drawingsLocked}
+                  onLockToggle={toggleDrawingsLock}
                   syncWindowCount={syncWindowCount}
                 />
                 {/* F4/A2：已弹出窗口的收回入口（占位块删除后的唯一收回途径） */}
@@ -3536,6 +3564,7 @@ export function TrainingPane(): React.JSX.Element {
                           drawings={drawings}
                           onDrawingsChange={onMainDrawingsChange}
                           activeTool={tool}
+                          drawingsLocked={drawingsLocked}
                           onToolChange={setTool}
                           watermark={`${activeSession.dataset_symbol ?? ''} · ${timeframeCode(timeframe)}`}
                           timeframe={timeframe}
@@ -3645,6 +3674,9 @@ export function TrainingPane(): React.JSX.Element {
                               drawings={sub.drawings ?? []}
                               onDrawingsChange={(list) => onSubDrawingsChange(sub.id, list)}
                               activeTool={activePane === sub.id ? tool : null}
+                              // bug15③验：十字线模式与画线武装解耦——非激活分屏也要能发布十字线
+                              crosshairMode={tool === 'crosshair'}
+                              drawingsLocked={drawingsLocked}
                               onToolChange={setTool}
                               onClose={() => {
                                 // 收格子时顺手关掉它的弹窗（若有），占位不会悬空

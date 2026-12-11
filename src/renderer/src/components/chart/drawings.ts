@@ -10,6 +10,11 @@ export interface ChartMapping {
   xToTime: (x: number) => number | null
   priceToY: (price: number) => number | null
   yToPrice: (y: number) => number | null
+  /**
+   * bug15①：成交时刻「所在桶」那根 K 线的 x 坐标（吸附桶起点，不插值）。
+   * 可选：buildTradeMapping 提供三角形锚定用；缺失时调用方回落 timeToX（旧行为）。
+   */
+  timeToBarX?: (time: number) => number | null
 }
 
 export interface Viewport {

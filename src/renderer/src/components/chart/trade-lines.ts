@@ -25,27 +25,27 @@ const TRI_H = 7.5
 export const FOCUS_VISIBLE_BARS = 150
 
 /**
- * 在 (x, y) 画一个小实心三角形，dir = -1 朝上、1 朝下。
- * 底边压在价格点上，尖角朝外——这样连线的一端正好落在底边中点。
- * 描一圈深色边，压在 K 线上也能看清。
+ * 在 (x, y) 画一个小实心三角形，**尖端落在 (x, y)**（bug16：尖端 = 开仓/平仓价，
+ * 连线连接两个尖端），底边朝外：dir = -1 尖朝上（底边在下方）、1 尖朝下（底边在上方）。
+ * 描边跟随主题文字色（浅色深灰 / 深色亮灰），压在 K 线上也能看清。
  */
-function drawTriangle(
+export function drawTriangle(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   dir: -1 | 1,
-  big = false
-): void {
-  const half = big ? TRI_HALF + 1.5 : TRI_HALF
+  big = false,
+  stroke = 'rgba(0,0,0,0.8)'
+): void {  const half = big ? TRI_HALF + 1.5 : TRI_HALF
   const height = big ? TRI_H + 2 : TRI_H
-  const apexY = y + dir * height
+  const baseY = y - dir * height
   ctx.beginPath()
-  ctx.moveTo(x, apexY)
-  ctx.lineTo(x - half, y)
-  ctx.lineTo(x + half, y)
+  ctx.moveTo(x, y)
+  ctx.lineTo(x - half, baseY)
+  ctx.lineTo(x + half, baseY)
   ctx.closePath()
   ctx.fill()
-  ctx.strokeStyle = 'rgba(0,0,0,0.8)'
+  ctx.strokeStyle = stroke
   ctx.lineWidth = 1
   ctx.stroke()
 }
@@ -69,7 +69,9 @@ export function drawTrades(
    * 绝大多数成交早就不在屏幕上了。传进来就先用纯数字比较筛一遍，
    * 不传就保持原来的行为（全画，靠 canvas 自己裁）。
    */
-  win?: { lo: number; hi: number } | null
+  win?: { lo: number; hi: number } | null,
+  /** bug16：三角描边色（跟随主题文字色）；缺省保持旧深色边 */
+  opts?: { stroke?: string }
 ): void {
   if (trades.length === 0) return
 
@@ -77,6 +79,7 @@ export function drawTrades(
   ctx.beginPath()
   ctx.rect(0, 0, view.width, view.height)
   ctx.clip()
+  const stroke = opts?.stroke ?? 'rgba(0,0,0,0.8)'
 
   const paint = (t: ClosedTrade, focused: boolean): void => {
     if (win) {
@@ -84,9 +87,13 @@ export function drawTrades(
       const hi = Math.max(t.entryTime, t.exitTime)
       if (hi < win.lo || lo > win.hi) return
     }
-    const x1 = map.timeToX(t.entryTime)
+    // bug15②验四：连线端点与三角形统一吸附「成交所在 K 线」中心。
+    // fillTime 改为触发根后，成交时间是大周期的桶内分钟，timeToX 插值端点会偏离
+    // 吸附的三角形最多一根柱宽 → 视觉上连线断开。吸附后连线表达「从开仓 K 线
+    // 到平仓 K 线」，y 仍是精确成交价；映射未提供 timeToBarX 时回落插值（旧行为）。
+    const x1 = map.timeToBarX?.(t.entryTime) ?? map.timeToX(t.entryTime)
     const y1 = map.priceToY(t.entryPrice)
-    const x2 = map.timeToX(t.exitTime)
+    const x2 = map.timeToBarX?.(t.exitTime) ?? map.timeToX(t.exitTime)
     const y2 = map.priceToY(t.exitPrice)
     if (x1 == null || y1 == null || x2 == null || y2 == null) return
     if (x1 < -40 && x2 < -40) return
@@ -97,7 +104,9 @@ export function drawTrades(
     ctx.fillStyle = color
 
     // 开仓价 → 平仓价 的连线（被定位的那笔加粗 + 加一层柔光，一眼能挑出来）
-    ctx.globalAlpha = focused ? 1 : 0.9
+    // bug16：选中一笔时其他笔整体降到 28% 透明度，一眼锁定开平位置
+    const dimmed = focusId != null && !focused
+    ctx.globalAlpha = focused ? 1 : dimmed ? 0.28 : 0.9
     ctx.lineWidth = focused ? 2 : 1
     ctx.setLineDash(focused ? [6, 3] : [4, 3])
     if (focused) {
@@ -111,11 +120,11 @@ export function drawTrades(
     ctx.shadowBlur = 0
     ctx.setLineDash([])
 
-    // 端点：开仓三角指向持仓方向，平仓三角反向（尖角朝下 = 这一单结束了）
-    ctx.globalAlpha = 1
+    // 端点：开仓三角指向持仓方向，平仓三角反向（尖端 = 成交价，连线连两个尖端）
+    ctx.globalAlpha = focused ? 1 : dimmed ? 0.28 : 1
     const entryUp = t.side === 'buy'
-    drawTriangle(ctx, x1, y1, entryUp ? -1 : 1, focused)
-    drawTriangle(ctx, x2, y2, entryUp ? 1 : -1, focused)
+    drawTriangle(ctx, x1, y1, entryUp ? -1 : 1, focused, stroke)
+    drawTriangle(ctx, x2, y2, entryUp ? 1 : -1, focused, stroke)
   }
 
   // 先画普通成交，最后画被定位的那一笔，保证它在最上层

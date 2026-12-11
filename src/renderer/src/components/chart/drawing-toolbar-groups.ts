@@ -30,6 +30,7 @@ export type GroupId =
 
 export type GroupAction =
   | 'cursor'
+  | 'crosshair'
   | 'clear'
   | 'sync'
   | 'hide'
@@ -66,6 +67,13 @@ export interface ToolGroup {
   sepBefore?: boolean
 }
 
+/**
+ * bug15③：工具值 = 库画线工具 + 十字线模式 + null（移动光标）。
+ * 十字线不是画线工具（bridge 收到时按 null 处理），但走同一个 tool 通道，
+ * 以便跨窗同步与默认光标语义复用。
+ */
+export type ToolKind = DrawingKind | 'crosshair' | null
+
 const S = (kind: DrawingKind): string => KIND_TO_SVG[kind] || ''
 const T = (kind: DrawingKind, zh: string, en?: string): GroupItem => ({
   key: kind,
@@ -98,7 +106,9 @@ export const GROUPS: ToolGroup[] = [
     items: [
       A('move', '移动', 'Move', 'cursor', 'cursor'),
       M('dot', '圆点', 'Dot', 'dot'),
-      M('crosshair', '十字图', 'Crosshair', 'crosshair'),
+      // bug15③：原 missing 占位做成真身 —— TradingView 式十字线 + 多图联动（默认光标）
+      // icon 走官方 SVG 通道（LineToolCrossLine），与工具栏其它图标同一显示逻辑
+      A('crosshair', '十字线', 'Crosshair', 'cross-line', 'crosshair'),
       M('erase', '橡皮擦', 'Eraser', 'trash')
     ]
   },

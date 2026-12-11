@@ -19,6 +19,7 @@ import {
   HistogramSeries,
   LineSeries,
   LineStyle,
+  TickMarkType,
   type CandlestickData,
   type HistogramData,
   type IChartApi,
@@ -37,6 +38,7 @@ import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
   BASE_TIMEFRAMES,
   aggregateBars,
+  bucketStart,
   closedRevealCut,
   indexAtTime,
   isPeriodLarger,
@@ -46,13 +48,19 @@ import {
 } from '@shared/utils/timeframe'
 import {
   indicatorTitle,
+  macd as calcMacd,
   overlayLines as calcOverlayLines,
+  overlayLinesTail as calcOverlayLinesTail,
+  rsi as calcRsi,
   subPaneView as calcSubPaneView,
+  subPaneViewTail as calcSubPaneViewTail,
   type IndicatorInstance,
   type IndicatorKind,
+  type IndicatorTailPrev,
   type OverlayId,
   type Series,
-  type SubPaneId
+  type SubPaneId,
+  type SubPaneView
 } from '@shared/utils/indicators'
 import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
 import { useChartThemeStore } from '../../stores/chart-theme-store'
@@ -74,6 +82,25 @@ import type { DrawingKind } from 'lightweight-charts-drawing'
 import type { SavedDrawing } from '../../stores/training-store'
 import { drawTrades, focusLogicalRange } from './trade-lines'
 import { buildTradeMapping } from './trade-mapping'
+import {
+  publishCrosshair,
+  subscribeCrosshair,
+  drawCrosshairBand,
+  accentColorOf,
+  nextCrosshairSource
+} from './chart-crosshair'
+import type { ToolKind } from './drawing-toolbar-groups'
+
+/** 刻度 / 十字线星期文案（bug15③ TradingView 式格式）；下标与 tzPartsFromSec().weekday 一致（0 = 周日） */
+const WEEKDAY_KEYS = [
+  'chart.weekdaySun',
+  'chart.weekdayMon',
+  'chart.weekdayTue',
+  'chart.weekdayWed',
+  'chart.weekdayThu',
+  'chart.weekdayFri',
+  'chart.weekdaySat'
+] as const
 import {
   ENTRY_BUY_COLOR,
   ENTRY_SELL_COLOR,
@@ -200,9 +227,17 @@ interface Props {
   /** 画线变化（库 → 宿主，宿主持久化到本窗状态） */
   onDrawingsChange?: ((list: SavedDrawing[]) => void) | null
   /** 当前武装的画线工具：只有「选中的那个窗口」响应 */
-  activeTool?: DrawingKind | null
+  activeTool?: ToolKind
+  /** bug16：锁定绘图（库 view-only），不分激活态，所有窗统一生效 */
+  drawingsLocked?: boolean
+  /**
+   * bug15③验：十字线模式标志（与画线武装解耦）。
+   * 分屏里非激活窗的 activeTool 被TrainingPane 置 null（画线只允许在选中窗），
+   * 但十字线发布必须不分激活——鼠标在哪个分屏，那个分屏就是悬停源。
+   */
+  crosshairMode?: boolean
   /** 一次性工具落笔结束后回调宿主撤下武装态（与主图一致） */
-  onToolChange?: ((tool: DrawingKind | null) => void) | null
+  onToolChange?: ((tool: ToolKind) => void) | null
   /** 抬头右侧关闭；不传就不显示（浮窗只用系统 X） */
   onClose?: () => void
   /** 抬头扩展位：浮窗放本地指标按钮；主窗内副图不传 */
@@ -359,6 +394,9 @@ export function SecondaryChart({
   drawings = [],
   onDrawingsChange = null,
   activeTool = null,
+  crosshairMode = false,
+  /** bug16：锁定绘图（库 view-only） */
+  drawingsLocked = false,
   onToolChange = null,
   onClose,
   headerExtra = null,
@@ -407,7 +445,13 @@ export function SecondaryChart({
     setTextEdit(null)
   }, [])
   const drawingsRef = useRef<SavedDrawing[]>(drawings)
-  const toolRef = useRef<DrawingKind | null>(activeTool)
+  const toolRef = useRef<ToolKind>(activeTool)
+  /** bug15③验：十字线模式标志（与画线武装解耦，非激活分屏也能发布） */
+  const crosshairModeRef = useRef(!!crosshairMode)
+  /** bug15③：跨图十字线联动 —— 其他窗的悬停时刻+周期宽度（null = 无高亮）与本窗实例 id */
+  const crosshairRemoteRef = useRef<{ time: number; source: string; span: number } | null>(null)
+  const crosshairIdRef = useRef(nextCrosshairSource())
+  const crosshairRafRef = useRef(0)
   const onDrawingsChangeRef = useRef(onDrawingsChange)
   onDrawingsChangeRef.current = onDrawingsChange
   const onToolChangeRef = useRef(onToolChange)
@@ -474,6 +518,8 @@ export function SecondaryChart({
    * 用它区分「新数据要落到最新」和「同一次回放里继续推进，视野必须钉住」。
    */
   const prevRawBarsRef = useRef<Bar[] | null>(null)
+  /** bug16③：上一份数据的周期（切周期 = 换数据 → 视野重置，别套旧逻辑范围） */
+  const prevTfRef = useRef<string | null>(null)
   /** 这些数据是灌给哪个 series 的。图表重建过（StrictMode 双挂载）就必须整批重灌 */
   const ownerRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   /** 当前是不是在跟随主图（进 ref，免得数据 effect / 订阅回调因为开关变化重跑） */
@@ -593,20 +639,66 @@ export function SecondaryChart({
    * T <= S 时先过 closedRevealCut 闸门，只画已收盘 K 线（浮窗每步一根收盘）。
    * 指标 / series / 成交映射全吃这个 bars，自动跟随同一口径。
    */
+  /**
+   * bug15②：聚合结果增量缓存。
+   * 回放推进时 rawBars 前缀只延长（end 变大）：从「缓存末桶的桶起点」开始只
+   * 重聚合尾部（通常 ≤ 一个桶的 M1 根数），头部直接复用 —— 复杂度 O(桶内根数)，
+   * 不再每次对数万根 M1 全量切片+聚合。后退（end 变小）/换数据/换周期走全量。
+   */
+  const aggCacheRef = useRef<{ raw: Bar[]; tf: string; end: number; bars: Bar[] } | null>(null)
+  const barsAppendedRef = useRef(false)
+  /** bug15②：指标 series 增量 update 用——上一次灌数据的 bars 长度与结构签名 */
+  const indPrevLenRef = useRef(0)
+  const indStructureRef = useRef('')
+
   const bars = useMemo(() => {
-    if (rawBars.length === 0) return []
-    if (!revealTime) return aggregateBars(rawBars, timeframe)
-    if (isPeriodLarger(timeframe, stepTf)) {
-      // T > S：原逻辑，最后一根是进行中
-      const cut = indexAtTime(rawBars, revealTime)
-      const end = rawBars[cut] && rawBars[cut].time <= revealTime ? cut + 1 : 0
-      if (end <= 0) return []
-      return aggregateBars(rawBars.slice(0, end), timeframe)
+    barsAppendedRef.current = false
+    if (rawBars.length === 0) {
+      aggCacheRef.current = null
+      return []
     }
-    // T <= S：只画已收盘（缺口桶视为已收盘）
-    const cutTime = closedRevealCut(rawBars, revealTime, timeframe)
-    const cut = indexAtTime(rawBars, cutTime)
-    return aggregateBars(rawBars.slice(0, cut + 1), timeframe)
+    let end: number
+    if (!revealTime) {
+      end = rawBars.length
+    } else if (isPeriodLarger(timeframe, stepTf)) {
+      const cut = indexAtTime(rawBars, revealTime)
+      end = rawBars[cut] && rawBars[cut].time <= revealTime ? cut + 1 : 0
+      if (end <= 0) {
+        aggCacheRef.current = null
+        return []
+      }
+    } else {
+      const cutTime = closedRevealCut(rawBars, revealTime, timeframe)
+      end = indexAtTime(rawBars, cutTime) + 1
+    }
+
+    const cache = aggCacheRef.current
+    if (cache && cache.raw === rawBars && cache.tf === timeframe && cache.end === end) {
+      return cache.bars // 同桶内推进：结果与上次完全相同，零重算复用
+    }
+    if (
+      cache &&
+      cache.raw === rawBars &&
+      cache.tf === timeframe &&
+      cache.end > 0 &&
+      end > cache.end &&
+      cache.bars.length > 0
+    ) {
+      // 增量：从缓存末桶的桶起点所在的原始下标开始重聚合尾部
+      const lastBucketTime = cache.bars[cache.bars.length - 1].time
+      let from = cache.end - 1
+      while (from > 0 && bucketStart(rawBars[from].time, timeframe) === lastBucketTime) from -= 1
+      const tailFrom = bucketStart(rawBars[from].time, timeframe) === lastBucketTime ? from : from + 1
+      const head = tailFrom === 0 ? [] : cache.bars.slice(0, -1)
+      const tailAgg = aggregateBars(rawBars.slice(tailFrom, end), timeframe)
+      const result = head.concat(tailAgg)
+      barsAppendedRef.current = true
+      aggCacheRef.current = { raw: rawBars, tf: timeframe, end, bars: result }
+      return result
+    }
+    const result = aggregateBars(rawBars.slice(0, end), timeframe)
+    aggCacheRef.current = { raw: rawBars, tf: timeframe, end, bars: result }
+    return result
   }, [rawBars, timeframe, revealTime, stepTf])
   barsRef.current = bars
 
@@ -648,11 +740,15 @@ export function SecondaryChart({
          * 交给库自己推的话，所有窗口都会跟着动 —— 步进一根，别的窗口的视野就被改了。
          */
         shiftVisibleRangeOnNewBar: false,
-        // 副图小，刻度挤，只显示「日 时:分」
-        tickMarkFormatter: (time: Time): string => {
-          const p = tzPartsFromSec(Number(time), useTimezoneStore.getState().effective)
-          const hm = `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`
-          return `${String(p.day).padStart(2, '0')} ${hm}`
+        // bug15③：TradingView 式刻度 —— 日界「周一 2026-08-31」（去逗号），时刻 HH:mm
+        tickMarkFormatter: (time: Time, type: TickMarkType): string => {
+          const parts = tzPartsFromSec(Number(time), useTimezoneStore.getState().effective)
+          const p = (n: number): string => String(n).padStart(2, '0')
+          if (type === TickMarkType.DayOfMonth) {
+            const wd = t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')
+            return `${wd} ${parts.year}-${p(parts.month)}-${p(parts.day)}`
+          }
+          return `${p(parts.hour)}:${p(parts.minute)}`
         }
       },
       crosshair: {
@@ -675,11 +771,12 @@ export function SecondaryChart({
       },
       localization: {
         locale: 'zh-CN',
+        // bug15③：十字线时间标签 TradingView 式「周一 2026-08-31 19:15」（去逗号）
         timeFormatter: (time: Time): string => {
-          const p = tzPartsFromSec(Number(time), useTimezoneStore.getState().effective)
-          return `${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(
-            p.hour
-          ).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`
+          const parts = tzPartsFromSec(Number(time), useTimezoneStore.getState().effective)
+          const p = (n: number): string => String(n).padStart(2, '0')
+          const wd = t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')
+          return `${wd} ${parts.year}-${p(parts.month)}-${p(parts.day)} ${p(parts.hour)}:${p(parts.minute)}`
         }
       }
     })
@@ -724,7 +821,7 @@ export function SecondaryChart({
     })
     bridgeRef.current.syncFromHost(drawingsRef.current)
     bridgeRef.current.setInterval(normalizeInterval(timeframe))
-    bridgeRef.current.setTool(toolRef.current)
+    bridgeRef.current.setTool(toolRef.current === 'crosshair' ? null : (toolRef.current as DrawingKind | null))
 
     if (import.meta.env.DEV) {
       ;(window as any).__rw_chart2 = { chart, series }
@@ -787,8 +884,23 @@ export function SecondaryChart({
   // 工具武装状态 → 画线桥（只有「选中的窗口」能画）
   useEffect(() => {
     toolRef.current = activeTool
-    bridgeRef.current?.setTool(activeTool)
+    // bug15③：十字线不是画线工具，bridge 按 null 处理
+    bridgeRef.current?.setTool(activeTool === 'crosshair' ? null : (activeTool as DrawingKind | null))
   }, [activeTool])
+
+  // bug16：锁定绘图 → 库 view-only（不可选中/拖拽/编辑，也不可画新线）
+  useEffect(() => {
+    bridgeRef.current?.setLocked(!!drawingsLocked)
+  }, [drawingsLocked])
+
+  // bug15③验：十字线模式开关（与画线武装解耦——非激活分屏也要能发布十字线）
+  useEffect(() => {
+    crosshairModeRef.current = !!crosshairMode
+    if (!crosshairMode) {
+      crosshairRemoteRef.current = null
+      publishCrosshair(null, crosshairIdRef.current, 0)
+    }
+  }, [crosshairMode])
 
   // 界面语言 → 画线库运行时标签（尺子统计框等），浮窗与主窗内副窗同走这条路径
   useEffect(() => {
@@ -844,12 +956,37 @@ export function SecondaryChart({
   }, [digits])
 
   // ---------- 指标计算（和主图同一套：只依赖当前窗口已聚合的 bars） ----------
+  /**
+   * bug15②：指标尾部增量缓存（uid → 上一份输出的 values/colors/递推状态）。
+   * bars 为「前缀一致的追加」（barsAppendedRef 标记）时走尾部重算；其余全量。
+   * paramsSig/themeSig 防参数与主题变更后误用旧缓存。
+   */
+  const overlayTailRef = useRef<Map<string, IndicatorTailPrev & { paramsSig: string }>>(new Map())
+  const subTailRef = useRef<Map<string, IndicatorTailPrev & { paramsSig: string; themeSig: string }>>(
+    new Map()
+  )
+
   const overlayData = useMemo(() => {
     const out: { key: string; uid: string; slot: string; color: string; values: Series }[] = []
     for (const inst of overlays) {
       // 小眼睛关掉：不画线，也不建 series；参数和颜色都留着
       if (inst.hidden) continue
-      for (const line of calcOverlayLines(inst.id as OverlayId, bars, inst.params, inst.colors)) {
+      const paramsSig = `${inst.id}|${JSON.stringify(inst.params ?? null)}`
+      const cache = overlayTailRef.current.get(inst.uid)
+      const lines =
+        calcOverlayLinesTail(
+          inst.id as 'ema' | 'boll',
+          bars,
+          inst.params,
+          inst.colors,
+          barsAppendedRef.current && cache && cache.paramsSig === paramsSig ? cache : null
+        ) ?? calcOverlayLines(inst.id as OverlayId, bars, inst.params, inst.colors)
+      overlayTailRef.current.set(inst.uid, {
+        barsLen: bars.length,
+        paramsSig,
+        valuesByKey: Object.fromEntries(lines.map((l) => [l.key, l.values]))
+      })
+      for (const line of lines) {
         out.push({
           key: `${inst.uid}:${line.key}`,
           uid: inst.uid,
@@ -863,19 +1000,78 @@ export function SecondaryChart({
   }, [bars, overlays])
 
   const subPaneData = useMemo(
-    () =>
-      subPanes
+    () => {
+      const themeSig = `${theme.upColor}|${theme.downColor}`
+      return subPanes
         .filter((inst) => !inst.hidden)
-        .map((inst) => ({
-          uid: inst.uid,
-          view: calcSubPaneView(
+        .map((inst) => {
+          const paramsSig = `${inst.id}|${JSON.stringify(inst.params ?? null)}`
+          const cache = subTailRef.current.get(inst.uid)
+          const tail = calcSubPaneViewTail(
             inst.id as SubPaneId,
             bars,
             inst.params,
             { upColor: theme.upColor, downColor: theme.downColor },
-            inst.colors
+            inst.colors,
+            barsAppendedRef.current && cache && cache.paramsSig === paramsSig && cache.themeSig === themeSig
+              ? cache
+              : null
           )
-        })),
+          let view: SubPaneView
+          let rsiState: { avgGain: number; avgLoss: number } | null = null
+          let macdState:
+            | { emaFast: number; emaSlow: number; dea: number; seen: number }
+            | null = null
+          if (tail) {
+            view = tail
+            rsiState = tail.rsiState
+            macdState = tail.macdState
+          } else {
+            view = calcSubPaneView(
+              inst.id as SubPaneId,
+              bars,
+              inst.params,
+              { upColor: theme.upColor, downColor: theme.downColor },
+              inst.colors
+            )
+            // 全量路径顺手种下 rsi/macd 的递推状态，下一次推进就能走增量
+            if (view.id === 'rsi') {
+              const period = Math.max(1, Math.round(Number(inst.params?.period ?? 14)))
+              const st: { avgGain: number; avgLoss: number } = { avgGain: 0, avgLoss: 0 }
+              calcRsi(bars, period, st)
+              rsiState = st
+            }
+            if (view.id === 'macd') {
+              const st: { emaFast: number; emaSlow: number; dea: number; seen: number } = {
+                emaFast: 0,
+                emaSlow: 0,
+                dea: 0,
+                seen: 0
+              }
+              calcMacd(
+                bars,
+                Math.max(1, Math.round(Number(inst.params?.fast ?? 12))),
+                Math.max(2, Math.round(Number(inst.params?.slow ?? 26))),
+                Math.max(1, Math.round(Number(inst.params?.signal ?? 9))),
+                st
+              )
+              macdState = st
+            }
+          }
+          subTailRef.current.set(inst.uid, {
+            barsLen: bars.length,
+            paramsSig,
+            themeSig,
+            valuesByKey: Object.fromEntries(view.series.map((s) => [s.key, s.values])),
+            colorsByKey: Object.fromEntries(
+              view.series.filter((s) => s.colors).map((s) => [s.key, s.colors as string[]])
+            ),
+            rsiState,
+            macdState
+          })
+          return { uid: inst.uid, view }
+        })
+    },
     [bars, subPanes, theme.upColor, theme.downColor]
   )
 
@@ -1081,9 +1277,31 @@ export function SecondaryChart({
       return out
     }
 
+    /**
+     * bug15②：增量追加（bars 前缀一致，barsAppendedRef 由聚合缓存标记）——
+     * 只 update [prevLen-1, len)（上一根已完成桶的值变了 + 新桶），不再对每条
+     * 指标线整表 setData。结构变化/后退/换数据仍走全量 setData。
+     */
+    const appended =
+      barsAppendedRef.current &&
+      indPrevLenRef.current > 1 &&
+      bars.length > indPrevLenRef.current &&
+      indStructureRef.current === indicatorStructure
+    const tailFrom = appended ? indPrevLenRef.current - 1 : -1
+
     for (const line of overlayData) {
       const s = indicatorRefs.current.get(line.key) as ISeriesApi<'Line'> | undefined
-      if (s) s.setData(toLineData(line.values))
+      if (!s) continue
+      if (appended) {
+        for (let i = tailFrom; i < bars.length; i++) {
+          const v = line.values[i]
+          s.update(
+            v == null ? { time: bars[i].time as UTCTimestamp } : { time: bars[i].time as UTCTimestamp, value: v }
+          )
+        }
+      } else {
+        s.setData(toLineData(line.values))
+      }
     }
 
     for (const entry of subPaneData) {
@@ -1091,23 +1309,49 @@ export function SecondaryChart({
         const api = indicatorRefs.current.get(`${entry.uid}:${ser.key}`)
         if (!api) continue
         if (ser.type === 'hist') {
-          const data: HistogramData[] = []
-          for (let i = 0; i < bars.length; i++) {
-            const v = ser.values[i]
-            if (v == null) continue
-            const color = ser.colors?.[i]
-            data.push(
-              color
-                ? { time: bars[i].time as UTCTimestamp, value: v, color }
-                : { time: bars[i].time as UTCTimestamp, value: v }
-            )
+          if (appended) {
+            for (let i = tailFrom; i < bars.length; i++) {
+              const v = ser.values[i]
+              const color = ser.colors?.[i]
+              const pt =
+                v == null
+                  ? { time: bars[i].time as UTCTimestamp }
+                  : color
+                    ? { time: bars[i].time as UTCTimestamp, value: v, color }
+                    : { time: bars[i].time as UTCTimestamp, value: v }
+              ;(api as ISeriesApi<'Histogram'>).update(pt)
+            }
+          } else {
+            const data: HistogramData[] = []
+            for (let i = 0; i < bars.length; i++) {
+              const v = ser.values[i]
+              if (v == null) continue
+              const color = ser.colors?.[i]
+              data.push(
+                color
+                  ? { time: bars[i].time as UTCTimestamp, value: v, color }
+                  : { time: bars[i].time as UTCTimestamp, value: v }
+              )
+            }
+            ;(api as ISeriesApi<'Histogram'>).setData(data)
           }
-          ;(api as ISeriesApi<'Histogram'>).setData(data)
         } else {
-          ;(api as ISeriesApi<'Line'>).setData(toLineData(ser.values))
+          const ls = api as ISeriesApi<'Line'>
+          if (appended) {
+            for (let i = tailFrom; i < bars.length; i++) {
+              const v = ser.values[i]
+              ls.update(
+                v == null ? { time: bars[i].time as UTCTimestamp } : { time: bars[i].time as UTCTimestamp, value: v }
+              )
+            }
+          } else {
+            ls.setData(toLineData(ser.values))
+          }
         }
       }
     }
+    indPrevLenRef.current = bars.length
+    indStructureRef.current = indicatorStructure
   }, [bars, overlayData, subPaneData, indicatorStructure])
 
   // ---------- 历史成交连线 ----------
@@ -1155,9 +1399,66 @@ export function SecondaryChart({
     ctx.beginPath()
     ctx.rect(0, top, cssW, bottom - top)
     ctx.clip()
-    drawTrades(ctx, tradesRef.current, tradeMap, { width: cssW, height: bottom }, focusedRef.current?.id ?? null)
+    // bug15③：其他窗十字线联动 —— 在对应时间段上画半透明高亮竖带
+    const remoteCross = crosshairRemoteRef.current
+    if (remoteCross) {
+      drawCrosshairBand(
+        ctx,
+        barsRef.current,
+        remoteCross.time,
+        remoteCross.span,
+        chart,
+        top,
+        bottom - top,
+        accentColorOf(host)
+      )
+    }
+    drawTrades(
+      ctx,
+      tradesRef.current,
+      tradeMap,
+      { width: cssW, height: bottom },
+      focusedRef.current?.id ?? null,
+      null,
+      {
+        // bug16：三角描边跟随主题文字色（浅色深灰 / 深色亮灰）
+        stroke: useChartThemeStore.getState().theme?.textColor || '#8b8b8b'
+      }
+    )
     ctx.restore()
   }, [])
+
+  /**
+   * bug15③：跨图十字线联动 —— 十字线模式下广播悬停时刻（rAF 节流），
+   * 接收其他窗的时刻重画高亮带。挂在 chartApi 上，图表重建时自动重挂。
+   */
+  useEffect(() => {
+    if (!chartApi) return
+    const onSync = (param: MouseEventParams): void => {
+      if (!crosshairModeRef.current) return
+      if (crosshairRafRef.current) return
+      crosshairRafRef.current = requestAnimationFrame(() => {
+        crosshairRafRef.current = 0
+        const t = param.time != null ? Number(param.time) : null
+        // bug15③：广播「悬停时刻 + 本窗周期宽度」，接收方圈出整段对应 K 线
+        publishCrosshair(t, crosshairIdRef.current, timeframeSeconds(timeframe))
+      })
+    }
+    chartApi.subscribeCrosshairMove(onSync)
+    const offRemote = subscribeCrosshair((time, source, span) => {
+      if (source === crosshairIdRef.current) return
+      crosshairRemoteRef.current = time == null ? null : { time, source, span }
+      redraw()
+    })
+    return () => {
+      chartApi.unsubscribeCrosshairMove(onSync)
+      if (crosshairRafRef.current) cancelAnimationFrame(crosshairRafRef.current)
+      offRemote()
+      // bug15③验：图表卸载（关浮窗/切布局）时清掉其他窗的本窗高亮，不留残影
+      publishCrosshair(null, crosshairIdRef.current, 0)
+      crosshairRemoteRef.current = null
+    }
+  }, [chartApi, redraw])
 
   /**
    * 尺寸变化立刻补画一次。
@@ -2003,14 +2304,62 @@ export function SecondaryChart({
      */
     const freshChart = ownerRef.current !== series
     ownerRef.current = series
+    const prevLenFast = lenRef.current
+    const sameHead = firstTimeRef.current === head
     /**
      * 只是最后一根在往前走（回放每推进一格就一次）：
      * 就地 update，不碰时间轴，也不碰视野。
      */
-    if (!freshChart && lenRef.current === bars.length && firstTimeRef.current === head) {
+    if (!freshChart && prevLenFast === bars.length && sameHead) {
       series.update(toCandle(tail))
       probePriceRef.current = tail.close
       // V28/D2：回放逐格推进时越界跟随——Manual 等距平移（缩放/模式不变），Auto 交 LWC
+      followPriceOnReveal(series, tail.time as UTCTimestamp)
+      return
+    }
+    /**
+     * bug15②：增量追加（聚合缓存保证与旧数据前缀一致）——依次 update
+     * 「刚完成的上一根 + 新增桶」，不再整表 setData（数万根 M1 全量重灌是卡顿主因）。
+     * 视野处理与全量路径同一套规则：贴边右移 delta，历史/后退原样钉死。
+     */
+    if (
+      !freshChart &&
+      sameHead &&
+      prevLenFast > 0 &&
+      prevLenFast < bars.length &&
+      barsAppendedRef.current &&
+      prevRawBarsRef.current === rawBars
+    ) {
+      for (let i = prevLenFast - 1; i < bars.length; i++) series.update(toCandle(bars[i]))
+      barsAppendedRef.current = false
+      probePriceRef.current = tail.close
+      firstTimeRef.current = head
+      lenRef.current = bars.length
+      prevRawBarsRef.current = rawBars
+      const ts = chart.timeScale()
+      const prev = ts.getVisibleLogicalRange()
+      const selfDriving = playingRef.current && activeRef.current
+      const followMainLive = followRef.current && mainAtLiveEdge()
+      const wasAtLiveEdge = prev != null && prevLenFast > 0 && prev.to >= prevLenFast - 3
+      const autoAnchorLive = autoAnchorRef.current && wasAtLiveEdge
+      if ((followMainLive || selfDriving || autoAnchorLive) && wasAtLiveEdge) {
+        const span = prev.to - prev.from
+        const delta = bars.length - prevLenFast
+        const target = { from: prev.from + delta, to: prev.to + delta }
+        // 主窗同款最小右留白：span 的 6%，夹在 5~30 根
+        const minPad = Math.max(5, Math.min(30, Math.round(span * 0.06)))
+        const minTo = bars.length - 1 + minPad
+        if (target.to < minTo) {
+          const add = minTo - target.to
+          target.from += add
+          target.to += add
+        }
+        pinLogicalRange(target)
+        requestAnimationFrame(() => pinLogicalRange(target))
+      } else if (prev) {
+        // 历史区 / 独立窗口：update 本身不改视野，钉一次保险
+        pinLogicalRange({ from: prev.from, to: prev.to })
+      }
       followPriceOnReveal(series, tail.time as UTCTimestamp)
       return
     }
@@ -2029,9 +2378,13 @@ export function SecondaryChart({
     const prev = ts.getVisibleLogicalRange()
     // 更新前的根数：判断「本窗视野是否还贴着最新」要用旧口径比，别用刚写进去的新长度
     const prevLen = lenRef.current
+    // bug16③：切周期（timeframe 变化）也算换数据——rawBars 是同一份 M1 源，引用不变，
+    // 旧判定会漏掉切周期，导致旧逻辑范围套在新周期数据上（K 线挤最左、右侧大片空白）
+    const tfChanged = prevTfRef.current !== timeframe
     const datasetChanged =
-      prevRawBarsRef.current !== null && prevRawBarsRef.current !== rawBars
+      (prevRawBarsRef.current !== null && prevRawBarsRef.current !== rawBars) || tfChanged
     prevRawBarsRef.current = rawBars
+    prevTfRef.current = timeframe
     firstTimeRef.current = head
     lenRef.current = bars.length
     probePriceRef.current = tail.close
@@ -2135,9 +2488,12 @@ export function SecondaryChart({
         <button
           key={o.id}
           // 抬头挂了拖出浮窗的 pointer 手势：菜单选项不阻断就会被拖拽逻辑吞掉，
-          // 表现为「展开但点了没反应」（与主窗内其它抬头按钮一致）
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={() => {
+          // 表现为「展开但点了没反应」（与主窗内其它抬头按钮一致）。
+          // bug16①：实测 stopPropagation 后 click 仍会被吞（sub-tf 日志只有 toggle 没有
+          // pick）——直接在 pointerdown 里完成切换，不再依赖 click 序列。
+          onPointerDown={(e) => {
+            e.stopPropagation()
+            e.preventDefault()
             onTimeframeChange(o.id)
             setMenuOpen(false)
           }}

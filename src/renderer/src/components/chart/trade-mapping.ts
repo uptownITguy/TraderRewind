@@ -8,9 +8,11 @@
 //
 // 统一口径：
 //   · 端点落在首根之前 / 最后一根之后 → 返回 null，整笔不画；
-//   · 中间的成交时间 → 用相邻两根的「真实坐标」线性插值，不取整根、不吸附；
+//   · bug15②验四：连线端点与三角形统一吸附「成交所在 K 线」的中心（timeToBarX），
+//     不再线性插值 —— fillTime 改为触发根后，插值端点在大周期图上会偏离三角形
+//     最多一根柱宽，视觉上连线断开；y 仍是精确成交价；
 //   · priceToY 校验有限值。
-// 只服务成交连线；画线工具仍走各窗口自己的 buildMapping（主图要在未来区外推）。
+// 服务成交连线；画线工具仍走各窗口自己的 buildMapping（主图要在未来区外推）。
 // ============================================================
 
 import type { IChartApi, ISeriesApi, UTCTimestamp } from 'lightweight-charts'
@@ -81,5 +83,28 @@ export function buildTradeMapping({ chart, series, bars }: TradeMappingInput): C
     return p == null || !Number.isFinite(p as number) ? null : (p as number)
   }
 
-  return { timeToX, priceToY, xToTime, yToPrice }
+  /**
+   * bug15①：成交时刻「所在桶」那根 K 线的 x 坐标。
+   *
+   * timeToX 是线性插值 —— 小周期（M1）上 frac 可达 0.5，三角形会落在两根
+   * 蜡烛正中间的空隙里，看起来就是「三角没落在 K 线上」（大周期 frac 极小，
+   * 贴着桶起点所以从来没暴露）。三角形锚定到所在 K 线的中心即可：成交价必在
+   * 该桶 high/low 范围内，吸附后三角必然压在 K 线上。连线端点仍走 timeToX 插值。
+   */
+  const timeToBarX = (time: number): number | null => {
+    const n = bars.length
+    if (n === 0) return null
+    if (time < bars[0].time || time > bars[n - 1].time) return null
+    let lo = 0
+    let hi = n - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (bars[mid].time <= time) lo = mid
+      else hi = mid - 1
+    }
+    const c = ts.timeToCoordinate(bars[lo].time as UTCTimestamp)
+    return c == null || !Number.isFinite(c as number) ? null : (c as number)
+  }
+
+  return { timeToX, priceToY, xToTime, yToPrice, timeToBarX }
 }

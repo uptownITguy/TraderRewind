@@ -30,13 +30,12 @@ import {
   EyeOff,
   Lock,
   Ruler,
-  Circle,
-  Crosshair
+  Circle
 } from 'lucide-react'
 import clsx from 'clsx'
 import { useT } from '../../i18n'
 import { getDrawingIconById } from './drawing-icon-map'
-import { GROUPS, groupsOfTool, type GroupId, type GroupItem, type ToolGroup } from './drawing-toolbar-groups'
+import { GROUPS, groupsOfTool, type GroupId, type GroupItem, type ToolGroup, type ToolKind } from './drawing-toolbar-groups'
 import { useDisplayScale } from '../../hooks/useDisplayScale'
 
 /** 图标渲染：官方 SVG id（LineToolXxx）优先，其次 lucide 功能图标 */
@@ -59,8 +58,24 @@ function Glyph({ icon, size = 14 }: { icon: string; size?: number }): React.JSX.
       return <Ruler size={size} />
     case 'dot':
       return <Circle size={size} />
-    case 'crosshair':
-      return <Crosshair size={size} />
+    case 'crosshair': {
+      // bug15③验：十字线 icon 与其它图标同一官方 SVG 通道（LineToolCrossLine）
+      const raw = getDrawingIconById('cross-line')
+      if (raw) {
+        return (
+          <svg
+            viewBox="0 0 28 28"
+            width={size}
+            height={size}
+            fill="currentColor"
+            aria-hidden="true"
+            className="shrink-0"
+            dangerouslySetInnerHTML={{ __html: raw }}
+          />
+        )
+      }
+      return <PenLine size={size} />
+    }
     default: {
       const raw = getDrawingIconById(icon)
       if (raw) {
@@ -96,8 +111,14 @@ function readGroupLast(): GroupLast {
 }
 
 interface Props {
-  tool: DrawingKind | null
-  onToolChange: (kind: DrawingKind | null) => void
+  tool: ToolKind
+  onToolChange: (kind: ToolKind) => void
+  /**
+   * bug16：锁定绘图。传入即可切换（主窗本地切 / 浮窗经 IPC 上报）；不传时只读。
+   * 锁定 = 库 view-only：所有图表所有绘图不可选中/拖拽/编辑，也不可画新线。
+   */
+  drawingsLocked?: boolean
+  onLockToggle?: () => void
   onClearAll: () => void
   /** 同步开关状态；传入后显示第 12 组链环按钮 */
   drawingSync?: boolean
@@ -112,7 +133,9 @@ export function GroupedDrawingToolbar({
   onClearAll,
   drawingSync,
   onToggleSync,
-  syncWindowCount
+  syncWindowCount,
+  drawingsLocked,
+  onLockToggle
 }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const zh = locale !== 'en'
@@ -149,9 +172,14 @@ export function GroupedDrawingToolbar({
   }
 
   // 工具被选中时记住「该组上次用的工具」；一次性工具画完 tool 归 null，记忆保留。
+  // bug15③验：十字线也算光标组的一次使用——组按钮 icon 跟随切换（与其它组同一逻辑）。
   useEffect(() => {
     if (!tool) return
-    const ids = groupsOfTool(tool)
+    if (tool === 'crosshair') {
+      setLastTool((prev) => (prev.cursor === 'crosshair' ? prev : { ...prev, cursor: 'crosshair' }))
+      return
+    }
+    const ids = groupsOfTool(tool as DrawingKind)
     if (!ids.length) return
     setLastTool((prev) => {
       let changed = false
@@ -250,10 +278,11 @@ export function GroupedDrawingToolbar({
 
   const label = (it: GroupItem): string => (zh ? it.zh : it.en ?? it.zh)
 
-  /** 组按钮图标：记忆里的工具 > 组内第一个工具 */
+  /** 组按钮图标：记忆里的工具 > 组内第一个工具；十字线走官方 cross-line SVG（bug15③验） */
   const groupIcon = (g: ToolGroup): string => {
     const remembered = lastTool[g.id]
     if (remembered) {
+      if (g.id === 'cursor' && remembered === 'crosshair') return 'cross-line'
       const it = g.items?.find((x) => x.tool === remembered)
       if (it) return it.icon
     }
@@ -271,7 +300,12 @@ export function GroupedDrawingToolbar({
         (onToggleSync ? '' : '（在主图表切换）')
       )
     }
-    if (g.action === 'hide' || g.action === 'lock') {
+    if (g.action === 'lock') {
+      // bug16：锁定绘图真身——切换全局锁定
+      if (!onLockToggle) return `${zh ? g.zh : g.en}`
+      return `${zh ? g.zh : g.en}（${drawingsLocked ? '已锁定：绘图不可选中/编辑' : '未锁定'}）`
+    }
+    if (g.action === 'hide') {
       return `${zh ? g.zh : g.en}（当前版本未提供）`
     }
     const remembered = lastTool[g.id]
@@ -281,8 +315,12 @@ export function GroupedDrawingToolbar({
 
   const isGroupActive = (g: ToolGroup): boolean => {
     if (g.id === 'sync') return !!drawingSync
+    // bug16：锁定绘图点亮「锁定」组
+    if (g.id === 'lock') return !!drawingsLocked
+    // bug15③：十字线模式点亮「光标」组
+    if (g.id === 'cursor') return tool === 'crosshair'
     if (!tool) return false
-    return groupsOfTool(tool).includes(g.id)
+    return groupsOfTool(tool as DrawingKind).includes(g.id)
   }
 
   /** 点按钮本体：直接武装该组上次工具；已是该工具则解除 */
@@ -291,9 +329,21 @@ export function GroupedDrawingToolbar({
       onToggleSync?.()
       return
     }
-    if (g.action === 'hide' || g.action === 'lock') return
+    // bug16：锁定绘图可用——点本体切换全局锁定
+    if (g.action === 'lock') {
+      onLockToggle?.()
+      return
+    }
+    if (g.action === 'hide') return
     if (!g.items?.length) return
     const remembered = lastTool[g.id]
+    // bug15③验：光标组上次用的是十字线 → 点组按钮切十字线模式
+    if (g.id === 'cursor' && remembered === 'crosshair') {
+      onToolChange(tool === 'crosshair' ? null : 'crosshair')
+      setOpenGroup(null)
+      setMenuAnchor(null)
+      return
+    }
     const item =
       (remembered ? g.items.find((x) => x.tool === remembered && !x.missing) : undefined) ??
       g.items.find((x) => x.tool && !x.missing)
@@ -320,6 +370,9 @@ export function GroupedDrawingToolbar({
       onToolChange(tool === it.tool ? null : it.tool)
     } else if (it.action === 'cursor') {
       onToolChange(null)
+    } else if (it.action === 'crosshair') {
+      // bug15③：十字线模式（默认光标），与画线工具走同一个 tool 通道
+      onToolChange(tool === 'crosshair' ? null : 'crosshair')
     } else if (it.action === 'clear') {
       onClearAll()
     }
@@ -370,7 +423,7 @@ export function GroupedDrawingToolbar({
                 'mx-1 flex w-[calc(100%-8px)] items-center gap-1.5 rounded px-1.5 text-left text-[10.5px] transition-colors',
                 it.missing
                   ? 'cursor-not-allowed text-[var(--text-faint)]'
-                  : it.tool && tool === it.tool
+                  : (it.tool && tool === it.tool) || (it.action === 'crosshair' && tool === 'crosshair')
                     ? 'bg-[var(--c-accent)] text-white'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
               )}
@@ -403,7 +456,7 @@ export function GroupedDrawingToolbar({
   return (
     <div
       ref={wrapRef}
-      style={{ gap: m.gap, paddingTop: m.gap, paddingBottom: m.gap }}
+      style={{ gap: m.gap, paddingTop: Math.max(8, m.gap), paddingBottom: m.gap }}
       className="flex max-h-full shrink-0 flex-col items-start overflow-y-auto"
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -431,7 +484,7 @@ export function GroupedDrawingToolbar({
                 type="button"
                 onClick={() => armGroupTool(g)}
                 aria-pressed={isGroupActive(g)}
-                aria-disabled={g.action === 'hide' || g.action === 'lock' || (g.action === 'sync' && !onToggleSync)}
+                aria-disabled={g.action === 'hide' || (g.action === 'sync' && !onToggleSync) || (g.action === 'lock' && !onLockToggle)}
                 title={groupTitle(g)}
                 style={{ width: m.btn, height: m.btn }}
                 className={clsx(
@@ -440,7 +493,7 @@ export function GroupedDrawingToolbar({
                     ? g.id === 'sync'
                       ? 'bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
                       : 'bg-[var(--c-accent)] text-white'
-                    : g.action === 'hide' || g.action === 'lock'
+                    : g.action === 'hide' || (g.action === 'lock' && !onLockToggle)
                       ? 'text-[var(--text-faint)] hover:bg-[var(--surface-3)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
                 )}

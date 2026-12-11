@@ -291,6 +291,16 @@ const api = {
     return () => ipcRenderer.removeListener(IPC.DRAWING_TOOL_REPORT, sub)
   },
 
+  // ----- bug16：锁定绘图（浮窗上报 → 主窗 store 切 → 快照回显） -----
+  /** 浮窗专用：点锁定按钮上报主窗 */
+  reportDrawingsLocked: (on: boolean) => ipcRenderer.send(IPC.LOCK_DRAWINGS_REPORT, on),
+  /** 主窗专用：接收浮窗上报的锁定切换 */
+  onDrawingsLockReport: (callback: (on: boolean) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, on: boolean) => callback(on)
+    ipcRenderer.on(IPC.LOCK_DRAWINGS_REPORT, sub)
+    return () => ipcRenderer.removeListener(IPC.LOCK_DRAWINGS_REPORT, sub)
+  },
+
   // ----- 多窗口：焦点窗上报（焦点即画线广播源） -----
   /** 任意窗 → 主进程：上报本窗取得焦点 */
   reportFocus: (paneId: string) => ipcRenderer.send(IPC.FOCUS_PANE_REPORT, paneId),
@@ -299,6 +309,24 @@ const api = {
     const sub = (_e: Electron.IpcRendererEvent, state: { focusedPaneId: string | null; windowCount: number }) => callback(state)
     ipcRenderer.on(IPC.FOCUS_PANE_BROADCAST, sub)
     return () => ipcRenderer.removeListener(IPC.FOCUS_PANE_BROADCAST, sub)
+  },
+
+  // ----- bug15③：十字线时刻跨图联动 -----
+  /** 本窗十字线悬停时刻+周期宽度上报（主进程转发给除发起窗外的所有窗） */
+  reportCrosshairTime: (time: number | null, source: string, spanSeconds: number) =>
+    ipcRenderer.send(IPC.CROSSHAIR_TIME_REPORT, time, source, spanSeconds),
+  /** 其他窗的十字线时刻广播 */
+  onCrosshairTimeBroadcast: (
+    callback: (time: number | null, source: string, spanSeconds: number) => void
+  ) => {
+    const sub = (
+      _e: Electron.IpcRendererEvent,
+      time: number | null,
+      source: string,
+      spanSeconds: number
+    ) => callback(time, source, spanSeconds)
+    ipcRenderer.on(IPC.CROSSHAIR_TIME_BROADCAST, sub)
+    return () => ipcRenderer.removeListener(IPC.CROSSHAIR_TIME_BROADCAST, sub)
   },
 
   // ----- 原生标题栏主题跟随 -----

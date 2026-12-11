@@ -228,6 +228,17 @@ export class DrawingBridge {
   }
 
   /**
+   * bug16：锁定绘图（库 view-only 开关）。
+   * 关闭交互时库会清除当前选中、半放置的笔点、hover 和预览光标；
+   * 武装工具与画线数据保留——但 view-only 下画不出来、点不中，自然不可删除/修改。
+   * 锁定同时解除武装（TV 习惯：锁定后工具栏回到无武装态）。
+   */
+  setLocked(on: boolean): void {
+    this.manager.setInteractive(!on)
+    if (on) this.manager.setTool(null)
+  }
+
+  /**
    * 运行时切换语言：替换库的 formatLabel 钩子并触发重绘。
    * 不重建 DrawingManager、不动画线数据，语言切换即时生效。
    */

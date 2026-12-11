@@ -8,7 +8,8 @@
 
 import React, { useEffect, useRef, useState } from 'react'
 import type { DrawingKind } from 'lightweight-charts-drawing'
-import { MousePointer2, PenLine, Trash2, ChevronRight, Link2, Link2Off } from 'lucide-react'
+import type { ToolKind } from './drawing-toolbar-groups'
+import { MousePointer2, PenLine, Trash2, ChevronRight, Link2, Link2Off, Lock as LockIcon } from 'lucide-react'
 import clsx from 'clsx'
 import { useT } from '../../i18n'
 import { getDrawingIconRaw } from './drawing-icon-map'
@@ -183,9 +184,9 @@ const CAT_PREVIEW: Partial<Record<Cat, number>> = {
 }
 
 interface Props {
-  /** 当前武装的工具（null = 光标） */
-  tool: DrawingKind | null
-  onToolChange: (kind: DrawingKind | null) => void
+  /** 当前武装的工具（null = 移动光标；'crosshair' = 十字线，bug15③） */
+  tool: ToolKind
+  onToolChange: (kind: ToolKind) => void
   /** 清空本窗全部画线 */
   onClearAll: () => void
   /**
@@ -194,13 +195,16 @@ interface Props {
    */
   drawingSync?: boolean
   onToggleSync?: () => void
+  /** bug16：锁定绘图（主窗浮动小条也提供入口） */
+  drawingsLocked?: boolean
+  onLockToggle?: () => void
   /** 参与同步的窗口数，显示在链环按钮 title 的「同步至 N 窗」提示里 */
   syncWindowCount?: number
   /** 紧凑模式（副图格子里用）：只显示光标 + 工具 + 清空 */
   compact?: boolean
 }
 
-export function DrawingToolbar({ tool, onToolChange, onClearAll, drawingSync, onToggleSync, syncWindowCount, compact = false }: Props): React.JSX.Element {
+export function DrawingToolbar({ tool, onToolChange, onClearAll, drawingSync, onToggleSync, syncWindowCount, drawingsLocked, onLockToggle, compact = false }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const [open, setOpen] = useState(false)
   const [expandedCat, setExpandedCat] = useState<Cat | null>(null)
@@ -254,6 +258,21 @@ export function DrawingToolbar({ tool, onToolChange, onClearAll, drawingSync, on
         <MousePointer2 size={12} />,
         tool === null
       )}
+      {/* bug16：锁定绘图切换（与 13 组条的锁定按钮同一状态源） */}
+      {onLockToggle &&
+        btn(
+          !!drawingsLocked,
+          () => onLockToggle(),
+          drawingsLocked
+            ? zh
+              ? '锁定绘图（已锁定：绘图不可选中/编辑）'
+              : 'Lock drawings (locked: drawings cannot be selected or edited)'
+            : zh
+              ? '锁定绘图（未锁定）'
+              : 'Lock drawings (unlocked)',
+          <LockIcon size={12} />,
+          !!drawingsLocked
+        )}
       {/* 工具浮层入口：显示当前工具名，点击展开分类面板 */}
       <button
         onClick={() => setOpen((v) => !v)}
