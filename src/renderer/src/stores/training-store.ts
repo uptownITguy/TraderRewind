@@ -401,6 +401,13 @@ interface TrainingState {
   /** bug16：锁定绘图（库 view-only）：所有图表所有绘图不可选中/拖拽/编辑，也不可画新线 */
   drawingsLocked: boolean
   setDrawingsLocked: (on: boolean) => void
+  /**
+   * 全部隐藏绘图（开关，真源在本窗 store，浮窗经 IPC 上报后由快照回显）。
+   * 开：隐藏打开瞬间已存在的所有绘图且不可选中；期间新建的线正常显示（方案1）；
+   * 关：按原 hidden 值恢复，原本就 hidden 的仍保持 hidden。
+   */
+  drawingsHidden: boolean
+  setDrawingsHidden: (on: boolean) => void
   /** 画线版本号：每次共享池变化 +1，供弹窗判断是否需要拉全量/防回环 */
   drawingsVersion: number
   /** 主图叠加指标（实例列表，同一指标可以有多个实例） */
@@ -1008,6 +1015,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   drawingMeta: new Map(),
   drawingSync: false,
   drawingsLocked: false,
+  drawingsHidden: false,
   drawingsVersion: 0,
   overlays: [],
   subPanes: [],
@@ -1781,6 +1789,11 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   /** bug16：锁定绘图——真源在本窗 store，浮窗经 IPC 上报切换后由快照回显对齐 */
   setDrawingsLocked: (on) => {
     set({ drawingsLocked: on })
+  },
+
+  /** 全部隐藏绘图——真源在本窗 store，浮窗经 IPC 上报切换后由快照回显对齐 */
+  setDrawingsHidden: (on) => {
+    set({ drawingsHidden: on })
   },
 
   applyRemoteDrawings: (drawings, version) => {

@@ -38,6 +38,7 @@ export type GroupAction =
   | 'magnet-strong'
   | 'magnet-weak'
   | 'erase-one'
+  | 'eraser'
 
 export interface GroupItem {
   key: string
@@ -72,7 +73,7 @@ export interface ToolGroup {
  * 十字线不是画线工具（bridge 收到时按 null 处理），但走同一个 tool 通道，
  * 以便跨窗同步与默认光标语义复用。
  */
-export type ToolKind = DrawingKind | 'crosshair' | null
+export type ToolKind = DrawingKind | 'crosshair' | 'eraser' | null
 
 const S = (kind: DrawingKind): string => KIND_TO_SVG[kind] || ''
 const T = (kind: DrawingKind, zh: string, en?: string): GroupItem => ({
@@ -108,8 +109,8 @@ export const GROUPS: ToolGroup[] = [
       M('dot', '圆点', 'Dot', 'dot'),
       // bug15③：原 missing 占位做成真身 —— TradingView 式十字线 + 多图联动（默认光标）
       // icon 走官方 SVG 通道（LineToolCrossLine），与工具栏其它图标同一显示逻辑
-      A('crosshair', '十字线', 'Crosshair', 'cross-line', 'crosshair'),
-      M('erase', '橡皮擦', 'Eraser', 'trash')
+      A('crosshair', '十字', 'Crosshair', 'cross-line', 'crosshair'),
+      A('erase', '橡皮擦', 'Eraser', 'cursor-eraser', 'eraser')
     ]
   },
   {
@@ -133,7 +134,6 @@ export const GROUPS: ToolGroup[] = [
       T('flat-top-bottom', '平滑顶/底', 'Flat Top/Bottom'),
       T('disjoint-channel', '不相交通道', 'Disjoint Channel'),
       T('pitchfork', '分叉线', 'Pitchfork'),
-      M('wave', '波浪尺', 'Wave Ruler', 'wave'),
       // 分叉线（B1-a 拍板保留）；其余项目独有工具已并入各自所属组，避免重复入口
       T('schiff-pitchfork', '希夫分叉线', 'Schiff Pitchfork'),
       T('modified-schiff-pitchfork', '改良希夫分叉线', 'Modified Schiff'),
@@ -142,8 +142,8 @@ export const GROUPS: ToolGroup[] = [
   },
   {
     id: 'fib',
-    zh: '斐波那契',
-    en: 'Fibonacci',
+    zh: '斐波那契/江恩',
+    en: 'Fibonacci / Gann',
     icon: S('fib-retracement'),
     items: [
       T('fib-retracement', '斐波那契回撤', 'Fib Retracement'),
@@ -179,11 +179,6 @@ export const GROUPS: ToolGroup[] = [
       T('triangle', '三角形', 'Triangle'),
       T('curve', '曲线', 'Curve'),
       T('path', '路径', 'Path'),
-      T('arrow-marker', '箭头标记', 'Arrow Marker'),
-      M('arrow-left', '向左箭头', 'Arrow Left', 'LineToolArrowMarkLeft'),
-      M('arrow-right', '向右箭头', 'Arrow Right', 'LineToolArrowMarkRight'),
-      T('arrow-mark-up', '向上箭头', 'Arrow Up'),
-      T('arrow-mark-down', '向下箭头', 'Arrow Down'),
       // 项目独有（库支持）
       T('sector', '扇形', 'Sector'),
       T('arc', '弧线', 'Arc'),
@@ -202,6 +197,12 @@ export const GROUPS: ToolGroup[] = [
       T('callout', '标注', 'Callout'),
       T('comment', '评论', 'Comment'),
       T('price-label', '价格标签', 'Price Label'),
+      // 箭头标记 5 项：TV 归 Annotation 注释类（V2 按 UI 实际分组对齐 TV）
+      T('arrow-marker', '箭头标记', 'Arrow Marker'),
+      M('arrow-left', '向左箭头', 'Arrow Left', 'LineToolArrowMarkLeft'),
+      M('arrow-right', '向右箭头', 'Arrow Right', 'LineToolArrowMarkRight'),
+      T('arrow-mark-up', '向上箭头', 'Arrow Up'),
+      T('arrow-mark-down', '向下箭头', 'Arrow Down'),
       // 项目独有（库支持）
       T('pin', '图钉', 'Pin'),
       T('signpost', '路标', 'Signpost'),
@@ -230,8 +231,9 @@ export const GROUPS: ToolGroup[] = [
       T('elliott-triangle', '艾略特三角浪', 'Elliott Triangle'),
       T('elliott-double-combo', '艾略特双组合', 'Elliott Double Combo'),
       T('elliott-triple-combo', '艾略特三组合', 'Elliott Triple Combo'),
-      T('bar-pattern', 'K 线形态复制', 'Bar Pattern'),
-      T('ghost-feed', '幽灵回放', 'Ghost Feed')
+      // 周期三兄弟：TV 把正弦线/周期循环与循环线同归 Patterns（V2 对齐）
+      T('sine-line', '正弦线', 'Sine Line'),
+      T('time-cycles', '周期循环', 'Time Cycles')
     ]
   },
   {
@@ -246,7 +248,10 @@ export const GROUPS: ToolGroup[] = [
       T('fixed-range-volume-profile', '固定范围成交量分布', 'Fixed Range Volume Profile'),
       // 项目独有（库支持）
       T('anchored-volume-profile', '锚定成交量剖面', 'Anchored Volume Profile'),
-      T('anchored-vwap', '锚定 VWAP', 'Anchored VWAP')
+      T('anchored-vwap', '锚定 VWAP', 'Anchored VWAP'),
+      // K 线形态复制 / 幽灵回放：TV 归 Predictions & Measurement（V2 对齐）
+      T('bar-pattern', 'K 线形态复制', 'Bar Pattern'),
+      T('ghost-feed', '幽灵回放', 'Ghost Feed')
     ]
   },
   {
@@ -257,10 +262,7 @@ export const GROUPS: ToolGroup[] = [
     items: [
       T('date-and-price-range', '时空尺', 'Date & Price Range'),
       T('date-range', '时间尺', 'Date Range'),
-      T('price-range', '空间尺', 'Price Range'),
-      // 项目独有（库支持）
-      T('sine-line', '正弦线', 'Sine Line'),
-      T('time-cycles', '周期循环', 'Time Cycles')
+      T('price-range', '空间尺', 'Price Range')
     ]
   },
   {
@@ -300,7 +302,7 @@ export const GROUPS: ToolGroup[] = [
     en: 'Delete',
     icon: 'trash',
     items: [
-      A('clear', '清空本窗画线', 'Clear All', 'trash', 'clear'),
+      A('clear', '清空本图表绘图', 'Clear Chart Drawings', 'trash', 'clear'),
       M('erase-one', '删除 1 个绘图', 'Delete 1 Drawing', 'trash'),
       M('erase-two', '删除 2 个指标', 'Delete 2 Indicators', 'trash'),
       M('erase-mix', '删除 1 个绘图和 2 个指标', 'Delete 1 & 2', 'trash')
@@ -322,6 +324,15 @@ export function findToolItem(kind: DrawingKind): GroupItem | undefined {
   for (const g of GROUPS) {
     const it = g.items?.find((x) => x.tool === kind)
     if (it) return it
+  }
+  return undefined
+}
+
+/** bug17：kind → 显示元数据（收藏条 tooltip 用）；组外工具返回 undefined */
+export function toolMetaOf(kind: DrawingKind): { zh: string; en: string } | undefined {
+  for (const g of GROUPS) {
+    const it = g.items?.find((x) => x.tool === kind)
+    if (it) return { zh: it.zh, en: it.en ?? it.zh }
   }
   return undefined
 }

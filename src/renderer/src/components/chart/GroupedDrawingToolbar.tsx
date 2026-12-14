@@ -30,72 +30,19 @@ import {
   EyeOff,
   Lock,
   Ruler,
-  Circle
+  Circle,
+  Star
 } from 'lucide-react'
 import clsx from 'clsx'
 import { useT } from '../../i18n'
 import { getDrawingIconById } from './drawing-icon-map'
 import { GROUPS, groupsOfTool, type GroupId, type GroupItem, type ToolGroup, type ToolKind } from './drawing-toolbar-groups'
 import { useDisplayScale } from '../../hooks/useDisplayScale'
+import { Glyph } from './drawing-glyph'
+// bug17：星标收藏 + 浮窗竖排收藏段（数据/持久化见 favorite-tools）
+import { useFavoriteTools, toggleFavoriteTool, FavoriteToolsBar } from './favorite-tools'
 
 /** 图标渲染：官方 SVG id（LineToolXxx）优先，其次 lucide 功能图标 */
-function Glyph({ icon, size = 14 }: { icon: string; size?: number }): React.JSX.Element {
-  switch (icon) {
-    case 'cursor':
-      return <MousePointer2 size={size} />
-    case 'magnet':
-    case 'magnet-on':
-      return <Magnet size={size} />
-    case 'hide':
-      return <EyeOff size={size} />
-    case 'lock':
-      return <Lock size={size} />
-    case 'sync':
-      return <Link2 size={size} />
-    case 'trash':
-      return <Trash2 size={size} />
-    case 'wave':
-      return <Ruler size={size} />
-    case 'dot':
-      return <Circle size={size} />
-    case 'crosshair': {
-      // bug15③验：十字线 icon 与其它图标同一官方 SVG 通道（LineToolCrossLine）
-      const raw = getDrawingIconById('cross-line')
-      if (raw) {
-        return (
-          <svg
-            viewBox="0 0 28 28"
-            width={size}
-            height={size}
-            fill="currentColor"
-            aria-hidden="true"
-            className="shrink-0"
-            dangerouslySetInnerHTML={{ __html: raw }}
-          />
-        )
-      }
-      return <PenLine size={size} />
-    }
-    default: {
-      const raw = getDrawingIconById(icon)
-      if (raw) {
-        return (
-          <svg
-            viewBox="0 0 28 28"
-            width={size}
-            height={size}
-            fill="currentColor"
-            aria-hidden="true"
-            className="shrink-0"
-            dangerouslySetInnerHTML={{ __html: raw }}
-          />
-        )
-      }
-      return <PenLine size={size} />
-    }
-  }
-}
-
 const LS_KEY = 'tr:drawGroupLast'
 type GroupLast = Partial<Record<GroupId, string>>
 
@@ -119,6 +66,12 @@ interface Props {
    */
   drawingsLocked?: boolean
   onLockToggle?: () => void
+  /**
+   * 全部隐藏绘图。传入即可切换（主窗本地切 / 浮窗经 IPC 上报）；不传时按钮只读。
+   * 隐藏 = 遮盖当前所有绘图且不可选中；期间新建的线正常显示，关闭后老线恢复。
+   */
+  drawingsHidden?: boolean
+  onHideToggle?: () => void
   onClearAll: () => void
   /** 同步开关状态；传入后显示第 12 组链环按钮 */
   drawingSync?: boolean
@@ -135,9 +88,12 @@ export function GroupedDrawingToolbar({
   onToggleSync,
   syncWindowCount,
   drawingsLocked,
-  onLockToggle
+  onLockToggle,
+  drawingsHidden,
+  onHideToggle
 }: Props): React.JSX.Element {
   const { t, locale } = useT()
+  const fav = useFavoriteTools()
   const zh = locale !== 'en'
   const [hoverGroup, setHoverGroup] = useState<GroupId | null>(null)
   const [openGroup, setOpenGroup] = useState<GroupId | null>(null)
@@ -174,7 +130,12 @@ export function GroupedDrawingToolbar({
   // 工具被选中时记住「该组上次用的工具」；一次性工具画完 tool 归 null，记忆保留。
   // bug15③验：十字线也算光标组的一次使用——组按钮 icon 跟随切换（与其它组同一逻辑）。
   useEffect(() => {
-    if (!tool) return
+    // null = 用户显式选了「移动」：也要写光标组记忆（'move'），否则选过十字线后
+    // lastTool.cursor 永久卡在 crosshair，组按钮图标切不回 MousePointer2。
+    if (tool === null) {
+      setLastTool((prev) => (prev.cursor === 'move' ? prev : { ...prev, cursor: 'move' }))
+      return
+    }
     if (tool === 'crosshair') {
       setLastTool((prev) => (prev.cursor === 'crosshair' ? prev : { ...prev, cursor: 'crosshair' }))
       return
@@ -282,7 +243,16 @@ export function GroupedDrawingToolbar({
   const groupIcon = (g: ToolGroup): string => {
     const remembered = lastTool[g.id]
     if (remembered) {
-      if (g.id === 'cursor' && remembered === 'crosshair') return 'cross-line'
+      if (g.id === 'cursor') {
+        // 光标组图标直接反映当前选中的模式，与移动/十字线切换即时同步：
+        // crosshair → 自绘十字线；move → MousePointer2（移动图标，样式不变）；
+        // 当前正武装其它画线工具时按记忆回退。
+        if (tool === 'crosshair') return 'cross-line'
+        if (tool === 'eraser') return 'cursor-eraser'
+        if (tool === null) return 'cursor'
+        if (remembered === 'crosshair') return 'cross-line'
+        if (remembered === 'move') return 'cursor'
+      }
       const it = g.items?.find((x) => x.tool === remembered)
       if (it) return it.icon
     }
@@ -306,7 +276,11 @@ export function GroupedDrawingToolbar({
       return `${zh ? g.zh : g.en}（${drawingsLocked ? '已锁定：绘图不可选中/编辑' : '未锁定'}）`
     }
     if (g.action === 'hide') {
-      return `${zh ? g.zh : g.en}（当前版本未提供）`
+      return `${zh ? g.zh : g.en}（${drawingsHidden ? '已隐藏：绘图不可见且不可选中' : '显示所有绘图'}）${onHideToggle ? '' : '（在主图表切换）'}`
+    }
+    // 「删除」组：flyout 标题保持组名「删除」，但按钮 tooltip 说明它管的是绘图和指标
+    if (g.id === 'trash') {
+      return zh ? '删除绘图和指标' : 'Delete Drawings & Indicators'
     }
     const remembered = lastTool[g.id]
     const it = g.items?.find((x) => x.tool === remembered) ?? g.items?.find((x) => x.tool && !x.missing)
@@ -317,14 +291,15 @@ export function GroupedDrawingToolbar({
     if (g.id === 'sync') return !!drawingSync
     // bug16：锁定绘图点亮「锁定」组
     if (g.id === 'lock') return !!drawingsLocked
-    // bug15③：十字线模式点亮「光标」组
-    if (g.id === 'cursor') return tool === 'crosshair'
+    if (g.id === 'hide') return !!drawingsHidden
+    // bug15③：十字线模式点亮「光标」组；橡皮擦（光标组内的工具）也点亮
+    if (g.id === 'cursor') return tool === 'crosshair' || tool === 'eraser'
     if (!tool) return false
     return groupsOfTool(tool as DrawingKind).includes(g.id)
   }
 
   /** 点按钮本体：直接武装该组上次工具；已是该工具则解除 */
-  const armGroupTool = (g: ToolGroup): void => {
+  const armGroupTool = (g: ToolGroup, rect: DOMRect): void => {
     if (g.action === 'sync') {
       onToggleSync?.()
       return
@@ -334,11 +309,15 @@ export function GroupedDrawingToolbar({
       onLockToggle?.()
       return
     }
-    if (g.action === 'hide') return
+    if (g.action === 'hide') {
+      onHideToggle?.()
+      return
+    }
     if (!g.items?.length) return
     const remembered = lastTool[g.id]
-    // bug15③验：光标组上次用的是十字线 → 点组按钮切十字线模式
-    if (g.id === 'cursor' && remembered === 'crosshair') {
+    // 光标组（上次是十字线或移动）→ 点组按钮在「移动 ↔ 十字线」间切换。
+    // 记住两种状态，图标才会随 tool 切换；移动图标本身仍是 MousePointer2。
+    if (g.id === 'cursor' && (remembered === 'crosshair' || remembered === 'move')) {
       onToolChange(tool === 'crosshair' ? null : 'crosshair')
       setOpenGroup(null)
       setMenuAnchor(null)
@@ -347,7 +326,18 @@ export function GroupedDrawingToolbar({
     const item =
       (remembered ? g.items.find((x) => x.tool === remembered && !x.missing) : undefined) ??
       g.items.find((x) => x.tool && !x.missing)
-    if (!item?.tool) return
+    // 纯 action 组（如「删除」）：组内无可武装的画线工具，点本体开关该组菜单——
+    // 第一次弹、第二次关（与点箭头同一开关语义）。锚点取同行箭头槽 rect，位置一致。
+    if (!item?.tool) {
+      if (openGroup === g.id) {
+        setOpenGroup(null)
+        setMenuAnchor(null)
+      } else {
+        setMenuAnchor(rect)
+        setOpenGroup(g.id)
+      }
+      return
+    }
     onToolChange(tool === item.tool ? null : item.tool)
     setOpenGroup(null)
     setMenuAnchor(null)
@@ -373,6 +363,9 @@ export function GroupedDrawingToolbar({
     } else if (it.action === 'crosshair') {
       // bug15③：十字线模式（默认光标），与画线工具走同一个 tool 通道
       onToolChange(tool === 'crosshair' ? null : 'crosshair')
+    } else if (it.action === 'eraser') {
+      // 橡皮擦：连续删除工具，与画线工具走同一个 tool 通道（跨窗真源）
+      onToolChange(tool === 'eraser' ? null : 'eraser')
     } else if (it.action === 'clear') {
       onClearAll()
     }
@@ -423,13 +416,36 @@ export function GroupedDrawingToolbar({
                 'mx-1 flex w-[calc(100%-8px)] items-center gap-1.5 rounded px-1.5 text-left text-[10.5px] transition-colors',
                 it.missing
                   ? 'cursor-not-allowed text-[var(--text-faint)]'
-                  : (it.tool && tool === it.tool) || (it.action === 'crosshair' && tool === 'crosshair')
+                  : (it.tool && tool === it.tool) ||
+                      (it.action === 'crosshair' && tool === 'crosshair') ||
+                      (it.action === 'cursor' && tool === null)
                     ? 'bg-[var(--c-accent)] text-white'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
               )}
             >
               <Glyph icon={it.icon} size={m.flyoutIcon} />
               <span className="min-w-0 flex-1 truncate">{label(it)}</span>
+              {/* bug17：星标收藏（一次点击切换；missing 项不可收藏） */}
+              {it.tool && !it.missing && (
+                <span
+                  role="button"
+                  tabIndex={-1}
+                  title={fav.includes(it.tool) ? '取消收藏' : '加入收藏'}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (it.tool) toggleFavoriteTool(it.tool)
+                  }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className={clsx(
+                    'shrink-0 cursor-pointer p-0.5',
+                    fav.includes(it.tool)
+                      ? 'text-[var(--c-accent)]'
+                      : 'text-[var(--text-faint)] hover:text-[var(--c-accent)]'
+                  )}
+                >
+                  <Star size={11} fill={fav.includes(it.tool) ? 'currentColor' : 'none'} />
+                </span>
+              )}
               {it.missing && (
                 <span className="shrink-0 rounded border border-[var(--border-strong)] px-1 text-[9px] leading-[13px] text-[var(--text-faint)]">
                   缺
@@ -482,9 +498,15 @@ export function GroupedDrawingToolbar({
               <span aria-hidden="true" style={{ width: m.slot, height: m.btn }} className="shrink-0" />
               <button
                 type="button"
-                onClick={() => armGroupTool(g)}
+                onClick={(e) => {
+                  // 弹 flyout 时锚点取同行箭头槽（与点箭头同一位置）；无该槽时退回按钮自身
+                  const anchor =
+                    e.currentTarget.parentElement?.querySelector<HTMLElement>('[data-flyout-anchor]') ??
+                    e.currentTarget
+                  armGroupTool(g, anchor.getBoundingClientRect())
+                }}
                 aria-pressed={isGroupActive(g)}
-                aria-disabled={g.action === 'hide' || (g.action === 'sync' && !onToggleSync) || (g.action === 'lock' && !onLockToggle)}
+                aria-disabled={(g.action === 'hide' && !onHideToggle) || (g.action === 'sync' && !onToggleSync) || (g.action === 'lock' && !onLockToggle)}
                 title={groupTitle(g)}
                 style={{ width: m.btn, height: m.btn }}
                 className={clsx(
@@ -493,19 +515,27 @@ export function GroupedDrawingToolbar({
                     ? g.id === 'sync'
                       ? 'bg-[var(--c-accent-tint)] text-[var(--c-accent)]'
                       : 'bg-[var(--c-accent)] text-white'
-                    : g.action === 'hide' || (g.action === 'lock' && !onLockToggle)
+                    : (g.action === 'hide' && !onHideToggle) || (g.action === 'lock' && !onLockToggle)
                       ? 'text-[var(--text-faint)] hover:bg-[var(--surface-3)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
                 )}
               >
                 {g.action === 'sync' && !drawingSync ? (
                   <Link2Off size={m.icon} />
+                ) : g.id === 'hide' ? (
+                  // 全部隐藏：两态双图标（隐藏=闭眼 / 显示=睁眼）
+                  <Glyph icon={drawingsHidden ? 'hide' : 'hide-off'} size={m.icon} />
+                ) : g.id === 'lock' ? (
+                  // 锁定绘图：两态双图标（锁定=闭琐 / 未锁=开锁）
+                  <Glyph icon={drawingsLocked ? 'lock' : 'lock-off'} size={m.icon} />
                 ) : (
                   <Glyph icon={groupIcon(g)} size={m.icon} />
                 )}
               </button>
-              {/* 右箭头槽常驻占位：所有行都渲染（无子菜单行仅空槽），工具图标位置永不变化、不盖图标 */}
+              {/* 右箭头槽常驻占位：所有行都渲染（无子菜单行仅空槽），工具图标位置永不变化、不盖图标。
+                  data-flyout-anchor：点按钮本体弹 flyout 时复用此槽的 rect，与点箭头位置一致。 */}
               <span
+                data-flyout-anchor={hasItems ? '1' : undefined}
                 aria-hidden={!hasItems}
                 style={{ width: m.slot, height: m.btn }}
                 className="flex shrink-0 items-center justify-center"

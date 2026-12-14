@@ -84,6 +84,18 @@ export class DrawingBridge {
   private revealTime: number | null = null
   /** 被临时隐藏的线 → 隐藏前的原始 hidden 值（用于前进回去原位恢复） */
   private readonly revealHidden = new Map<string, boolean | undefined>()
+  /**
+   * 全部隐藏：被「全部隐藏」开关遮盖的线 → 隐藏前的原始 hidden 值。
+   * 与 revealHidden 分开维护，互不干扰（Q3 揭示门控 vs 用户主动全隐藏）。
+   * 只记录打开开关那一刻已存在的线——期间新建的线不进此表（方案1），正常显示。
+   */
+  private readonly hideAllHidden = new Map<string, boolean | undefined>()
+  /**
+   * 锁定绘图模式：开 → 现有线 + 之后落笔的新线都打 locked:true（可看可选、拖不动删不掉）；
+   * 仍保持 interactive=true 以允许新增绘图。locked 是库内部临时标记，不写进宿主数据
+   * （drawingsLocked 全局开关不持久化，若把 locked 存盘会重启后「线锁着但开关显示未锁」）。
+   */
+  private lockedMode = false
   /** 宿主接管的 dblclick 监听所在元素（销毁时移除） */
   private dblClickEl: HTMLElement | null = null
   private readonly onHostDblClick = (e: MouseEvent): void => {
@@ -94,15 +106,35 @@ export class DrawingBridge {
     if (id) this.opts.onDblClickDrawing(id, e.clientX, e.clientY)
   }
 
-  /** 库内部列表 → 宿主列表：剔除 Q3 的临时隐藏标记，宿主数据永不带上它 */
+  /**
+   * 库内部列表 → 宿主列表：剔除所有「库内部临时标记」，宿主数据永不带上它们。
+   * 三类：① Q3 揭示门控 hidden ② 用户全部隐藏 hidden ③ 锁定绘图 locked。
+   * 否则这些临时状态会污染 store/持久化数据（如重启后「线锁着但开关显示未锁」、
+   * 清空后隐藏线 revive）。locked 无条件剔除——宿主从不需要它，靠全局开关重建。
+   */
   private sanitizeForHost(list: readonly unknown[]): unknown[] {
-    if (this.revealHidden.size === 0) return [...list]
+    const hasGates = this.revealHidden.size > 0 || this.hideAllHidden.size > 0
+    const hasLocked = list.some((d) => (d as { locked?: boolean }).locked != null)
+    if (!hasGates && !hasLocked) return [...list]
     return list.map((d) => {
-      const id = (d as { id?: string })?.id
-      if (!id || !this.revealHidden.has(id)) return d
-      const original = this.revealHidden.get(id)
-      const { hidden: _ignored, ...rest } = d as Record<string, unknown>
-      return original === undefined ? rest : { ...rest, hidden: original }
+      let out = d as Record<string, unknown>
+      // 剔除 locked（锁定是库内部临时态，不进宿主数据）
+      if ('locked' in out) {
+        const { locked: _lockedIgnored, ...rest } = out
+        out = rest
+      }
+      const id = out.id as string | undefined
+      if (id && hasGates) {
+        // 两条线都命中时以 hideAllHidden 为准（用户主动全隐藏是更外层的状态）
+        const inHideAll = this.hideAllHidden.has(id)
+        const inReveal = this.revealHidden.has(id)
+        if (inHideAll || inReveal) {
+          const original = inHideAll ? this.hideAllHidden.get(id) : this.revealHidden.get(id)
+          const { hidden: _hiddenIgnored, ...rest } = out
+          out = original === undefined ? rest : { ...rest, hidden: original }
+        }
+      }
+      return out
     })
   }
 
@@ -157,6 +189,59 @@ export class DrawingBridge {
     if (changed) this.manager.redraw()
   }
 
+  /**
+   * 重新应用「全部隐藏」门控：把 hideAllHidden 里仍存活的线重新 setHidden(true)。
+   * 用于 syncFromHost 之后——宿主干净数据 update 会冲掉临时隐藏标记（清空场景尤甚）。
+   * 只处理已记录的线，不新增（方案1：隐藏期间新建的线不进集合、正常显示）。
+   * 用 syncing 抑制回发；不写 lastExportJson（宿主视角的数据始终干净）。
+   */
+  private applyHideAllGate(): void {
+    if (this.hideAllHidden.size === 0) return
+    let changed = false
+    this.syncing = true
+    try {
+      // 只遍历 id（原值由 Map 保留，供 setAllHidden(false) 恢复，这里不用）
+      for (const id of Array.from(this.hideAllHidden.keys())) {
+        const cur = this.manager.get(id) as (LwcDrawing & { hidden?: boolean }) | null
+        if (!cur) {
+          // 线已被删（如清空），移除残留记录，避免关隐藏时误恢复
+          this.hideAllHidden.delete(id)
+          continue
+        }
+        if (cur.hidden !== true) {
+          this.manager.setHidden(id, true)
+          changed = true
+        }
+      }
+    } finally {
+      this.syncing = false
+    }
+    if (changed) this.manager.redraw()
+  }
+
+  /**
+   * 锁定门控重建：锁定模式下把所有 unlocked 的线打 locked:true（含新落笔的线）。
+   * 用于 ① change 回发前（新线落笔）② syncFromHost 之后（宿主干净数据 update 会冲掉 locked）。
+   * 与 setLocked 的区别：setLocked 负责开/关整体并清除；本方法只在 lockedMode 开时补齐。
+   */
+  private applyLockedGate(): void {
+    if (!this.lockedMode) return
+    let changed = false
+    this.syncing = true
+    try {
+      for (const d of this.manager.drawings() as LwcDrawing[]) {
+        const cur = this.manager.get(d.id) as (LwcDrawing & { locked?: boolean }) | null
+        if (cur && !cur.locked) {
+          this.manager.update({ ...cur, locked: true } as LwcDrawing)
+          changed = true
+        }
+      }
+    } finally {
+      this.syncing = false
+    }
+    if (changed) this.manager.redraw()
+  }
+
   constructor(
     chart: IChartApi,
     series: ISeriesApi<SeriesType>,
@@ -184,6 +269,8 @@ export class DrawingBridge {
       // 用户新落笔/编辑后重新门控，防止新画的回归线越过揭示时间还显示。
       // 门控内部会 update hidden，使库 list 换成新数组，所以这里重取最新列表。
       this.applyRevealGate()
+      // 锁定模式下，新落笔的线也自动打 locked（X 方案：新增即锁定态）
+      this.applyLockedGate()
       const clean = this.sanitizeForHost(this.manager.drawings())
       this.lastExportJson = JSON.stringify(clean)
       this.opts.onChange(clean)
@@ -228,14 +315,65 @@ export class DrawingBridge {
   }
 
   /**
-   * bug16：锁定绘图（库 view-only 开关）。
-   * 关闭交互时库会清除当前选中、半放置的笔点、hover 和预览光标；
-   * 武装工具与画线数据保留——但 view-only 下画不出来、点不中，自然不可删除/修改。
-   * 锁定同时解除武装（TV 习惯：锁定后工具栏回到无武装态）。
+   * 锁定绘图（新语义）：允许继续落笔，但所有线（现有 + 新增）都是 locked 态——
+   * 可看、可选中查看，但拖不动、删不掉（库 locked:true 原生行为，X 方案）。
+   * 不再用 view-only（旧版连新线都画不了）。locked 仅库内部，不写宿主数据，
+   * 靠本开关在 setLocked/applyLockedGate 时重建。解锁时清除所有线的 locked（Q4）。
    */
   setLocked(on: boolean): void {
-    this.manager.setInteractive(!on)
-    if (on) this.manager.setTool(null)
+    this.lockedMode = on
+    this.syncing = true
+    try {
+      for (const d of this.manager.drawings() as LwcDrawing[]) {
+        const cur = this.manager.get(d.id) as (LwcDrawing & { hidden?: boolean; locked?: boolean }) | null
+        if (!cur) continue
+        if (on) {
+          if (!cur.locked) this.manager.update({ ...cur, locked: true } as LwcDrawing)
+        } else if (cur.locked) {
+          const { locked: _ignored, ...rest } = cur as Record<string, unknown>
+          this.manager.update(rest as LwcDrawing)
+        }
+      }
+    } finally {
+      this.syncing = false
+    }
+    this.manager.redraw()
+  }
+
+  /**
+   * 全部隐藏绘图（方案1）：开 → 遮盖当前已存在的所有线（记原 hidden 值、setHidden true）；
+   * 关 → 按原值恢复（原本就 hidden 的仍 hidden）。期间新建的线不进 hideAllHidden，
+   * 因此正常显示、关闭隐藏后老线才回来。仅改库内部 hidden，抑制 change 回发——
+   * 宿主持久化的 drawings 永不带上这个临时隐藏标记（与 Q3 揭示门控同口径）。
+   */
+  setAllHidden(on: boolean): void {
+    const all = this.manager.drawings() as LwcDrawing[]
+    this.syncing = true
+    try {
+      if (on) {
+        for (const d of all) {
+          if (this.hideAllHidden.has(d.id)) continue
+          const cur = this.manager.get(d.id) as (LwcDrawing & { hidden?: boolean }) | null
+          if (!cur) continue
+          this.hideAllHidden.set(d.id, cur.hidden)
+          this.manager.setHidden(d.id, true)
+        }
+      } else {
+        for (const [id, original] of Array.from(this.hideAllHidden)) {
+          this.hideAllHidden.delete(id)
+          const cur = this.manager.get(id) as (LwcDrawing & { hidden?: boolean }) | null
+          if (!cur) continue // 期间被删的线跳过
+          if (original === undefined) {
+            const { hidden: _ignored, ...rest } = cur as Record<string, unknown>
+            this.manager.update(rest as LwcDrawing)
+          } else {
+            this.manager.setHidden(id, original)
+          }
+        }
+      }
+    } finally {
+      this.syncing = false
+    }
   }
 
   /**
@@ -298,6 +436,12 @@ export class DrawingBridge {
     }
     // 宿主列表可能新增了回归线，按当前揭示时间重新门控并把指纹写回宿主口径
     this.applyRevealGate()
+    // 全隐藏门控重建：syncFromHost 用宿主干净数据 update 时，会把被「全部隐藏」
+    // 临时标记的线恢复可见（宿主数据不含临时 hidden）。清空等操作触发同步后必须
+    // 重新隐藏——否则隐藏的绘图会冒出来。放在 reveal 之后，全隐藏是更外层状态。
+    this.applyHideAllGate()
+    // 锁定门控重建：宿主干净数据 update 会冲掉临时 locked，锁定开着时补齐
+    this.applyLockedGate()
     return migrated !== null && migrated.migrated > 0
   }
 
@@ -337,6 +481,20 @@ export class DrawingBridge {
 
   remove(id: string): void {
     this.manager.remove(id)
+  }
+
+  /**
+   * 橡皮擦：删掉当前悬停命中的绘图，返回是否真的删了。
+   * TV 标准：跳过 locked 绘图（锁定就是防误删）；隐藏线 hit-test 本就命中不到，自然不删。
+   * 走 manager.remove 会触发 change 回发，跨窗同步自动生效。
+   */
+  eraseHovered(): boolean {
+    const id = this.manager.hoveredId()
+    if (!id) return false
+    const d = this.manager.get(id) as (LwcDrawing & { locked?: boolean }) | null
+    if (!d || d.locked) return false
+    this.manager.remove(id)
+    return true
   }
 
   get(id: string): unknown {

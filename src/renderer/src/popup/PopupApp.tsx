@@ -8,7 +8,9 @@
 // ============================================================
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { GripHorizontal } from 'lucide-react'
 import { SecondaryChart } from '../components/chart/SecondaryChart'
+import { FavoriteToolsBar } from '../components/chart/favorite-tools'
 import type { PendingOrderView } from '../components/chart/ReplayChart'
 import type { Position, ClosedTrade } from '../stores/training-store'
 import {
@@ -91,6 +93,78 @@ export function PopupApp(): React.JSX.Element {
   const [tool, setTool] = useState<ToolKind>('crosshair')
   // bug16：锁定绘图（快照下发；浮窗点击经 IPC 上报主窗，真源在主窗 store）
   const [locked, setLocked] = useState(false)
+  // 全部隐藏绘图（快照下发；浮窗点击经 IPC 上报主窗，真源在主窗 store）
+  const [hidden, setHidden] = useState(false)
+  // bug17：浮窗收藏条形态——null = 吸附在顶栏（横排）；{x,y} = 浮动在图表区（可拖动/拖回）
+  // bug17②：detached 位置不再持久化——每次弹出浮窗收藏条默认吸附顶栏，
+  // 拖出仅本会话有效（旧持久化会让顶栏收藏条「消失」在残留坐标上）
+  const [favDetached, setFavDetached] = useState<{ x: number; y: number } | null>(null)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const favAttachedRef = useRef<HTMLDivElement | null>(null)
+  const favDetachedRef = useRef<{ x: number; y: number } | null>(favDetached)
+  favDetachedRef.current = favDetached
+  const favDragRef = useRef<{ offX: number; offY: number } | null>(null)
+  /** 溢出自动浮动只提醒一次；用户拖回顶栏后不再自动弹出，直到收藏项变化 */
+  const favAutoSuppressRef = useRef(false)
+
+  /** 从顶栏拖出：pointerdown 即转 detached（面板顶=把手位置），后续 pointermove 跟手 */
+  const startFavDrag = useCallback(
+    (e: React.PointerEvent): void => {
+      e.preventDefault()
+      e.stopPropagation()
+      const host = rootRef.current
+      if (!host) return
+      const handle = e.currentTarget as HTMLElement
+      const panel = handle.closest('[data-fav-panel]') as HTMLElement | null
+      const hr = host.getBoundingClientRect()
+      const pr = (panel ?? handle).getBoundingClientRect()
+      favDragRef.current = { offX: e.clientX - pr.left, offY: e.clientY - pr.top }
+      setFavDetached({ x: pr.left - hr.left, y: pr.top - hr.top })
+      const onMove = (ev: PointerEvent): void => {
+        const drag = favDragRef.current
+        const h2 = rootRef.current
+        if (!drag || !h2) return
+        const h = h2.getBoundingClientRect()
+        const y = ev.clientY - h.top - drag.offY
+        if (y < 26) {
+          // 拖回顶栏：吸附（并抑制溢出自动弹出，直到收藏项变化）
+          favAutoSuppressRef.current = true
+          setFavDetached(null)
+          return
+        }
+        const x = ev.clientX - h.left - drag.offX
+        const nx = Math.max(0, Math.min(x, h.width - 220))
+        const ny = Math.max(26, Math.min(y, h.height - 40))
+        setFavDetached({ x: nx, y: ny })
+      }
+      const onUp = (): void => {
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        // bug17②：不持久化——拖出仅本会话有效，重开浮窗回顶栏
+      }
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+    },
+    []
+  )
+
+  // 溢出检测：吸附态下收藏条放不下 → 自动浮到图表区右上（用户拖回后不再自动，直到收藏项变化）
+  useEffect(() => {
+    if (favDetached) return
+    const el = favAttachedRef.current
+    if (!el) return
+    const check = (): void => {
+      if (favAutoSuppressRef.current) return
+      if (el.scrollWidth > el.clientWidth + 2) {
+        const hr = rootRef.current?.getBoundingClientRect()
+        setFavDetached({ x: Math.max(0, (hr?.width ?? 420) - 250), y: 44 })
+      }
+    }
+    check()
+    const ro = new ResizeObserver(check)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [favDetached])
   // 焦点窗高亮 + 参与同步的窗口数（来自主进程广播）
   const [isFocusedPane, setIsFocusedPane] = useState(false)
   const [syncWindowCount, setSyncWindowCount] = useState(1)
@@ -158,6 +232,13 @@ export function PopupApp(): React.JSX.Element {
     window.api.reportDrawingsLocked(next)
     if (next) setToolGlobal('crosshair')
   }, [locked, setToolGlobal])
+
+  /** 浮窗点「全部隐藏」按钮——本地乐观切换 + 上报主窗（快照回显对齐） */
+  const toggleDrawingsHidden = useCallback((): void => {
+    const next = !hidden
+    setHidden(next)
+    window.api.reportDrawingsHidden(next)
+  }, [hidden])
 
 
   // 主题/时区/语言：与主窗口同一套（设置经 IPC 读，会话时区随快照）
@@ -255,6 +336,8 @@ export function PopupApp(): React.JSX.Element {
       const snapTool = (s.drawingTool ?? null) as ToolKind | null
       // bug16：锁定绘图快照回显（真源在主窗 store）
       setLocked(!!s.drawingsLocked)
+      // 全部隐藏绘图快照回显（真源在主窗 store）
+      setHidden(!!s.drawingsHidden)
       const pending = toolIntentRef.current
       // 主窗没响应（例如正在关闭）时也不能一直挡着后续快照
       if (pending && performance.now() - pending.at > 1000) toolIntentRef.current = null
@@ -591,6 +674,11 @@ export function PopupApp(): React.JSX.Element {
     publishDrawings(shared, owners)
   }, [publishDrawings, pushPaneState])
 
+  /** 接收主窗转来的清空请求（焦点在本浮窗时，主窗工具栏点删除会转发到这里） */
+  useEffect(() => {
+    return window.api.onPopupClear(() => clearFocusedDrawings())
+  }, [clearFocusedDrawings])
+
   /** 浮窗抬头「跟随 / 独立」：切本窗状态并回写主窗格子，与分屏同一套语义 */
   const toggleFollow = useCallback((): void => {
     const next = !followRef.current
@@ -784,6 +872,8 @@ export function PopupApp(): React.JSX.Element {
         syncWindowCount={syncWindowCount}
         drawingsLocked={locked}
         onLockToggle={toggleDrawingsLock}
+        drawingsHidden={hidden}
+        onHideToggle={toggleDrawingsHidden}
       />
       </div>
       <div className="min-w-0 flex-1">
@@ -818,7 +908,8 @@ export function PopupApp(): React.JSX.Element {
           )
           drawingsRef.current = r.display
           setDrawings(r.display)
-          if (r.changed && syncOn) {
+          // 同步关时删共享线也要广播（归属不随开关变）——否则其它窗副本残留
+          if (r.changed && (syncOn || r.removedShared)) {
             const { shared, owners } = splitByScope(r.display, drawingMetaRef.current)
             publishDrawings(shared, owners)
           } else {
@@ -830,6 +921,7 @@ export function PopupApp(): React.JSX.Element {
         // bug15③验：浮窗同样以十字线模式参与跨图联动
         crosshairMode={tool === 'crosshair'}
         drawingsLocked={locked}
+        drawingsHidden={hidden}
         onToolChange={setToolGlobal}
         onIndicatorParams={onIndicatorParams}
         onIndicatorColor={onIndicatorColor}
@@ -873,6 +965,24 @@ export function PopupApp(): React.JSX.Element {
             onAdd={onAddLocalIndicator}
           />
         }
+        headerFavoriteBar={
+          !favDetached ? (
+            <div
+              ref={favAttachedRef}
+              data-fav-panel
+              className="flex items-center gap-0.5"
+            >
+              <span
+                onPointerDown={startFavDrag}
+                title="拖动收藏条（拖到图表区浮动，拖回顶栏吸附）"
+                className="flex h-6 w-4 shrink-0 cursor-grab items-center justify-center text-[var(--text-faint)] active:cursor-grabbing"
+              >
+                <GripHorizontal size={11} />
+              </span>
+              <FavoriteToolsBar tool={tool} onToolChange={setToolGlobal} />
+            </div>
+          ) : null
+        }
       />
       </div>
       </div>
@@ -887,16 +997,34 @@ export function PopupApp(): React.JSX.Element {
       )}
       </div>
     )
-  }, [snapshot, rawBars, tf, follow, overlays, subPanes, drawings, drawingSync, tool, pendingView, positions, closedTrades, focusedTrade, riskPnlLabel, submit, pushPaneState, onAddLocalIndicator, toolbarW, toggleFollow, publishDrawings, clearFocusedDrawings, setToolGlobal, requestSyncToggle, isFocusedPane, syncWindowCount, t, onIndicatorParams, onIndicatorColor, onIndicatorReset, onIndicatorRemove, onIndicatorHidden, popupRecenterSeq])
+  }, [snapshot, rawBars, tf, follow, overlays, subPanes, drawings, drawingSync, tool, pendingView, positions, closedTrades, focusedTrade, riskPnlLabel, submit, pushPaneState, onAddLocalIndicator, toolbarW, toggleFollow, publishDrawings, clearFocusedDrawings, setToolGlobal, requestSyncToggle, isFocusedPane, syncWindowCount, t, onIndicatorParams, onIndicatorColor, onIndicatorReset, onIndicatorRemove, onIndicatorHidden, popupRecenterSeq, favDetached, startFavDrag])
 
   return (
     <div
+      ref={rootRef}
       className={clsx(
-        'flex h-screen flex-col overflow-hidden bg-[var(--surface-0)] text-[var(--text-primary)]',
+        'relative flex h-screen flex-col overflow-hidden bg-[var(--surface-0)] text-[var(--text-primary)]',
         isFocusedPane && 'ring-1 ring-inset ring-[var(--c-accent)]'
       )}
     >
       {view}
+      {/* bug17：浮窗收藏条浮动态（从顶栏拖出后；拖回顶栏吸附） */}
+      {favDetached && (
+        <div
+          data-fav-panel
+          className="absolute z-40 flex items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)]/95 p-0.5 shadow-lg backdrop-blur"
+          style={{ left: favDetached.x, top: favDetached.y }}
+        >
+          <span
+            onPointerDown={startFavDrag}
+            title="拖动收藏条（拖到顶栏可吸附）"
+            className="flex h-6 w-4 shrink-0 cursor-grab items-center justify-center text-[var(--text-faint)] active:cursor-grabbing"
+          >
+            <GripHorizontal size={11} />
+          </span>
+          <FavoriteToolsBar tool={tool} onToolChange={setToolGlobal} />
+        </div>
+      )}
       {/* V25：与主窗同一份共享备注框；草稿真源在主窗，这里只做乐观镜像 */}
       <NoteModal
         ref={noteModalRef}

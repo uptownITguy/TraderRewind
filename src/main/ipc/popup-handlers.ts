@@ -148,6 +148,13 @@ export function registerPopupHandlers(
    * 焦点上报：任意窗取得焦点时调用。主窗内切格子、浮窗 focus 都走这里。
    * 主进程记录后广播给所有窗（含主窗），用于焦点高亮 + 画线广播源门控。
    */
+  // 清空绘图跨窗转发：主窗工具栏在焦点为浮窗时请求 → 单投到该浮窗执行本地清空
+  ipcMain.on(IPC.CLEAR_POPUP_DRAWINGS, (_e, paneId: string) => {
+    if (!isMainSender(_e.sender)) return
+    if (!paneId || typeof paneId !== 'string') return
+    manager.sendToPane(paneId as never, IPC.CLEAR_POPUP_DRAWINGS_EXEC)
+  })
+
   ipcMain.on(IPC.FOCUS_PANE_REPORT, (_e, paneId: string) => {
     if (!paneId || typeof paneId !== 'string') return
     manager.setFocus(paneId)
@@ -184,6 +191,13 @@ export function registerPopupHandlers(
     if (isMainSender(e.sender)) return
     const main = getMainWindow()
     if (main && !main.isDestroyed()) main.webContents.send(IPC.LOCK_DRAWINGS_REPORT, !!on)
+  })
+
+  // ----- 全部隐藏绘图上报表（浮窗 → 主窗，真源在主窗 store，经快照回显） -----
+  ipcMain.on(IPC.HIDE_DRAWINGS_REPORT, (e, on: unknown) => {
+    if (isMainSender(e.sender)) return
+    const main = getMainWindow()
+    if (main && !main.isDestroyed()) main.webContents.send(IPC.HIDE_DRAWINGS_REPORT, !!on)
   })
 
   // ----- 下单意图中继 -----

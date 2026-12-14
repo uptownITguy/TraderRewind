@@ -43,6 +43,9 @@ const popupManager = new PopupManager((ev) => {
     mainWindow.webContents.send(IPC.WINDOW_POPUP_EVENT, ev)
   }
 })
+// 优化1：注入主窗引用（浮窗跨屏判定基准 = 主窗当前所在屏）。
+// mainWindow 在 whenReady 里才创建，构造时拿不到，故用 provider 延迟取值。
+popupManager.setMainWindowProvider(() => mainWindow)
 // 弹窗格子的周期/指标/画线状态：主进程收到后转给主窗口（同一通道名，方向不同）
 popupManager.notifyMainPaneState = (paneId, state) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -104,6 +107,10 @@ function createWindow(): void {
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show()
   })
+
+  // 优化1：主窗被拖动 → 重判所有浮窗（浮窗与主窗不同屏则最大化）。
+  // 用 debounce（PopupManager 内部 500ms），避免主窗拖动中反复横跳。
+  mainWindow.on('moved', () => popupManager.onMainWindowMoved())
 
   // 主窗口关掉 = 会话结束：全部弹窗跟随关闭（TV 语义）
   mainWindow.on('closed', () => {

@@ -133,6 +133,25 @@ export function isValidColor(v: unknown): v is string {
   return typeof v === 'string' && (HEX_RE.test(v) || RGBA_RE.test(v))
 }
 
+/**
+ * 「白灰涨跌」方案的两套配色：深底用白涨灰跌，浅底用中灰涨深灰跌（阳浅阴深）。
+ * 浅底对比度：涨 #6b7280 ≈ 4.8:1、跌 #1f2937 ≈ 14.7:1，均可见（纯白在白底为 1:1 看不见）。
+ * 通过 normalizeTheme 按背景亮度自动切换，三端（主窗/副图/浮窗）共用同一函数故天然一致。
+ */
+const MONO_UP_DOWN = {
+  dark: { up: '#ffffff', down: '#757575' },
+  light: { up: '#6b7280', down: '#1f2937' }
+} as const
+
+function isMonoUpDown(up: string, down: string): boolean {
+  const u = up.toLowerCase()
+  const d = down.toLowerCase()
+  return (
+    (u === MONO_UP_DOWN.dark.up && d === MONO_UP_DOWN.dark.down) ||
+    (u === MONO_UP_DOWN.light.up && d === MONO_UP_DOWN.light.down)
+  )
+}
+
 /** 背景亮度 > 0.5 视为浅色背景（bug15③验二：十字线默认色跟随主题用） */
 function isLightBackground(bg: string): boolean {
   const hex = /#([0-9a-f]{6})$/i.exec(bg) ?? /#([0-9a-f]{3})$/i.exec(bg)
@@ -193,6 +212,13 @@ export function normalizeTheme(input: unknown): ChartTheme {
     /^rgba\(\s*255,\s*255,\s*255/.test(out.crosshairColor)
   if (whiteLike && isLightBackground(out.background)) {
     out.crosshairColor = 'rgba(42,42,42,0.4)'
+  }
+  // 「白灰涨跌」方案跟随背景亮度换色组：点该预设写入深底组后切浅色背景会自动换浅底组，
+  // 反之亦然。只识别这两组精确色，红涨绿跌等其它方案不受影响（避免误伤用户手选配色）。
+  if (isMonoUpDown(out.upColor, out.downColor)) {
+    const scheme = isLightBackground(out.background) ? MONO_UP_DOWN.light : MONO_UP_DOWN.dark
+    out.upColor = scheme.up
+    out.downColor = scheme.down
   }
   return out
 }

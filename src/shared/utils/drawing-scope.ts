@@ -41,6 +41,12 @@ export interface ReconcileResult<T> {
   shared: T[]
   /** 显示列表或归属是否真的变化；false 时不该发补丁 */
   changed: boolean
+  /**
+   * 本次有「原本是 shared 归属」的线被删除。
+   * 共享/私有归属由画线那一刻决定、不随同步开关变化（见本文件 new 线打标注释），
+   * 因此删除共享线也必须在同步关闭时广播共享池，否则其它窗的副本残留。
+   */
+  removedShared: boolean
 }
 
 /**
@@ -93,14 +99,17 @@ export function reconcileDrawingChange<T extends DrawingWithId>(
     if (meta.get(id)?.scope === 'shared') shared.push(d)
   }
 
+  let removedShared = false
   for (const id of [...meta.keys()]) {
     if (!nextIds.has(id)) {
+      // 删除的线若原本是 shared，即使当前同步已关也要广播——归属不随开关变
+      if (meta.get(id)?.scope === 'shared') removedShared = true
       meta.delete(id)
       changed = true
     }
   }
 
-  return { display, shared, changed }
+  return { display, shared, changed, removedShared }
 }
 
 /** 把一批历史线标记为 private（跨会话恢复默认私有，B3 待定点 B） */

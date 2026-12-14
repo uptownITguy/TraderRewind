@@ -421,6 +421,8 @@ const baseZh = {
   'dr.cancel': '取消',
   'dr.confirm': '确认',
   'dr.daysShort': '{n} 天',
+  'dr.catchUp': '续到今天',
+  'dr.catchUpHint': '选中 {from} → {to}，补齐数据截止日之后缺失的区间',
 
   // ── 交易成本卡 ─────────────────────────────────────
   'cost.hint': '设置手续费与滑点：模拟真实的成交成本',
@@ -846,6 +848,8 @@ const baseEn: Record<keyof typeof baseZh, string> = {
   'dr.cancel': 'Cancel',
   'dr.confirm': 'Apply',
   'dr.daysShort': '{n}d',
+  'dr.catchUp': 'Catch up to today',
+  'dr.catchUpHint': 'Select {from} → {to} to fill the gap after the latest available data',
 
   'cost.hint': 'Set commission and slippage to model realistic fills',
   'cost.commission': 'Commission',

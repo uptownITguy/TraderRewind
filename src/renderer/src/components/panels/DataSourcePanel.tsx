@@ -201,6 +201,29 @@ export function DataSourcePanel(): React.JSX.Element {
   }, [datasets, selected])
 
   /**
+   * 已有数据的截止日（YYYY-MM-DD），供 DateRangePicker 的「续到今天」快捷项使用。
+   * 单品种：该品种所有 dataset 里最晚的 last_time；
+   * 多品种：各品种截止日里最早的那天（保证落后品种不缺段）；
+   * 任一选中品种无数据 → 返回 null，不显示该快捷项（续不到今天无意义）。
+   */
+  const lastDataDay = useMemo((): string | undefined => {
+    if (selected.length === 0 || datasets.length === 0) return undefined
+    const perSymbol: number[] = []
+    for (const sym of selected) {
+      let latest = 0
+      for (const d of datasets) {
+        if (d.symbol !== sym) continue
+        if (!d.last_time || d.candle_count <= 0) continue
+        if (d.last_time > latest) latest = d.last_time
+      }
+      if (latest === 0) return undefined // 有选中品种完全没数据 → 不给快捷项
+      perSymbol.push(latest)
+    }
+    if (perSymbol.length === 0) return undefined
+    return localDayKeyFromTs(Math.min(...perSymbol))
+  }, [datasets, selected])
+
+  /**
    * 预估下载单元。
    *
    * 外汇是按「小时 tick 文件」下的，所以估的是文件数；
@@ -522,6 +545,7 @@ export function DataSourcePanel(): React.JSX.Element {
                   from={dateFrom}
                   to={dateTo}
                   blockedDays={blockedDays}
+                  lastDataDay={lastDataDay}
                   onChange={(f, to) => patchConfig({ dateFrom: f, dateTo: to })}
                 />
               </Field>

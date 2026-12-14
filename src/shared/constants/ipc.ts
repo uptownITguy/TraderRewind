@@ -206,6 +206,12 @@ export const IPC = {
   /** 目标浮窗 → 主进程（send）：指标操作执行结果（带回执 id） */
   INDICATOR_COMMAND_RESULT: 'indicator:commandResult',
 
+  // ----- 多窗口：清空绘图跨窗转发（主窗工具栏 → 焦点浮窗） -----
+  /** 主窗口 → 主进程（send）：请求清空指定浮窗的绘图 */
+  CLEAR_POPUP_DRAWINGS: 'drawings:clearPopup',
+  /** 主进程 → 目标浮窗（send）：执行清空本窗绘图 */
+  CLEAR_POPUP_DRAWINGS_EXEC: 'drawings:clearPopupExec',
+
   // ----- 多窗口：画线同步开关三段式（浮窗可切，主窗仍是唯一真源） -----
   /** 浮窗 → 主进程（invoke，带回执）：请求切换同步，随请求携带本窗画线快照 */
   SYNC_TOGGLE_REQUEST: 'sync:toggleRequest',
@@ -240,6 +246,8 @@ export const IPC = {
   DRAWING_TOOL_REPORT: 'sync:drawingToolReport',
   /** bug16：锁定绘图上报（浮窗 → 主进程转主窗执行，真源在主窗 store，经快照回显） */
   LOCK_DRAWINGS_REPORT: 'sync:lockDrawingsReport',
+  /** 全部隐藏绘图上报表（浮窗 → 主进程转主窗执行，真源在主窗 store，经快照回显） */
+  HIDE_DRAWINGS_REPORT: 'sync:hideDrawingsReport',
   /** 任意窗 → 主进程（send）：上报本窗取得/失去焦点 */
   FOCUS_PANE_REPORT: 'focus:paneReport',
   /** bug15③：十字线时刻上报（发起窗 → 主进程转发给其他窗），跨图联动高亮 */

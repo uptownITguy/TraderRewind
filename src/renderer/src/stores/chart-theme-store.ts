@@ -23,6 +23,16 @@ interface ChartThemeState {
  * 取 0.299R+0.587G+0.114B 亮度，阈值 140；解析失败回退 false（dark）。
  * 用于把现有「浅色背景」K 线预设推导为 UI 配色方案，零类型 / 零持久化变更。
  */
+/**
+ * 图表坐标轴分隔线色：时间轴上沿 + 价格轴左沿。
+ * 与 UI 外壳的 --border-subtle 两值对齐（深 #2a2a2a / 浅 #dfe4ed），
+ * 但用背景亮度直接推导，不读 CSS 变量——与 applyUiScheme 同源、零时序依赖。
+ * 用于替换 lightweight-charts 里写死的 borderColor，让切深浅主题时分隔线跟随。
+ */
+export function axisBorderColor(theme: ChartTheme): string {
+  return isLightColor(theme.background) ? '#dfe4ed' : '#2a2a2a'
+}
+
 export function isLightColor(color: string): boolean {
   if (typeof color !== 'string') return false
   let r = 0

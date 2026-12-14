@@ -110,6 +110,8 @@ export interface ReplaySnapshot {
   drawingSync: boolean
   /** bug16：锁定绘图（null = 旧快照无此字段） */
   drawingsLocked: boolean | null
+  /** 全部隐藏绘图开关（null = 旧快照无此字段） */
+  drawingsHidden: boolean | null
   /**
    * 当前全局武装的画线工具（工具名字符串，null=光标）。
    * 主窗是唯一真源：浮窗点工具后回报告主窗，再由快照下发到所有窗。

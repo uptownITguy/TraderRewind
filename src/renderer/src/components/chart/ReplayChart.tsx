@@ -76,7 +76,7 @@ import {
 } from './position-lines'
 import { PendingTicket, type PendingOrderView } from './pending-ticket'
 export type { PendingOrderView }
-import { useChartThemeStore } from '../../stores/chart-theme-store'
+import { axisBorderColor, useChartThemeStore } from '../../stores/chart-theme-store'
 import { useTimezoneStore, currentTimezone } from '../../stores/timezone-store'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
@@ -160,6 +160,8 @@ interface ReplayChartProps {
   activeTool: ToolKind
   /** bug16：锁定绘图（库 view-only） */
   drawingsLocked?: boolean
+  /** 全部隐藏绘图（开=遮盖当前所有线且不可选中） */
+  drawingsHidden?: boolean
   /** 画线完成或取消后通知父级退出画线模式 */
   onToolChange?: (tool: ToolKind) => void
   /** 图表中央水印文字（标的 · 周期） */
@@ -640,6 +642,7 @@ export function ReplayChart({
   onDrawingsChange,
   activeTool,
   drawingsLocked = false,
+  drawingsHidden = false,
   onToolChange,
   watermark,
   timeframe,
@@ -847,6 +850,12 @@ export function ReplayChart({
   // 这里只保留宿主侧的最小状态（工具选择、文字编辑、右键小菜单）
   const drawingsRef = useRef<SavedDrawing[]>(drawings)
   const toolRef = useRef<ToolKind>(activeTool)
+  /**
+   * 进入画线工具前的「非画线态」（null=移动 / 'crosshair'=十字线）。
+   * 一次性工具画完要回到这里，而不是固定回 null 或 crosshair——
+   * 画线前是移动就回移动、是十字线就回十字线。
+   */
+  const preDrawToolRef = useRef<ToolKind>(activeTool === 'crosshair' || activeTool === null ? activeTool : 'crosshair')
   /** bug15③：跨图十字线联动 —— 其他窗的悬停时刻+周期宽度（null = 无高亮）与本窗实例 id */
   const crosshairRemoteRef = useRef<{ time: number; source: string; span: number } | null>(null)
   const crosshairIdRef = useRef(nextCrosshairSource())
@@ -1005,9 +1014,17 @@ export function ReplayChart({
   // 工具武装状态 → 画线桥（十字线不是画线工具，bridge 按 null 处理；bug15③）
   useEffect(() => {
     toolRef.current = activeTool
+    // 只在进入非画线态时记前态；画线工具武装期间不覆盖，供画完归还
+    if (activeTool === null || activeTool === 'crosshair') preDrawToolRef.current = activeTool
     const el = containerRef.current
-    if (el) el.style.cursor = activeTool ? 'crosshair' : ''
-    bridgeRef.current?.setTool(activeTool === 'crosshair' ? null : (activeTool as DrawingKind | null))
+    // 橡皮擦：不武装库的画线工具（setTool null），光标由 .drawing-eraser CSS 控制
+    if (el) {
+      el.classList.toggle('drawing-eraser', activeTool === 'eraser')
+      el.style.cursor = activeTool === 'eraser' ? '' : activeTool ? 'crosshair' : ''
+    }
+    bridgeRef.current?.setTool(
+      activeTool === 'crosshair' || activeTool === 'eraser' ? null : (activeTool as DrawingKind | null)
+    )
     // 离开十字线模式：清掉本窗在其他图上的联动高亮
     if (activeTool !== 'crosshair') {
       crosshairRemoteRef.current = null
@@ -1020,6 +1037,11 @@ export function ReplayChart({
   useEffect(() => {
     bridgeRef.current?.setLocked(!!drawingsLocked)
   }, [drawingsLocked])
+
+  // 全部隐藏绘图：开关变化时遮盖/恢复当前所有线（方案1：期间新建的线不受影响）
+  useEffect(() => {
+    bridgeRef.current?.setAllHidden(!!drawingsHidden)
+  }, [drawingsHidden])
 
   // bug15③：跨图十字线联动 —— 接收其他窗的悬停时刻并重画高亮带
   useEffect(() => {
@@ -1492,7 +1514,8 @@ export function ReplayChart({
         horzLines: { color: t0.gridColor, visible: t0.gridVisible }
       },
       rightPriceScale: {
-        borderColor: '#2a2a2a',
+        // 价格轴左沿分隔线：跟随主题（深 #2a2a2a / 浅 #dfe4ed），与 UI --border-subtle 对齐
+        borderColor: axisBorderColor(t0),
         scaleMargins: { top: 0.12, bottom: 0.12 }
       },
       // 关掉原生时间轴双击复位：LWC 的 restoreDefault 锚在 baseIndex（含未来占位），
@@ -1500,7 +1523,8 @@ export function ReplayChart({
       // 当前 K 线（rangeRef.lastIndex）。价格轴双击复位保留原生行为。
       handleScale: HANDLE_SCALE_NORMAL,
       timeScale: {
-        borderColor: '#2a2a2a',
+        // 时间轴上沿分隔线：跟随主题（深 #2a2a2a / 浅 #dfe4ed）
+        borderColor: axisBorderColor(t0),
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 6,
@@ -1599,11 +1623,13 @@ export function ReplayChart({
         textEditCancelRef.current = false
         setTextEdit({ id, x, y, initial })
       },
-      // 一次性工具：完成一次画线就撤下武装态，直到用户再次点击某个画线工具
+      // 一次性工具：完成一次画线就撤下武装态，回到进入画线工具前的光标态。
+      // 画线前是移动(null)就回移动、是十字线就回十字线——不再固定回 null。
       onGestureEnd: () => {
-        if (toolRef.current === null) return
-        toolRef.current = null
-        onToolChangeRef.current?.(null)
+        if (toolRef.current === null || toolRef.current === 'crosshair') return
+        const back = preDrawToolRef.current
+        toolRef.current = back
+        onToolChangeRef.current?.(back)
       },
       // 双击属性框：库 textEdit 只覆盖文字工具，其余双击由桥的 bubbling 监听接管
       onDblClickDrawing,
@@ -1853,8 +1879,11 @@ export function ReplayChart({
       // 切时区后要让坐标轴和十字线立刻按新时区重画
       timeScale: {
         tickMarkFormatter: (time: Time, type: TickMarkType): string =>
-          fmtTickMark(Number(time), type, t, theme.axisWeekday)
+          fmtTickMark(Number(time), type, t, theme.axisWeekday),
+        // 主题切换时上沿分隔线跟随（深/浅）
+        borderColor: axisBorderColor(theme)
       },
+      rightPriceScale: { borderColor: axisBorderColor(theme) },
       localization: {
         locale: 'zh-CN',
         // bug15③：与建图时保持一致——十字线标签 TradingView 式「周一, 2026-08-31 19:15」
@@ -2711,6 +2740,15 @@ export function ReplayChart({
           'button, input, textarea, select, a, [data-pending-ticket], [data-lot-menu], [data-chart-menu]'
         )
       ) {
+        return
+      }
+      // 橡皮擦：连续删除模式——命中即删，删完保持武装（不调 onToolChange）。
+      // 必须在 isActive() 让路判断之前：hover 到绘图时 isActive 为 true，会被库吃掉手势。
+      if (toolRef.current === 'eraser') {
+        if (bridgeRef.current?.eraseHovered()) {
+          e.preventDefault()
+          e.stopPropagation()
+        }
         return
       }
       // 点了图表就退出「聚焦某笔交易」状态，否则开/关两条参考线会一直挂着

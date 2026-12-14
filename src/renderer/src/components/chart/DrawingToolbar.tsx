@@ -14,16 +14,20 @@ import clsx from 'clsx'
 import { useT } from '../../i18n'
 import { getDrawingIconRaw } from './drawing-icon-map'
 
-/** 官方画线图标：内联官方 SVG path，currentColor 继承按钮文字色，16–18px 等比显示 */
+/** v2 画线图标：内联描边 SVG path，24 viewBox / 1.5px / currentColor（与 13 组条、收藏条同源） */
 function DrawingIcon({ kind }: { kind: string }): React.JSX.Element | null {
   const raw = getDrawingIconRaw(kind)
   if (!raw) return null
   return (
     <svg
-      viewBox="0 0 28 28"
+      viewBox="0 0 24 24"
       width={14}
       height={14}
-      fill="currentColor"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
       aria-hidden="true"
       className="shrink-0"
       dangerouslySetInnerHTML={{ __html: raw }}

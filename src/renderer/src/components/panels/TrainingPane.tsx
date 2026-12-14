@@ -33,7 +33,8 @@ import {
   PictureInPicture2,
   GripVertical,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Star
 } from 'lucide-react'
 import clsx from 'clsx'
 import { useHotkeys } from 'react-hotkeys-hook'
@@ -82,8 +83,9 @@ import {
   type IndicatorSet
 } from '@shared/types/indicator-prefs'
 import type { DrawingKind } from 'lightweight-charts-drawing'
-import { DrawingToolbar } from '../chart/DrawingToolbar'
 import { GroupedDrawingToolbar } from '../chart/GroupedDrawingToolbar'
+// bug17：浮动条重设计为收藏绘图工具条（始终显示，无开关）——DrawingToolbar compact 不再被主窗使用
+import { FavoriteToolsBar } from '../chart/favorite-tools'
 import { IndicatorMenuButton } from '../chart/IndicatorMenuButton'
 import { isLegacyDrawing } from '../chart/drawing-migrate'
 import { formatNumber, formatPrice, formatSigned } from '../../utils/format'
@@ -132,6 +134,14 @@ const MAX_TOOLBAR_TFS = 10
 const DEFAULT_SESSION_W = 252
 const MIN_SESSION_W = 190
 const MAX_SESSION_W = 460
+/**
+ * 软件启动后第一次进入训练页：强制显示会话列表（忽略 localStorage 的关闭记忆）。
+ * 模块级变量随 renderer 进程重启而重置——即「每次新开软件第一次进入」；
+ * 软件内切页重新挂载不重置，用户在训练页内手动关闭仍照常生效。
+ * 注意：React StrictMode 会双调用 useState initializer，因此这里只作幂等读取，
+ * 真正的「消费标记」放在 mount effect 里，避免第二次调用读到 localStorage 旧值。
+ */
+let firstTrainingMount = true
 /** 未分组是一个真实分组（不可删除），新会话自动进这里 */
 const UNGROUPED_GROUP_ID = '__ungrouped__'
 
@@ -217,6 +227,13 @@ interface SubChartState extends IndicatorSet {
   follow: boolean
   /** 本窗口自己的画线（TradingView 式绘图，每窗独立一份） */
   drawings?: SavedDrawing[]
+  /**
+   * bug16⑥：稳定显示号（"窗口 N"的 N）。弹出/收回/删除别的窗都不会改变，
+   * 主窗格子、浮窗标题、activeSub 提示三处统一读它——不再用渲染索引现算
+   * （旧算法弹出后剩余格子重排编号，与浮窗保留的旧号撞车成"两个窗口3"）。
+   * Q3 拍板：删除后不回收复用（新窗取当前最大号 +1）。
+   */
+  labelIndex: number
 }
 
 /**
@@ -251,6 +268,10 @@ function loadSubCharts(): SubChartState[] {
     try {
       const parsed: unknown = JSON.parse(raw)
       if (Array.isArray(parsed)) {
+        // bug16⑥：id 去重——旧算法「毫秒+数组长度」快速连加会生成重复 id
+        // （打点实测两个 sub-mxhshlus-1），重复 id 让归属表/清空/共享互相串窗。
+        // 重复项重新生成唯一 id；其画线归属随之重置（用户已接受该代价）。
+        const seenIds = new Set<string>()
         return parsed.slice(0, MAX_SUB_CHARTS).map((item, i): SubChartState => {
           const o = (item ?? {}) as {
             id?: unknown
@@ -259,20 +280,31 @@ function loadSubCharts(): SubChartState[] {
             overlays?: unknown
             subPanes?: unknown
             drawings?: unknown
+            labelIndex?: unknown
           }
           const tf =
             typeof o.tf === 'string' && BASE_TIMEFRAMES.some((x) => x.id === o.tf)
               ? o.tf
               : pickSubTimeframe(mainTf, new Set([mainTf]))
+          let sid = typeof o.id === 'string' && o.id ? o.id : `sub-${i + 1}`
+          if (seenIds.has(sid)) {
+            sid = `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+          }
+          seenIds.add(sid)
           return {
-            id: typeof o.id === 'string' && o.id ? o.id : `sub-${i + 1}`,
+            id: sid,
             tf,
             follow: o.follow !== false,
             // 老版本没有这个字段：读成空数组，不要凭空把主图那套指标复制过来
             overlays: normalizeIndicatorList(o.overlays, 'overlay'),
             subPanes: normalizeIndicatorList(o.subPanes, 'sub'),
             // 画线透传：旧格式条目由画线桥在入库时自动迁移
-            drawings: Array.isArray(o.drawings) ? (o.drawings as SavedDrawing[]) : []
+            drawings: Array.isArray(o.drawings) ? (o.drawings as SavedDrawing[]) : [],
+            // bug16⑥：旧会话没有稳定显示号——按当前索引补一次（与旧显示一致）
+            labelIndex:
+              typeof o.labelIndex === 'number' && Number.isFinite(o.labelIndex)
+                ? o.labelIndex
+                : i + 2
           }
         })
       }
@@ -290,6 +322,7 @@ function loadSubCharts(): SubChartState[] {
             ? saved
             : pickSubTimeframe(mainTf, new Set([mainTf])),
         follow: true,
+        labelIndex: 2,
         overlays: [],
         subPanes: []
       }
@@ -488,10 +521,17 @@ export function TrainingPane(): React.JSX.Element {
   const toggleDrawingsLock = useCallback((): void => {
     const next = !useTrainingStore.getState().drawingsLocked
     useTrainingStore.getState().setDrawingsLocked(next)
-    // 锁定时解除画线武装（十字线不是画线工具，保留）
+    // 锁定时解除画线武装：画线工具归十字线待命（与浮窗 setToolGlobal('crosshair') 一致）；
+    // 十字线/移动本就不是画线工具，原样保留。
     if (next) {
-      setTool((cur) => (cur != null && cur !== 'crosshair' ? null : cur))
+      setTool((cur) => (cur != null && cur !== 'crosshair' ? 'crosshair' : cur))
     }
+  }, [])
+  /** 全部隐藏绘图（真源在 store；主窗本地切，浮窗经 IPC 上报回写） */
+  const drawingsHidden = useTrainingStore((s) => s.drawingsHidden)
+  const toggleDrawingsHidden = useCallback((): void => {
+    const next = !useTrainingStore.getState().drawingsHidden
+    useTrainingStore.getState().setDrawingsHidden(next)
   }, [])
   const drawingsVersion = useTrainingStore((s) => s.drawingsVersion)
   const overlays = useTrainingStore((s) => s.overlays)
@@ -580,8 +620,15 @@ export function TrainingPane(): React.JSX.Element {
     return window.api.onDrawingsLockReport((on: boolean) => {
       useTrainingStore.getState().setDrawingsLocked(on)
       if (on) {
-        setTool((cur) => (cur != null && cur !== 'crosshair' ? null : cur))
+        // 与主窗锁定行为一致：画线工具归十字线待命（浮窗自身锁定也已归 crosshair）
+        setTool((cur) => (cur != null && cur !== 'crosshair' ? 'crosshair' : cur))
       }
+    })
+  }, [])
+  // 浮窗点「全部隐藏」按钮 → 主进程转来切换请求（真源在本窗 store，快照回显对齐浮窗）
+  useEffect(() => {
+    return window.api.onDrawingsHideReport((on: boolean) => {
+      useTrainingStore.getState().setDrawingsHidden(on)
     })
   }, [])
   // 指标下拉的 open / 点外部 / Esc 已移入 IndicatorMenuButton（主窗与浮窗共用）
@@ -758,10 +805,15 @@ export function TrainingPane(): React.JSX.Element {
     setCustomVal('')
   }
   const [reportOpen, setReportOpen] = useState(false)
-  // 会话列表是否显示
+  // 会话列表是否显示：软件启动后第一次进入训练页强制显示。
+  // initializer 必须幂等（StrictMode 双调用）——只读取、不消费标记；消费放到 mount effect。
   const [sessionSidebarOpen, setSessionSidebarOpen] = useState<boolean>(
-    () => localStorage.getItem('tr:sessionSidebar') !== '0'
+    () => firstTrainingMount || localStorage.getItem('tr:sessionSidebar') !== '0'
   )
+  // mount 后消费一次性标记：StrictMode 下 effect 也双跑，置 false 幂等无副作用
+  useEffect(() => {
+    firstTrainingMount = false
+  }, [])
   /** 会话列表宽度：可拖动，记在本地 */
   const [sessionW, setSessionW] = useState<number>(() => {
     const n = Number(localStorage.getItem('tr:sessionW'))
@@ -1185,6 +1237,10 @@ export function TrainingPane(): React.JSX.Element {
     })
   }, [])
 
+  /** B4 跨窗清空要读「此刻哪些格子已弹出为浮窗」，用 ref 避免 useCallback 闭包过期 */
+  const poppedPanesRef = useRef<string[]>(poppedPanes)
+  poppedPanesRef.current = poppedPanes
+
   /** 状态变化即写盘（关闭/收回时同步清掉持久化项） */
   useEffect(() => {
     try {
@@ -1192,7 +1248,12 @@ export function TrainingPane(): React.JSX.Element {
     } catch {
       /* localStorage 不可用时仅内存保留 */
     }
-  }, [poppedPanes])
+    // bug16⑤取证：弹出后主窗仍渲染该格——看 poppedPanes 是否真的 add 了
+    window.api.diagReplay?.(
+      'pop-state',
+      `popped=[${poppedPanes.join(',')}] subs=${subCharts.map((s) => `${s.id}:${s.tf}`).join(',')}`
+    )
+  }, [poppedPanes, subCharts])
 
   /** mount 时用主进程真实浮窗列表校正，剔除「本窗已不存在的浮窗」残留 id */
   useEffect(() => {
@@ -1331,17 +1392,24 @@ export function TrainingPane(): React.JSX.Element {
   const addSubChart = useCallback((): void => {
     const current = subChartsRef.current
     if (current.length >= MAX_SUB_CHARTS) return
-    const id = `sub-${Date.now().toString(36)}-${current.length}`
+    // bug16⑥：id 加随机段防撞——旧算法「毫秒+数组长度」在快速连加时会生成重复 id
+    // （打点实测出现两个 sub-mxhshlus-1），重复 id 会让归属表/清空/共享互相串窗
+    const id = `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
     getSubMeta(id) // 新窗立即建归属表，避免第一笔线按旧帧状态误判
     setSubCharts((prev) => {
       if (prev.length >= MAX_SUB_CHARTS) return prev
       const used = new Set<string>([timeframe, ...prev.map((s) => s.tf)])
+      // bug16⑥：显示号回收复用（用户拍板改回）——新窗取从 2 起最小未被占用的号
+      const usedLabels = new Set(prev.map((s) => s.labelIndex))
+      let labelIndex = 2
+      while (usedLabels.has(labelIndex)) labelIndex += 1
       return [
         ...prev,
         {
           id,
           tf: pickSubTimeframe(timeframe, used),
           follow: true,
+          labelIndex,
           // 每个窗口的指标独立：新窗从空开始，用户在哪个窗口加就加到哪个窗口
           overlays: [],
           subPanes: []
@@ -1445,12 +1513,17 @@ export function TrainingPane(): React.JSX.Element {
       const syncOn = st.drawingSync
       const r = reconcileDrawingChange(st.drawings, list, st.drawingMeta, syncOn, 'main')
       st.setDrawings(r.display)
-      if (r.changed && syncOn) {
+      // 同步关时删共享线也要广播：归属是画线那一刻定的，不随当前开关变
+      if (r.changed && (syncOn || r.removedShared)) {
         const { shared, owners } = splitByScope(r.display, st.drawingMeta)
+        // bug16④：IPC 只服务浮窗（主进程不回发主窗）；主窗内的主屏 ↔ 分屏贯通
+        // 走本地直连——复用 applyAuthoritativeShared 把共享池应用到全部分屏。
+        // version 传当前本地值（ack 幂等 no-op），权威版本仍由 IPC 回执追平。
+        applyAuthoritativeShared(shared, st.drawingsVersion, owners)
         setSharedDrawings(shared, 'main', owners)
       }
     },
-    [setSharedDrawings]
+    [applyAuthoritativeShared, setSharedDrawings]
   )
 
   /** 副图画线回调：同规则（待定点 A1），归属记在本窗、共享线带 owner 广播 */
@@ -1461,12 +1534,15 @@ export function TrainingPane(): React.JSX.Element {
       const prev = subChartsRef.current.find((s) => s.id === id)?.drawings ?? []
       const r = reconcileDrawingChange(prev, list, meta, syncOn, id)
       setSubDrawings(id, r.display)
-      if (r.changed && syncOn) {
+      // 同步关时删共享线也要广播（同主图口径）
+      if (r.changed && (syncOn || r.removedShared)) {
         const { shared, owners } = splitByScope(r.display, meta)
+        // bug16④：分屏画的线本地直连到主图 + 其他分屏（IPC 只服务浮窗）
+        applyAuthoritativeShared(shared, useTrainingStore.getState().drawingsVersion, owners)
         setSharedDrawings(shared, id, owners)
       }
     },
-    [getSubMeta, setSubDrawings, setSharedDrawings]
+    [applyAuthoritativeShared, getSubMeta, setSubDrawings, setSharedDrawings]
   )
 
   /**
@@ -1476,6 +1552,12 @@ export function TrainingPane(): React.JSX.Element {
   const clearFocusedDrawings = useCallback(
     (targetPane?: string): void => {
       const paneId = targetPane ?? focusedPaneRef.current ?? 'main'
+      // 焦点在浮窗（该格子已弹出）：主窗只持有其镜像数据，真实绘图在浮窗本地——
+      // 转发清空请求给浮窗执行，不能在主窗侧删（那只会动共享池镜像）。
+      if (paneId !== 'main' && poppedPanesRef.current.includes(paneId)) {
+        window.api.requestPopupClear(paneId)
+        return
+      }
       const st = useTrainingStore.getState()
       // 先算出清空后的各窗显示列表（subChartsRef 是旧帧，不能用它直接收集）
       const mainDisplay =
@@ -1666,7 +1748,7 @@ export function TrainingPane(): React.JSX.Element {
   const activePaneName = focusedSub
     ? t('training.popupPane')
     : activeSub
-      ? t('chart.subPaneLabel', { n: subCharts.findIndex((s) => s.id === activeSub.id) + 2 })
+      ? t('chart.subPaneLabel', { n: activeSub.labelIndex })
       : t('chart.mainPane')
 
   /** 改某个副窗的指标配置；主图不走这里，仍由 store 统一存用户偏好 */
@@ -2427,6 +2509,8 @@ export function TrainingPane(): React.JSX.Element {
       drawingSync: st.drawingSync,
       // bug16：锁定绘图全局态（浮窗经 IPC 上报切换，这里回显下发）
       drawingsLocked: st.drawingsLocked,
+      // 全部隐藏绘图全局态（浮窗经 IPC 上报切换，这里回显下发）
+      drawingsHidden: st.drawingsHidden,
       // 全局画线工具武装态：浮窗据此跟随主窗，浮窗改工具也回写到这里
       drawingTool: tool
     }
@@ -3405,6 +3489,8 @@ export function TrainingPane(): React.JSX.Element {
               onToggleSync={toggleDrawingSync}
               drawingsLocked={drawingsLocked}
               onLockToggle={toggleDrawingsLock}
+              drawingsHidden={drawingsHidden}
+              onHideToggle={toggleDrawingsHidden}
               syncWindowCount={syncWindowCount}
             />
 
@@ -3441,30 +3527,10 @@ export function TrainingPane(): React.JSX.Element {
                 >
                   <GripVertical size={11} />
                 </span>
-                <button
-                  onClick={() => setTool(null)}
-                  title={t('training.cursor')}
-                  className={clsx(
-                    'flex h-6 w-6 items-center justify-center rounded transition-colors',
-                    tool === null
-                      ? 'bg-[var(--c-accent)] text-white'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]'
-                  )}
-                >
-                  <MousePointer2 size={12} />
-                </button>
-                <div className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
-                <DrawingToolbar
-                  compact
-                  tool={tool}
-                  onToolChange={setTool}
-                  onClearAll={() => clearFocusedDrawings()}
-                  drawingSync={drawingSync}
-                  onToggleSync={toggleDrawingSync}
-                  drawingsLocked={drawingsLocked}
-                  onLockToggle={toggleDrawingsLock}
-                  syncWindowCount={syncWindowCount}
-                />
+                {/* bug17②：浮动条 = 拖动柄 + 收藏工具横排（始终显示，无开关）。
+                    原有功能按钮（光标/工具浮层/清空/锁定/链环/周期）按 Q1 拍板移除：
+                    同类功能都在左侧 13 组竖排条与顶部周期排，不丢能力。 */}
+                <FavoriteToolsBar tool={tool} onToolChange={setTool} />
                 {/* F4/A2：已弹出窗口的收回入口（占位块删除后的唯一收回途径） */}
                 {poppedPanes.length > 0 && (
                   <>
@@ -3507,16 +3573,34 @@ export function TrainingPane(): React.JSX.Element {
                 // 实际格子数 = 主图 1 + 剩余副窗；按布局方向收缩，避免留空行/列
                 const totalCells = visibleSubs.length + 1
                 const horizontal = chartLayout === '2x1' || chartLayout === '2x2'
-                const gridCols = horizontal && totalCells >= 2 ? '1fr 1fr' : '1fr'
-                const gridRows = !horizontal && totalCells >= 2 ? '1fr 1fr' : '1fr'
+                // bug16⑤：行列数按格子数动态计算。原实现 horizontal 恒单行，弹出浮窗后
+                // 3 格塞 2 列，第 3 格掉进 CSS Grid 隐式行高度塌缩 ≈0（「下面窗口只有很小一条」）。
+                const gridCols = horizontal
+                  ? totalCells >= 2
+                    ? 'repeat(2, 1fr)'
+                    : '1fr'
+                  : '1fr'
+                const gridRows = horizontal
+                  ? `repeat(${Math.max(1, Math.ceil(totalCells / 2))}, 1fr)`
+                  : `repeat(${Math.max(1, totalCells)}, 1fr)`
+                // 3 格（主图 + 2 分屏）：主图占左列跨全高，右列上下各一个分屏（TradingView 式）
+                const mainRowSpan = horizontal && totalCells === 3 ? Math.ceil(totalCells / 2) : 1
+                // bug16⑤取证：网格收到的格子数与行列定义（与 pop-state 对账）
+                window.api.diagReplay?.(
+                  'grid',
+                  `cells=${totalCells} visible=${visibleSubs.length} popped=${poppedPanes.length} cols=${gridCols} rows=${gridRows} span=${mainRowSpan}`
+                )
                 return (
                   <div
                     className="grid min-h-0 min-w-0 flex-1 gap-px bg-[var(--border-subtle)]"
                     style={{ gridTemplateColumns: gridCols, gridTemplateRows: gridRows }}
                   >
-                    {/* 主图永远占第一格 */}
+                    {/* 主图永远占第一格；3 格时占左列跨全高（bug16⑤） */}
                     <div
-                      className="relative min-h-0 min-w-0 bg-[#0b0b0b]"
+                      // 优化1：背景跟随 UI 主题（深 #0b0b0b / 浅 #f8f9fc）。
+                      // 原写死 #0b0b0b 在浅色主题下、图表没占满格子时露出一条黑边。
+                      className="relative min-h-0 min-w-0 bg-[var(--surface-0)]"
+                      style={mainRowSpan > 1 ? { gridRow: `span ${mainRowSpan} / span ${mainRowSpan}` } : undefined}
                       onMouseDownCapture={() => setActivePane('main')}
                       onWheelCapture={() => setActivePane('main')}
                     >
@@ -3565,6 +3649,7 @@ export function TrainingPane(): React.JSX.Element {
                           onDrawingsChange={onMainDrawingsChange}
                           activeTool={tool}
                           drawingsLocked={drawingsLocked}
+                          drawingsHidden={drawingsHidden}
                           onToolChange={setTool}
                           watermark={`${activeSession.dataset_symbol ?? ''} · ${timeframeCode(timeframe)}`}
                           timeframe={timeframe}
@@ -3635,7 +3720,7 @@ export function TrainingPane(): React.JSX.Element {
                               onIndicatorHidden={(kind, uid, hidden) =>
                                 hideSubIndicator(sub.id, kind, uid, hidden)
                               }
-                              label={t('chart.subPaneLabel', { n: i + 2 })}
+                              label={t('chart.subPaneLabel', { n: sub.labelIndex })}
                               // 订单历史线每个窗口都画；点订单时每个窗口也各自定位过去
                               trades={closedTrades}
                               // 持仓（开仓 / 止损 / 止盈）所有窗口都画，也都能拖
@@ -3664,19 +3749,21 @@ export function TrainingPane(): React.JSX.Element {
                               onTimeframeChange={(tf) => setSubTf(sub.id, tf)}
                               onToggleFollow={() => toggleSubFollow(sub.id)}
                               onPopout={() =>
-                                togglePopout(sub, t('chart.subPaneLabel', { n: i + 2 }))
+                                togglePopout(sub, t('chart.subPaneLabel', { n: sub.labelIndex }))
                               }
                               onDragPopout={(bounds) =>
-                                dragPopoutSub(sub, t('chart.subPaneLabel', { n: i + 2 }), bounds)
+                                dragPopoutSub(sub, t('chart.subPaneLabel', { n: sub.labelIndex }), bounds)
                               }
                               popped={poppedPanes.includes(sub.id)}
                               // bug7 B3：每窗显示列表本身已是「共享 + 本窗私有」
                               drawings={sub.drawings ?? []}
                               onDrawingsChange={(list) => onSubDrawingsChange(sub.id, list)}
-                              activeTool={activePane === sub.id ? tool : null}
+                              // bug16④：分屏与主屏/浮窗一致——全窗武装，不用先点选
+                              activeTool={tool}
                               // bug15③验：十字线模式与画线武装解耦——非激活分屏也要能发布十字线
                               crosshairMode={tool === 'crosshair'}
                               drawingsLocked={drawingsLocked}
+                              drawingsHidden={drawingsHidden}
                               onToolChange={setTool}
                               onClose={() => {
                                 // 收格子时顺手关掉它的弹窗（若有），占位不会悬空

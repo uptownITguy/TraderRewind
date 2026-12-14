@@ -63,7 +63,7 @@ import {
   type SubPaneView
 } from '@shared/utils/indicators'
 import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
-import { useChartThemeStore } from '../../stores/chart-theme-store'
+import { axisBorderColor, useChartThemeStore } from '../../stores/chart-theme-store'
 import { useTimezoneStore } from '../../stores/timezone-store'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import { useT, translateLabel } from '../../i18n'
@@ -226,14 +226,16 @@ interface Props {
   drawings?: SavedDrawing[]
   /** 画线变化（库 → 宿主，宿主持久化到本窗状态） */
   onDrawingsChange?: ((list: SavedDrawing[]) => void) | null
-  /** 当前武装的画线工具：只有「选中的那个窗口」响应 */
+  /** 当前武装的画线工具：bug16④ 全窗武装（与主屏/浮窗一致，无需先点选本窗） */
   activeTool?: ToolKind
   /** bug16：锁定绘图（库 view-only），不分激活态，所有窗统一生效 */
   drawingsLocked?: boolean
+  /** 全部隐藏绘图（开=遮盖当前所有线且不可选中），所有窗统一生效 */
+  drawingsHidden?: boolean
   /**
    * bug15③验：十字线模式标志（与画线武装解耦）。
-   * 分屏里非激活窗的 activeTool 被TrainingPane 置 null（画线只允许在选中窗），
-   * 但十字线发布必须不分激活——鼠标在哪个分屏，那个分屏就是悬停源。
+   * bug16④ 后 activeTool 已全窗武装，本标志保留为十字线发布的独立门控
+   * （画线武装语义变化不影响十字线联动链路）。
    */
   crosshairMode?: boolean
   /** 一次性工具落笔结束后回调宿主撤下武装态（与主图一致） */
@@ -242,6 +244,8 @@ interface Props {
   onClose?: () => void
   /** 抬头扩展位：浮窗放本地指标按钮；主窗内副图不传 */
   headerExtra?: React.ReactNode
+  /** bug17：浮窗顶栏收藏条插槽（attached 态横排；仅浮窗传入） */
+  headerFavoriteBar?: React.ReactNode
   /** 抬头形态：popup 用 36px 标题栏（含系统按钮占位），embedded 保持 22px 拖出条 */
   chromeMode?: 'popup' | 'embedded'
   /**
@@ -397,9 +401,12 @@ export function SecondaryChart({
   crosshairMode = false,
   /** bug16：锁定绘图（库 view-only） */
   drawingsLocked = false,
+  /** 全部隐藏绘图 */
+  drawingsHidden = false,
   onToolChange = null,
   onClose,
   headerExtra = null,
+  headerFavoriteBar = null,
   chromeMode = 'embedded',
   headerInsetLeft = 0
 }: Props): React.JSX.Element {
@@ -446,6 +453,11 @@ export function SecondaryChart({
   }, [])
   const drawingsRef = useRef<SavedDrawing[]>(drawings)
   const toolRef = useRef<ToolKind>(activeTool)
+  /**
+   * 进入画线工具前的「非画线态」（null=移动 / 'crosshair'=十字线）。
+   * 一次性工具画完归还到此处（与主图同口径）：画线前是移动就回移动、是十字线就回十字线。
+   */
+  const preDrawToolRef = useRef<ToolKind>(activeTool === 'crosshair' || activeTool === null ? activeTool : 'crosshair')
   /** bug15③验：十字线模式标志（与画线武装解耦，非激活分屏也能发布） */
   const crosshairModeRef = useRef(!!crosshairMode)
   /** bug15③：跨图十字线联动 —— 其他窗的悬停时刻+周期宽度（null = 无高亮）与本窗实例 id */
@@ -721,14 +733,16 @@ export function SecondaryChart({
         horzLines: { color: t0.gridColor, visible: t0.gridVisible }
       },
       rightPriceScale: {
-        borderColor: '#2a2a2a',
+        // 价格轴左沿分隔线：跟随主题（深 #2a2a2a / 浅 #dfe4ed），与 UI --border-subtle 对齐
+        borderColor: axisBorderColor(t0),
         scaleMargins: { top: 0.15, bottom: 0.15 }
       },
       // 与主图一致：关掉原生时间轴双击复位，双击走下面的自定义逻辑，
       // 锚点永远落在真实 K 线；价格轴双击保留原生复位。
       handleScale: HANDLE_SCALE_NORMAL,
       timeScale: {
-        borderColor: '#2a2a2a',
+        // 时间轴上沿分隔线：跟随主题（深 #2a2a2a / 浅 #dfe4ed）
+        borderColor: axisBorderColor(t0),
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 0,
@@ -809,11 +823,13 @@ export function SecondaryChart({
         textEditCancelRef.current = false
         setTextEdit({ id, x, y, initial })
       },
-      // 一次性工具：完成一次画线就撤下武装态，浮窗与主窗内副窗同走这条路径
+      // 一次性工具：完成一次画线就撤下武装态，回到进入画线工具前的光标态。
+      // 画线前是移动(null)就回移动、是十字线就回十字线（与主图同口径）。
       onGestureEnd: () => {
-        if (toolRef.current === null) return
-        toolRef.current = null
-        onToolChangeRef.current?.(null)
+        if (toolRef.current === null || toolRef.current === 'crosshair') return
+        const back = preDrawToolRef.current
+        toolRef.current = back
+        onToolChangeRef.current?.(back)
       },
       onDblClickDrawing,
       getElement: () => hostRef.current,
@@ -881,17 +897,33 @@ export function SecondaryChart({
     bridgeRef.current?.setRevealTime(revealTime || null)
   }, [revealTime])
 
-  // 工具武装状态 → 画线桥（只有「选中的窗口」能画）
+  // 工具武装状态 → 画线桥（bug16④：全窗武装，与主屏/浮窗一致）
   useEffect(() => {
     toolRef.current = activeTool
-    // bug15③：十字线不是画线工具，bridge 按 null 处理
-    bridgeRef.current?.setTool(activeTool === 'crosshair' ? null : (activeTool as DrawingKind | null))
+    // 只在进入非画线态时记前态；画线工具武装期间不覆盖，供画完归还（与主图同口径）
+    if (activeTool === null || activeTool === 'crosshair') preDrawToolRef.current = activeTool
+    // 光标样式与主图对齐（一致性铁律）：选十字线/画线工具时显示十字光标，
+    // 移动光标时恢复默认。此前副图/浮窗只同步了画线桥、漏了 style.cursor，
+    // 导致工具已是十字线模式、鼠标却仍是箭头。
+    if (hostRef.current) {
+      hostRef.current.classList.toggle('drawing-eraser', activeTool === 'eraser')
+      hostRef.current.style.cursor = activeTool === 'eraser' ? '' : activeTool ? 'crosshair' : ''
+    }
+    // bug15③：十字线不是画线工具，bridge 按 null 处理；橡皮擦同理（不落笔）
+    bridgeRef.current?.setTool(
+      activeTool === 'crosshair' || activeTool === 'eraser' ? null : (activeTool as DrawingKind | null)
+    )
   }, [activeTool])
 
   // bug16：锁定绘图 → 库 view-only（不可选中/拖拽/编辑，也不可画新线）
   useEffect(() => {
     bridgeRef.current?.setLocked(!!drawingsLocked)
   }, [drawingsLocked])
+
+  // 全部隐藏绘图：开关变化时遮盖/恢复当前所有线（方案1：期间新建的线不受影响）
+  useEffect(() => {
+    bridgeRef.current?.setAllHidden(!!drawingsHidden)
+  }, [drawingsHidden])
 
   // bug15③验：十字线模式开关（与画线武装解耦——非激活分屏也要能发布十字线）
   useEffect(() => {
@@ -917,6 +949,9 @@ export function SecondaryChart({
         vertLines: { color: theme.gridColor, visible: theme.gridVisible },
         horzLines: { color: theme.gridColor, visible: theme.gridVisible }
       },
+      // 主题切换时两条轴分隔线跟随（深/浅），与 UI --border-subtle 对齐
+      timeScale: { borderColor: axisBorderColor(theme) },
+      rightPriceScale: { borderColor: axisBorderColor(theme) },
       crosshair: {
         mode: theme.crosshairMagnet ? 1 : 0,
         vertLine: {
@@ -1922,6 +1957,14 @@ export function SecondaryChart({
       if (e.button !== 0) return
       const target = e.target as HTMLElement | null
       if (target?.closest('button, input, textarea, select, a, [data-pending-ticket]')) return
+      // 橡皮擦：连续删除——命中即删、保持武装；须在 isActive() 让路前处理
+      if (toolRef.current === 'eraser') {
+        if (bridgeRef.current?.eraseHovered()) {
+          e.preventDefault()
+          e.stopPropagation()
+        }
+        return
+      }
       const chart = chartRef.current
       const series = seriesRef.current
       if (!chart || !series) return
@@ -2552,7 +2595,10 @@ export function SecondaryChart({
           // 主窗内副图：保持 22px 拖出条，手势不变。
           chromeMode === 'popup'
             ? 'title-bar popup-header h-9 pl-2 pr-[var(--caption-w)]'
-            : 'h-[22px] px-1.5 border-b',
+            // 优化1 Q1=A：去掉主窗内副图抬头栏的下边框（用户说的“黑线”）。
+            // 横条本身/文字/周期/跟随/弹窗按钮全部保留，只少一条 border-b。
+            // 浮窗走 popup 分支（title-bar），本来就没有这条边，不受影响。
+            : 'h-[22px] px-1.5',
           chromeMode === 'embedded' && onDragPopout && !popped
             ? 'cursor-grab active:cursor-grabbing'
             : '',
@@ -2580,6 +2626,8 @@ export function SecondaryChart({
         </button>
         {/* 浮窗抬头扩展位：本地指标按钮，紧跟周期按钮（V3 A2）；主窗内副图不传，布局不变 */}
         {headerExtra}
+        {/* bug17：浮窗顶栏收藏条（attached 态；拖出后由 PopupApp 渲染到图表区） */}
+        {headerFavoriteBar}
         {/* 品种和周期名只是提示，窄窗口先让它缩到 0，别把右边两个按钮挤出去 */}
         <span className="pane-hint min-w-0 flex-1 truncate text-[10px] text-[var(--text-muted)]">
           {symbol} · {translateLabel(locale, timeframeName(timeframe))}

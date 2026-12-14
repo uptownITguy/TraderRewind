@@ -223,6 +223,16 @@ const api = {
   replyIndicatorCommand: (id: number, result: { ok: boolean }) =>
     ipcRenderer.send(IPC.INDICATOR_COMMAND_RESULT, id, result),
 
+  // ----- 清空绘图跨窗转发（主窗 → 焦点浮窗） -----
+  /** 主窗口专用：请求清空指定浮窗的绘图 */
+  requestPopupClear: (paneId: string) => ipcRenderer.send(IPC.CLEAR_POPUP_DRAWINGS, paneId),
+  /** 浮窗专用：接收主窗转来的清空本窗绘图请求 */
+  onPopupClear: (callback: () => void) => {
+    const sub = () => callback()
+    ipcRenderer.on(IPC.CLEAR_POPUP_DRAWINGS_EXEC, sub)
+    return () => ipcRenderer.removeListener(IPC.CLEAR_POPUP_DRAWINGS_EXEC, sub)
+  },
+
   // ----- 多窗口：画线同步开关三段式（浮窗请求 → 主窗执行 → 回执） -----
   /**
    * 浮窗专用：请求切换同步。bug7 B3 废弃 bug5 D4，不再随请求带画线快照：
@@ -299,6 +309,16 @@ const api = {
     const sub = (_e: Electron.IpcRendererEvent, on: boolean) => callback(on)
     ipcRenderer.on(IPC.LOCK_DRAWINGS_REPORT, sub)
     return () => ipcRenderer.removeListener(IPC.LOCK_DRAWINGS_REPORT, sub)
+  },
+
+  // ----- 全部隐藏绘图（浮窗上报 → 主窗 store 切 → 快照回显） -----
+  /** 浮窗专用：点全部隐藏按钮上报主窗 */
+  reportDrawingsHidden: (on: boolean) => ipcRenderer.send(IPC.HIDE_DRAWINGS_REPORT, on),
+  /** 主窗专用：接收浮窗上报的隐藏切换 */
+  onDrawingsHideReport: (callback: (on: boolean) => void) => {
+    const sub = (_e: Electron.IpcRendererEvent, on: boolean) => callback(on)
+    ipcRenderer.on(IPC.HIDE_DRAWINGS_REPORT, sub)
+    return () => ipcRenderer.removeListener(IPC.HIDE_DRAWINGS_REPORT, sub)
   },
 
   // ----- 多窗口：焦点窗上报（焦点即画线广播源） -----
