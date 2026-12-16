@@ -73,6 +73,16 @@ interface Props {
   drawingsHidden?: boolean
   onHideToggle?: () => void
   onClearAll: () => void
+  /** 清空目标窗名称（显示「清空绘图（窗口N）」/「清空绘图（主窗口）」） */
+  clearTargetLabel?: string
+  /** 本窗 paneId：展开分组时订阅焦点，切到别的窗自动收起 */
+  paneId?: string
+  /** 跨窗实际显示条数（删除全部按钮的动态数字） */
+  drawingCount?: number
+  indicatorCount?: number
+  /** 删除全部：所有绘图 / 所有指标（含浮窗） */
+  onEraseAllDrawings?: () => void
+  onEraseAllIndicators?: () => void
   /** 同步开关状态；传入后显示第 12 组链环按钮 */
   drawingSync?: boolean
   /** 传入即可切换（主窗本地切 / 浮窗经三段式请求）；不传时链环只读 */
@@ -84,6 +94,12 @@ export function GroupedDrawingToolbar({
   tool,
   onToolChange,
   onClearAll,
+  clearTargetLabel,
+  paneId,
+  drawingCount,
+  indicatorCount,
+  onEraseAllDrawings,
+  onEraseAllIndicators,
   drawingSync,
   onToggleSync,
   syncWindowCount,
@@ -237,7 +253,37 @@ export function GroupedDrawingToolbar({
     return () => window.removeEventListener('keydown', onKey)
   }, [openGroup])
 
-  const label = (it: GroupItem): string => (zh ? it.zh : it.en ?? it.zh)
+  // 焦点切到别的窗 → 收起展开的分组（磁铁/删除等所有组通用）。
+  // 只在「新广播到达」时判断，绝不初始检查，否则展开瞬间会被立刻收起。
+  const paneIdRef = useRef(paneId)
+  paneIdRef.current = paneId
+  useEffect(() => {
+    if (!openGroup || !paneId) return
+    const off = window.api.onFocusPane((state: { focusedPaneId: string | null }) => {
+      if (state.focusedPaneId !== paneIdRef.current) {
+        setOpenGroup(null)
+        setMenuAnchor(null)
+      }
+    })
+    return off
+  }, [openGroup, paneId])
+
+  const label = (it: GroupItem): string => {
+    // 清空项：菜单按钮名也带目标窗（清空窗口N绘图 / 清空主窗口绘图），与 title 一致
+    if (it.action === 'clear' && clearTargetLabel) {
+      return zh ? `清空${clearTargetLabel}绘图` : `Clear ${clearTargetLabel} Drawings`
+    }
+    // 浮窗不传计数：动态删除项显示通用文案（不带数字），主窗显示实际条数
+    if (it.dynamic && drawingCount === undefined && indicatorCount === undefined) {
+      return zh ? it.genericZh ?? it.zh : it.genericEn ?? it.en ?? it.zh
+    }
+    let s = zh ? it.zh : it.en ?? it.zh
+    if (it.dynamic) {
+      s = s.replace('{n}', String(it.dynamic === 'indicators' ? indicatorCount ?? 0 : drawingCount ?? 0))
+      if (it.dynamic === 'both') s = s.replace('{m}', String(indicatorCount ?? 0))
+    }
+    return s
+  }
 
   /** 组按钮图标：记忆里的工具 > 组内第一个工具；十字线走官方 cross-line SVG（bug15③验） */
   const groupIcon = (g: ToolGroup): string => {
@@ -368,6 +414,13 @@ export function GroupedDrawingToolbar({
       onToolChange(tool === 'eraser' ? null : 'eraser')
     } else if (it.action === 'clear') {
       onClearAll()
+    } else if (it.action === 'erase-drawings') {
+      onEraseAllDrawings?.()
+    } else if (it.action === 'erase-indicators') {
+      onEraseAllIndicators?.()
+    } else if (it.action === 'erase-both') {
+      onEraseAllDrawings?.()
+      onEraseAllIndicators?.()
     }
     setOpenGroup(null)
     setMenuAnchor(null)
@@ -410,7 +463,15 @@ export function GroupedDrawingToolbar({
               type="button"
               disabled={it.missing}
               onClick={() => onItemClick(it)}
-              title={it.missing ? `${label(it)}（当前版本未提供）` : label(it)}
+              title={
+                it.action === 'clear' && clearTargetLabel
+                  ? zh
+                    ? `清空${clearTargetLabel}绘图`
+                    : `Clear ${clearTargetLabel} Drawings`
+                  : it.missing
+                    ? `${label(it)}（当前版本未提供）`
+                    : label(it)
+              }
               style={{ height: m.flyoutItemH }}
               className={clsx(
                 'mx-1 flex w-[calc(100%-8px)] items-center gap-1.5 rounded px-1.5 text-left text-[10.5px] transition-colors',

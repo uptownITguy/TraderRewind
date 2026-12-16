@@ -8,7 +8,7 @@
 // ============================================================
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { GripHorizontal } from 'lucide-react'
+import { GripHorizontal, Play, Pause, SkipBack, SkipForward } from 'lucide-react'
 import { SecondaryChart } from '../components/chart/SecondaryChart'
 import { FavoriteToolsBar } from '../components/chart/favorite-tools'
 import type { PendingOrderView } from '../components/chart/ReplayChart'
@@ -867,6 +867,9 @@ export function PopupApp(): React.JSX.Element {
         tool={tool}
         onToolChange={setToolGlobal}
         onClearAll={clearFocusedDrawings}
+        paneId={PANE_ID}
+        onEraseAllDrawings={() => void sendReplay({ type: 'eraseAllDrawings' })}
+        onEraseAllIndicators={() => void sendReplay({ type: 'eraseAllIndicators' })}
         drawingSync={drawingSync}
         onToggleSync={requestSyncToggle}
         syncWindowCount={syncWindowCount}
@@ -958,12 +961,67 @@ export function PopupApp(): React.JSX.Element {
         chromeMode="popup"
         headerInsetLeft={toolbarW}
         headerExtra={
-          <IndicatorMenuButton
-            targetLabel={t('training.popupPane')}
-            overlays={overlays}
-            subPanes={subPanes}
-            onAdd={onAddLocalIndicator}
-          />
+          <div className="flex items-center gap-1.5">
+            {/* 回放控件（与主窗同款）：浮窗此前只有快捷键，这里补上按钮 */}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() =>
+                  void sendReplay({ type: 'togglePlay', stepSeconds: timeframeSeconds(tf), tf })
+                }
+                title={snapshot?.playing ? t('training.pauseHotkey') : t('training.playHotkey')}
+                className="flex h-6 w-6 items-center justify-center rounded bg-[var(--c-accent)] text-white transition hover:brightness-110"
+              >
+                {snapshot?.playing ? <Pause size={12} /> : <Play size={12} />}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void sendReplay({ type: 'prevBar', stepSeconds: timeframeSeconds(tf), tf })
+                }
+                title={t('training.prevBar')}
+                className="flex h-6 w-6 items-center justify-center rounded border border-[var(--border-subtle)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+              >
+                <SkipBack size={12} />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void sendReplay({ type: 'nextBar', stepSeconds: timeframeSeconds(tf), tf })
+                }
+                title={t('training.nextBar')}
+                className="flex h-6 w-6 items-center justify-center rounded border border-[var(--border-subtle)] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+              >
+                <SkipForward size={12} />
+              </button>
+            </div>
+            {/* 倍速：全局真源在主窗，点选经 ReplayCommand.setSpeed 同步所有窗 */}
+            <div className="flex shrink-0 items-center gap-0.5 rounded bg-[var(--surface-2)] p-0.5">
+              {[1, 2, 5, 10].map((sp) => (
+                <button
+                  key={sp}
+                  type="button"
+                  onClick={() => void sendReplay({ type: 'setSpeed', speed: sp })}
+                  className={clsx(
+                    'rounded px-1 py-0.5 text-[10px] font-medium leading-none transition-colors',
+                    (snapshot?.barsPerSec ?? 2) === sp
+                      ? 'bg-[var(--surface-4)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                  )}
+                >
+                  {sp}x
+                </button>
+              ))}
+            </div>
+            <IndicatorMenuButton
+              targetLabel={t('training.popupPane')}
+              overlays={overlays}
+              subPanes={subPanes}
+              onAdd={onAddLocalIndicator}
+              paneId={PANE_ID}
+              windowId={PANE_ID}
+            />
+          </div>
         }
         headerFavoriteBar={
           !favDetached ? (

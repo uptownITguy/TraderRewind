@@ -17,8 +17,8 @@ interface Props {
   trades: ClosedTrade[]
   /** 显示时区（和订单表一致，默认 UTC+8） */
   tz: string
-  /** 1R 的金额，用来算每小时的均值 R */
-  risk: number
+  /** 初始资金，用来把盈亏换算成收益率%（与报告概览口径一致） */
+  initialBalance: number
 }
 
 interface HourStat {
@@ -26,7 +26,6 @@ interface HourStat {
   n: number
   wins: number
   pnl: number
-  r: number
 }
 
 /** 一个小时内至少要几笔，才允许它当「最容易赚钱」——太少的样本纯属运气 */
@@ -36,7 +35,7 @@ function p2(n: number): string {
   return String(n).padStart(2, '0')
 }
 
-export function TradeTimeEdge({ trades, tz, risk }: Props): React.JSX.Element {
+export function TradeTimeEdge({ trades, tz, initialBalance }: Props): React.JSX.Element {
   const { t } = useT()
 
   /**
@@ -49,15 +48,14 @@ export function TradeTimeEdge({ trades, tz, risk }: Props): React.JSX.Element {
     const map = new Map<number, HourStat>()
     for (const trade of trades) {
       const h = tzPartsFromSec(trade.entryTime, tz).hour
-      const cur = map.get(h) ?? { hour: h, n: 0, wins: 0, pnl: 0, r: 0 }
+      const cur = map.get(h) ?? { hour: h, n: 0, wins: 0, pnl: 0 }
       cur.n += 1
       cur.pnl += trade.pnl
-      cur.r += trade.pnl / risk
       if (trade.pnl > 0) cur.wins += 1
       map.set(h, cur)
     }
     return [...map.values()].sort((a, b) => a.hour - b.hour)
-  }, [trades, tz, risk])
+  }, [trades, tz])
 
   /** 样本足够的小时（不够就退回全部，并在界面上说明） */
   const ranked = useMemo(() => {
@@ -82,6 +80,9 @@ export function TradeTimeEdge({ trades, tz, risk }: Props): React.JSX.Element {
 
   const { best, worst, solid, pool } = ranked
   const pct = (h: HourStat): number => (h.n > 0 ? (h.wins / h.n) * 100 : 0)
+  /** 平均每笔收益率% = (该时段盈亏 ÷ 笔数) ÷ 初始资金 × 100 */
+  const avgReturn = (h: HourStat): number =>
+    initialBalance > 0 && h.n > 0 ? ((h.pnl / h.n) / initialBalance) * 100 : 0
   /** 时间段标签：14 时 → 「14:00–15:00」 */
   const span = (h: number): string =>
     `${p2(h)}:00–${h === 23 ? '00' : p2(h + 1)}:00`
@@ -114,7 +115,7 @@ export function TradeTimeEdge({ trades, tz, risk }: Props): React.JSX.Element {
                 })
               : '--'
           }
-          extra={best ? t('report.edge.avgR', { r: (best.r / Math.max(1, best.n)).toFixed(2) }) : ''}
+          extra={best ? t('report.edge.avgReturn', { v: avgReturn(best).toFixed(2) }) : ''}
         />
         <HourCallout
           tone="worst"
@@ -131,7 +132,7 @@ export function TradeTimeEdge({ trades, tz, risk }: Props): React.JSX.Element {
           }
           extra={
             worst && worst.hour !== best?.hour
-              ? t('report.edge.avgR', { r: (worst.r / Math.max(1, worst.n)).toFixed(2) })
+              ? t('report.edge.avgReturn', { v: avgReturn(worst).toFixed(2) })
               : ''
           }
         />

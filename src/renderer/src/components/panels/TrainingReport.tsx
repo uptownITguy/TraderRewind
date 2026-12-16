@@ -14,6 +14,7 @@ import type { ClosedTrade } from '../../stores/training-store'
 import { formatPrice, formatSigned } from '../../utils/format'
 import { useTimezoneStore } from '../../stores/timezone-store'
 import { tzPartsFromSec } from '@shared/types/timezone'
+import { calcPlannedRR } from '@shared/utils/rr'
 import { useT } from '../../i18n'
 import { TagFilter, useTagFilter } from '../common/TagFilter'
 import { TagChipsCell } from '../common/TagChipsCell'
@@ -180,12 +181,12 @@ export function ReportContent({
   const positive = stats.totalPnl >= 0
   const accent = positive ? 'var(--c-neg)' : 'var(--c-pos)' // 红涨绿跌
 
-  // SVG 曲线（R 口径，基线 0R）
+  // SVG 曲线（收益率%口径，基线 0%）：每点 = (权益 − 初始资金) / 初始资金 × 100
   const chart = useMemo(() => {
     const w = 1000
     const h = 180
-    const values = stats.rCurve
-    if (values.length < 2) return null
+    if (initialBalance <= 0 || stats.curve.length < 2) return null
+    const values = stats.curve.map((equity) => ((equity - initialBalance) / initialBalance) * 100)
     const min = Math.min(0, ...values)
     const max = Math.max(0, ...values)
     const span = max - min || 1
@@ -196,7 +197,7 @@ export function ReportContent({
     const zeroY = y(0)
     const area = `0,${zeroY} ${line} ${w},${zeroY}`
     return { w, h, line, area, baseY: zeroY }
-  }, [stats.rCurve])
+  }, [stats.curve, initialBalance])
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
@@ -206,13 +207,12 @@ export function ReportContent({
           {/* 概览 */}
           <div className="grid grid-cols-5 gap-2.5">
             <Metric
-              label={t('report.metric.totalR')}
-              value={fmtR(stats.totalR)}
-              sub={t('report.metric.totalRSub', {
-                pnl: `${stats.totalPnl >= 0 ? '+' : ''}${money(stats.totalPnl)}`,
-                risk: money(risk)
+              label={t('report.metric.totalReturn')}
+              value={`${stats.returnPct >= 0 ? '+' : ''}${stats.returnPct.toFixed(2)}%`}
+              sub={t('report.metric.totalReturnSub', {
+                pnl: `${stats.totalPnl >= 0 ? '+' : ''}${money(stats.totalPnl)}`
               })}
-              tone={stats.totalR >= 0 ? 'pos' : 'neg'}
+              tone={stats.returnPct >= 0 ? 'pos' : 'neg'}
               icon={<TrendingUp size={14} />}
             />
             <Metric
@@ -249,9 +249,9 @@ export function ReportContent({
             />
             <Metric
               label={t('report.metric.maxDrawdown')}
-              value={fmtR(-stats.maxDdR)}
-              sub={`${money(stats.maxDrawdown)} · ${stats.maxDdPct.toFixed(1)}%`}
-              tone={stats.maxDdR > 0 ? 'neg' : undefined}
+              value={money(stats.maxDrawdown)}
+              sub={`${stats.maxDdPct.toFixed(2)}%`}
+              tone={stats.maxDrawdown > 0 ? 'neg' : undefined}
               icon={<AlertTriangle size={14} />}
             />
           </div>
@@ -264,9 +264,8 @@ export function ReportContent({
               </span>
               <span className="font-mono text-[11px] text-[var(--text-faint)]">
                 {t('report.curve.summary', {
-                  total: fmtR(stats.totalR),
-                  n: stats.count,
-                  risk: money(risk)
+                  total: `${stats.returnPct >= 0 ? '+' : ''}${stats.returnPct.toFixed(2)}%`,
+                  n: stats.count
                 })}
                 {stats.commission > 0 && (
                   <span title={t('report.curve.commissionHint')}>
@@ -312,7 +311,7 @@ export function ReportContent({
           </div>
 
           {/* 交易时段分析：哪个小时最容易赚钱。口径跟着上面的标签筛选一起走 */}
-          <TradeTimeEdge trades={filtered} tz={timezone} risk={risk} />
+          <TradeTimeEdge trades={filtered} tz={timezone} initialBalance={initialBalance} />
 
           {/* 交易明细 */}
           <div className="mt-3">
@@ -375,7 +374,12 @@ export function ReportContent({
                       <th className="px-2.5 py-1.5 text-right font-medium">
                         {t('report.col.exit')}
                       </th>
-                      <th className="px-2.5 py-1.5 text-right font-medium">R</th>
+                      <th
+                        className="px-2.5 py-1.5 text-right font-medium"
+                        title={t('report.col.plannedRRHint')}
+                      >
+                        {t('report.col.plannedRR')}
+                      </th>
                       <th className="px-2.5 py-1.5 font-medium">{t('report.col.reason')}</th>
                       <th className="min-w-[240px] px-2 py-1.5 font-medium">{t('report.col.tags')}</th>
                       <th className="px-2.5 py-1.5 text-right font-medium">
@@ -465,9 +469,12 @@ export function ReportContent({
                             'px-2.5 py-1 text-right font-mono font-semibold tabular-nums',
                             trade.pnl >= 0 ? 'text-[var(--c-neg)]' : 'text-[var(--c-pos)]'
                           )}
-                          title={`${money(trade.pnl)} ÷ ${money(risk)}`}
+                          title={t('report.col.plannedRRHint')}
                         >
-                          {fmtR(trade.pnl / risk)}
+                          {(() => {
+                            const rr = calcPlannedRR(trade)
+                            return rr == null ? '--' : rr.toFixed(2)
+                          })()}
                         </td>
                         <td className="px-2.5 py-1 text-[11px] text-[var(--text-muted)]">
                           {trade.reason === 'sl'

@@ -453,6 +453,11 @@ export function SecondaryChart({
   }, [])
   const drawingsRef = useRef<SavedDrawing[]>(drawings)
   const toolRef = useRef<ToolKind>(activeTool)
+  /** 锁定/隐藏最新值：建桥 effect 依赖稳定引用，补应用一次（重启后初始 true 时状态 effect 早于建桥会漏掉） */
+  const lockedRef = useRef(drawingsLocked)
+  lockedRef.current = drawingsLocked
+  const hiddenRef = useRef(drawingsHidden)
+  hiddenRef.current = drawingsHidden
   /**
    * 进入画线工具前的「非画线态」（null=移动 / 'crosshair'=十字线）。
    * 一次性工具画完归还到此处（与主图同口径）：画线前是移动就回移动、是十字线就回十字线。
@@ -838,6 +843,9 @@ export function SecondaryChart({
     bridgeRef.current.syncFromHost(drawingsRef.current)
     bridgeRef.current.setInterval(normalizeInterval(timeframe))
     bridgeRef.current.setTool(toolRef.current === 'crosshair' ? null : (toolRef.current as DrawingKind | null))
+    // 补应用锁定/隐藏：首帧状态 effect 早于建桥执行、bridgeRef 为 null 会漏掉；持久化后初始 true 必须补上
+    bridgeRef.current.setLocked(lockedRef.current)
+    bridgeRef.current.setAllHidden(hiddenRef.current)
 
     if (import.meta.env.DEV) {
       ;(window as any).__rw_chart2 = { chart, series }

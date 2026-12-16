@@ -518,6 +518,7 @@ export function makeInstance(id: IndicatorId, params?: Record<string, number> | 
 export type IndicatorOp =
   | { op: 'add'; id: IndicatorId }
   | { op: 'remove'; uid: string }
+  | { op: 'clear' }
   | { op: 'params'; uid: string; key: string; value: number }
   | { op: 'color'; uid: string; slot: string; color: string }
   | { op: 'reset'; uid: string }
@@ -538,6 +539,8 @@ export function applyIndicatorOp(
       return { list: [...list, makeInstance(cmd.id)], ok: true }
     case 'remove':
       return { list: list.filter((x) => x.uid !== cmd.uid), ok: true }
+    case 'clear':
+      return { list: [], ok: true }
     case 'params':
       return {
         list: list.map((x) =>

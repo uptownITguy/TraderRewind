@@ -125,6 +125,8 @@ export interface Position {
   entryTime: number
   sl: number | null
   tp: number | null
+  /** 进场时首次设定的止损（计划盈亏比分母）；之后移动止损不改它。开仓无止损、事后首次设时补记 */
+  initialSl?: number | null
   digits: number
   contractSize: number
   /** 开仓时付的手续费（已从余额扣掉）；平仓算净盈亏时要再减一次平仓佣金 */
@@ -148,6 +150,8 @@ export interface ClosedTrade {
   reason: CloseReason
   sl: number | null
   tp: number | null
+  /** 进场首次止损（计划盈亏比分母）；旧数据为 null，回退用 sl */
+  initialSl?: number | null
   digits: number
   /** 这笔单子的手续费（开仓 + 平仓，已含在 pnl 里）；旧数据没有 */
   commission?: number
@@ -782,6 +786,7 @@ export function rowToTrade(row: any): ClosedTrade {
     reason: (row.close_reason as CloseReason) ?? 'manual',
     sl: row.sl_at_close ?? null,
     tp: row.tp_at_close ?? null,
+    initialSl: row.initial_sl ?? null,
     digits: getDigits(symbol),
     commission: Number(row.commission) || 0,
     note: row.notes ?? null,
@@ -797,6 +802,38 @@ let lastPersistAt = 0
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 /** 两次写盘的最小间隔（ms）：太小会频繁写 sqlite，太大会丢进度 */
 const PERSIST_INTERVAL = 800
+
+/** 三个绘图工具开关的本地持久化（全局偏好，跨会话/跨回测集保留；主窗 store 是真源） */
+const DRAW_TOGGLES_KEY = 'tr:drawToggles'
+interface DrawToggles {
+  drawingSync: boolean
+  drawingsLocked: boolean
+  drawingsHidden: boolean
+}
+function readDrawToggles(): DrawToggles {
+  const fallback: DrawToggles = { drawingSync: false, drawingsLocked: false, drawingsHidden: false }
+  try {
+    const raw = localStorage.getItem(DRAW_TOGGLES_KEY)
+    if (raw == null) return fallback
+    const p = JSON.parse(raw) as Partial<DrawToggles> & { v?: unknown }
+    if (p.v !== 1) return fallback
+    return {
+      drawingSync: p.drawingSync === true,
+      drawingsLocked: p.drawingsLocked === true,
+      drawingsHidden: p.drawingsHidden === true
+    }
+  } catch {
+    return fallback
+  }
+}
+function writeDrawToggles(patch: Partial<DrawToggles>): void {
+  try {
+    const cur = readDrawToggles()
+    localStorage.setItem(DRAW_TOGGLES_KEY, JSON.stringify({ v: 1, ...cur, ...patch }))
+  } catch {
+    /* localStorage 不可用时仅内存保留 */
+  }
+}
 
 /** 指标偏好的写盘节流 */
 let prefsSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -897,6 +934,7 @@ function settlePosition(
     reason,
     sl: position.sl,
     tp: position.tp,
+    initialSl: position.initialSl ?? position.sl,
     digits: position.digits,
     commission: entryCommission + exitCommission,
     note: position.note,
@@ -953,6 +991,7 @@ function settlePosition(
     symbol: position.symbol,
     slAtClose: position.sl,
     tpAtClose: position.tp,
+    initialSl: position.initialSl ?? position.sl,
     rMultiple,
     closeReason: reason,
     notes: position.note,
@@ -979,6 +1018,9 @@ function settlePosition(
 
   get().persistState()
 }
+
+/** 三个工具开关的持久化初值：启动时同步读取，保证首帧就与上次退出一致 */
+const initialDrawToggles = readDrawToggles()
 
 export const useTrainingStore = create<TrainingState>((set, get) => ({
   datasets: [],
@@ -1013,9 +1055,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   closedTrades: [],
   drawings: [],
   drawingMeta: new Map(),
-  drawingSync: false,
-  drawingsLocked: false,
-  drawingsHidden: false,
+  drawingSync: initialDrawToggles.drawingSync,
+  drawingsLocked: initialDrawToggles.drawingsLocked,
+  drawingsHidden: initialDrawToggles.drawingsHidden,
   drawingsVersion: 0,
   overlays: [],
   subPanes: [],
@@ -1607,6 +1649,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
           entryPrice: t.entryPrice,
           entryTime: t.entryTime,
           sl: t.sl,
+          // 回滚恢复持仓时带回计划止损基准，避免再平仓时口径漂移
+          initialSl: t.initialSl ?? t.sl,
           tp: t.tp,
           digits: t.digits,
           contractSize: getContractSize(t.symbol),
@@ -1784,16 +1828,19 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   setDrawingSync: (on) => {
     // 关闭同步：以当前共享池快照作为各窗独立副本的起点（C4），由 UI 层负责复制到副窗
     set({ drawingSync: on })
+    writeDrawToggles({ drawingSync: on })
   },
 
   /** bug16：锁定绘图——真源在本窗 store，浮窗经 IPC 上报切换后由快照回显对齐 */
   setDrawingsLocked: (on) => {
     set({ drawingsLocked: on })
+    writeDrawToggles({ drawingsLocked: on })
   },
 
   /** 全部隐藏绘图——真源在本窗 store，浮窗经 IPC 上报切换后由快照回显对齐 */
   setDrawingsHidden: (on) => {
     set({ drawingsHidden: on })
+    writeDrawToggles({ drawingsHidden: on })
   },
 
   applyRemoteDrawings: (drawings, version) => {
@@ -2042,6 +2089,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       // 图上待确认单里已经拖好的止损止盈直接带上；没设就是 null，
       // 开仓后仍然可以像以前那样从开仓线拖出来。
       sl: draft?.sl ?? null,
+      // 计划盈亏比的止损基准 = 进场时首次设的止损；之后移动止损不改它
+      initialSl: draft?.sl ?? null,
       tp: draft?.tp ?? null,
       digits,
       contractSize,
@@ -2129,9 +2178,18 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     if (cur == null) return
     const min = pointOf(pos.digits)
     const sl = pos.side === 'buy' ? Math.min(price, cur - min) : Math.max(price, cur + min)
+    const rounded = Math.round(sl / min) * min
     set({
       positions: get().positions.map((p) =>
-        p.id === positionId ? { ...p, sl: Math.round(sl / min) * min } : p
+        p.id === positionId
+          ? {
+              ...p,
+              sl: rounded,
+              // 只在「首次设止损」时记一次计划基准；之后拖动（每次 mousemove 都调这里）不改，
+              // 避免高频写入放大，也保证计划盈亏比的分母始终是进场时的风险。
+              initialSl: p.initialSl ?? rounded
+            }
+          : p
       )
     })
   },

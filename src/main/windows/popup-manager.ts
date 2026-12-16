@@ -290,8 +290,11 @@ export class PopupManager {
       if (boundsTimer) clearTimeout(boundsTimer)
       this.wins.delete(desc.paneId)
       this.lastDisplayId.delete(desc.paneId)
-      // 焦点窗被关：焦点退回主图
-      if (this.focusedPaneId === desc.paneId) this.focusedPaneId = 'main'
+      // 焦点浮窗被关：焦点保持 desc.paneId 不变——该 id 就是它在主窗网格里对应的
+      // 格子（浮窗弹出时格子只是隐藏、未删除），故焦点天然回到那个格子。
+      // 此前这里会退回 'main'，再靠主窗 window-focus 事件纠正；但关窗后主窗本就
+      // 在前台时 focus 事件不触发 → 焦点卡在主图，画线广播源/加指标目标跑偏。
+      // 若关的不是当前焦点窗，focusedPaneId 本来就不等于它，同样保持不变即可。
       this.notifyMain({ kind: 'closed', paneId: desc.paneId })
       this.broadcastFocus()
     })

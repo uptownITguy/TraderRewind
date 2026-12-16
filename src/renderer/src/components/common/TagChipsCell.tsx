@@ -12,7 +12,6 @@
 
 import React, { useCallback, useMemo, useState } from 'react'
 import clsx from 'clsx'
-import { MoreHorizontal } from 'lucide-react'
 import { useT } from '../../i18n'
 import {
   tagChipClass,
@@ -48,7 +47,7 @@ export function TagChipsCell({ tags, selected = [], onToggle, compact = false }:
     font: '10px system-ui',
     chipPaddingX: 10, // px-1 = 4*2 + border 2
     gap: 4,
-    moreWidth: 26,
+    moreWidth: 30, // 留给「+N」按钮（最多两位数字）的宽度
     extra: noExtra
   })
 
@@ -129,10 +128,10 @@ export function TagChipsCell({ tags, selected = [], onToggle, compact = false }:
               setOpen((v) => !v)
             }}
             className="tag-chip-more"
-            title={t('tagFilter.moreHint', { n: hidden.length })}
-            aria-label={t('tagFilter.moreHint', { n: hidden.length })}
+            title={t('tagFilter.moreHint', { n: effHidden.length })}
+            aria-label={t('tagFilter.moreHint', { n: effHidden.length })}
           >
-            <MoreHorizontal size={12} strokeWidth={2} />
+            +{effHidden.length}
           </button>
         )}
       </span>

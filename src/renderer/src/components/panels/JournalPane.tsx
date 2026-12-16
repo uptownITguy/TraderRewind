@@ -13,6 +13,7 @@ import {
   LineChart,
   Loader2
 } from 'lucide-react'
+import { calcPlannedRR } from '@shared/utils/rr'
 import { useTrainingStore, rowToTrade, type ClosedTrade } from '../../stores/training-store'
 import { useAppStore } from '../../stores/app-store'
 import { ReportContent } from './TrainingReport'
@@ -339,10 +340,6 @@ export function JournalPane(): React.JSX.Element {
     setExporting(true)
     try {
       const tz = selected.tz ?? timezone
-      const risk =
-        selected.risk_per_trade && selected.risk_per_trade > 0
-          ? selected.risk_per_trade
-          : Math.max(1, selected.initial_balance * 0.01)
       const pad = (v: number): string => String(v).padStart(2, '0')
       const fullTime = (ts: number): string => {
         const p = tzPartsFromSec(ts, tz)
@@ -396,7 +393,10 @@ export function JournalPane(): React.JSX.Element {
           tr.tags.join(', '),
           money2(tr.pnl),
           money2(tr.commission ?? 0),
-          Number((tr.pnl / risk).toFixed(2)),
+          (() => {
+            const rr = calcPlannedRR(tr)
+            return rr == null ? '--' : rr.toFixed(2)
+          })(),
           tr.note ?? ''
         ])
       ]

@@ -28,6 +28,18 @@ interface Props {
   overlays: IndicatorInstance[]
   subPanes: IndicatorInstance[]
   onAdd: (kind: IndicatorKind, id: IndicatorId) => boolean
+  /**
+   * 本组件所在窗的 paneId（主窗=activePane，浮窗=PANE_ID）。
+   * 提供时：点按钮主动上报焦点、且菜单开时收到「焦点切到别的窗」的广播就关闭，
+   * 避免主窗/浮窗两个菜单同时开着、或切到对方图表后菜单不消失。
+   */
+  paneId?: string
+  /**
+   * 窗口级标识（主窗固定 '__main__'，浮窗=PANE_ID），用于跨窗菜单互斥。
+   * paneId 可能因"浮窗由主窗选中格弹出"而与浮窗 PANE_ID 撞车，不能用于区分窗口；
+   * windowId 用 localStorage + storage 事件实现互斥（storage 事件只在其它窗口触发）。
+   */
+  windowId?: string
   className?: string
 }
 
@@ -41,12 +53,17 @@ const MENU_WIDTH = 206
 /** 菜单高度估上界：低于这个剩余空间就向上弹 */
 const MENU_SPACE = 320
 const COMPACT_WIDTH = 520
+/** 跨窗指标菜单互斥：localStorage key + 模块内 nonce（storage 事件只在其它窗口触发） */
+const MENU_OWNER_KEY = 'tr:indicatorMenuOwner'
+let menuOwnerSeq = 0
 
 export function IndicatorMenuButton({
   targetLabel,
   overlays,
   subPanes,
   onAdd,
+  paneId,
+  windowId,
   className
 }: Props): React.JSX.Element {
   const { t } = useT()
@@ -66,7 +83,12 @@ export function IndicatorMenuButton({
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // 菜单打开时才算位置 + 挂外部点击/Esc（关闭即解绑，无常驻全局监听）
+  // paneId 用 ref 读最新值：effect 只在 open 变化时挂载/解绑，
+  // 焦点回调里比较的是当前窗，不受切格子导致的 prop 更新影响。
+  const paneIdRef = useRef(paneId)
+  paneIdRef.current = paneId
+
+  // 菜单打开时才算位置 + 挂外部点击/Esc + 跨窗焦点（关闭即解绑，无常驻全局监听）
   useEffect(() => {
     if (!open) return
     const rect = btnRef.current?.getBoundingClientRect()
@@ -90,18 +112,55 @@ export function IndicatorMenuButton({
     }
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey)
+    // 焦点切到别的窗/格子 → 关本菜单。只在「新广播到达」时判断，绝不初始检查，
+    // 否则点按钮开菜单的瞬间会因焦点尚未同步而被立刻关掉（一直打不开）。
+    const offFocus = paneId
+      ? window.api.onFocusPane((state: { focusedPaneId: string | null }) => {
+          if (state.focusedPaneId !== paneIdRef.current) setOpen(false)
+        })
+      : null
+    // 跨窗互斥：别的窗打开菜单写 owner（storage 事件只在其它窗口触发）→ 关本菜单。
+    // id 用 windowId 而非 paneId——后者在浮窗由主窗选中格弹出时会撞车。
+    const onStorage = (e: StorageEvent): void => {
+      if (e.key !== MENU_OWNER_KEY || !e.newValue || !windowId) return
+      try {
+        const owner = JSON.parse(e.newValue) as { id?: string }
+        if (owner.id !== windowId) setOpen(false)
+      } catch {
+        /* 忽略畸形值 */
+      }
+    }
+    window.addEventListener('storage', onStorage)
     return () => {
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey)
+      offFocus?.()
+      window.removeEventListener('storage', onStorage)
     }
-  }, [open])
+  }, [open, paneId, windowId])
 
   return (
     <>
       <button
         ref={btnRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          // 点本窗指标按钮即宣告焦点：让其它窗的指标菜单据此关闭（不依赖 window focus 事件）
+          if (paneIdRef.current) window.api.reportFocus(paneIdRef.current)
+          // 跨窗菜单互斥：打开时写一个 owner 标记，其它窗的菜单（订阅 storage）会据此关闭。
+          // 用 nonce 保证每次打开都是新值，storage 事件才会触发（相同值不触发）。
+          if (!open && windowId) {
+            try {
+              localStorage.setItem(
+                MENU_OWNER_KEY,
+                JSON.stringify({ id: windowId, nonce: ++menuOwnerSeq })
+              )
+            } catch {
+              /* localStorage 不可用则退化为仅靠焦点联动 */
+            }
+          }
+          setOpen((v) => !v)
+        }}
         className={clsx(
           'flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[11.5px] transition-colors',
           open

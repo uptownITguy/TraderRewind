@@ -48,6 +48,8 @@ export interface ReplaySnapshot {
    */
   stepTf: string | null
   playing: boolean
+  /** 回放倍速（bars/sec，全局真源在主窗 store）；浮窗倍速按钮据此高亮 */
+  barsPerSec: number
   /** 已揭示到哪一秒（含）：窗口只画到这儿 */
   revealTime: number
   /** 当前持仓：所有窗口都要画开仓/止损/止盈线 */
@@ -247,6 +249,11 @@ export type ReplayCommand =
   | { type: 'nextWindow' }
   | { type: 'lotStep'; dir: 1 | -1; big: boolean }
   | { type: 'clearFocus' }
+  /** 浮窗倍速按钮：改主窗全局回放倍速（真源在主窗 store） */
+  | { type: 'setSpeed'; speed: number }
+  /** 浮窗工具栏请求主窗执行全局删除（主窗是权威数据源） */
+  | { type: 'eraseAllDrawings' }
+  | { type: 'eraseAllIndicators' }
 
 /** 回放指令执行结果（复用 OrderResult 的 {ok,error?} 形状） */
 export type ReplayCommandResult = OrderResult

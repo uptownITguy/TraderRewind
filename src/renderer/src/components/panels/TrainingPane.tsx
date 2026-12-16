@@ -1738,8 +1738,14 @@ export function TrainingPane(): React.JSX.Element {
    * （浮窗指标已由 pushPaneState 合并进 subCharts，这里直接按 id 读）。
    * 焦点在主窗时维持原行为——主图或主窗选中的分屏格子。
    */
+  // 焦点在浮窗时，计数 / 上限 / 加指标去向全部按那个浮窗自己的 list。
+  // 修复：focusedPane 可能指向已关闭/失效的浮窗（subCharts 仍留其镜像数据），
+  // 此时若照旧走 IPC，主进程 manager.has(paneId) 为 false → ok:false → 被误报成「副图上限」。
+  // 加 poppedPanes 校验：只有真实弹出的窗才走 IPC 路径；否则回退到本地分屏操作。
   const focusedSub =
-    focusedPane && focusedPane !== 'main'
+    focusedPane &&
+    focusedPane !== 'main' &&
+    poppedPanesRef.current.includes(focusedPane)
       ? subCharts.find((s) => s.id === focusedPane) ?? null
       : null
   const indicatorTargetSub = focusedSub ?? activeSub
@@ -1750,6 +1756,25 @@ export function TrainingPane(): React.JSX.Element {
     : activeSub
       ? t('chart.subPaneLabel', { n: activeSub.labelIndex })
       : t('chart.mainPane')
+  // 清空按钮的目标标签（需求6）：主窗口显示「主窗口」，窗口N 显示「窗口 N」。
+  const clearScopeLabel = (focusedSub ?? activeSub)
+    ? t('chart.subPaneLabel', { n: (focusedSub ?? activeSub)!.labelIndex })
+    : t('chart.mainWindow')
+  // 焦点在浮窗时，主窗所有图表（主图 + 各副图格）都不显示"选中/焦点"高亮——
+  // 焦点已在浮窗，主窗再画 accent 边框/选中态会让人误以为主窗也是焦点。
+  const focusInPopup = !!focusedSub
+
+  // 删除全部按钮的动态计数（需求5）：跨窗累加、按实际显示条数。
+  // 浮窗指标/绘图实时回写进 subCharts 镜像，故这里读到的就是最新显示条数。
+  const totalDrawingCount =
+    (drawings?.length ?? 0) + subCharts.reduce((n, s) => n + (s.drawings?.length ?? 0), 0)
+  const totalIndicatorCount =
+    (overlays?.length ?? 0) +
+    (subPanes?.length ?? 0) +
+    subCharts.reduce(
+      (n, s) => n + (s.overlays?.length ?? 0) + (s.subPanes?.length ?? 0),
+      0
+    )
 
   /** 改某个副窗的指标配置；主图不走这里，仍由 store 统一存用户偏好 */
   const updateSubIndicators = useCallback(
@@ -1783,6 +1808,40 @@ export function TrainingPane(): React.JSX.Element {
   )
 
   /**
+   * 删除全部指标（需求2）：主图 + 所有副窗/浮窗。
+   * 主图走 store.clearIndicators；主窗副格改本地镜像；弹出浮窗经 IPC 发 clear 命令。
+   */
+  const eraseAllIndicators = useCallback((): void => {
+    const st = useTrainingStore.getState()
+    st.clearIndicators()
+    for (const sub of subChartsRef.current) {
+      if (poppedPanesRef.current.includes(sub.id)) {
+        void window.api.sendIndicatorCommand({ paneId: sub.id, kind: 'overlay', cmd: { op: 'clear' } })
+        void window.api.sendIndicatorCommand({ paneId: sub.id, kind: 'sub', cmd: { op: 'clear' } })
+      } else {
+        updateSubIndicators(sub.id, () => ({ overlays: [], subPanes: [] }))
+      }
+    }
+  }, [updateSubIndicators])
+
+  /**
+   * 删除全部绘图（需求3）：主图 + 所有副窗/浮窗 + 共享池。
+   * 主图清本地 drawings；副格清镜像；浮窗经 clear 转发；共享池 replace 空池广播。
+   */
+  const eraseAllDrawings = useCallback((): void => {
+    const st = useTrainingStore.getState()
+    st.setDrawings([])
+    setSharedDrawings([], 'main', {})
+    for (const sub of subChartsRef.current) {
+      if (poppedPanesRef.current.includes(sub.id)) {
+        window.api.requestPopupClear(sub.id)
+      } else {
+        setSubDrawings(sub.id, [])
+      }
+    }
+  }, [setSharedDrawings, setSubDrawings])
+
+  /**
    * 添加指标：目标由焦点决定。
    * 焦点在浮窗 → 经主进程单投命令给该浮窗执行（上限由浮窗按自己的 list 权威校验）；
    * 焦点在主窗 → 维持原行为：选中副窗就加到那个副窗，否则加主图。
@@ -1792,8 +1851,19 @@ export function TrainingPane(): React.JSX.Element {
       if (focusedSub) {
         void window.api
           .sendIndicatorCommand({ paneId: focusedSub.id, kind, cmd: { op: 'add', id } })
-          .then((r: { ok?: boolean }) => {
-            if (!r?.ok) flash(t('training.subPaneLimit', { n: MAX_SUB_PANES }))
+          .then((r: { ok?: boolean; reason?: string }) => {
+            if (r?.ok) return
+            // 按失败原因显示准确文案：只有浮窗明确回执上限才报「副图最多 N 个」；
+            // 目标窗不存在/投递失败等报「窗口不可用」；超时等报「操作未完成」。
+            const reason = r?.reason
+            if (reason === 'limit') flash(t('training.subPaneLimit', { n: MAX_SUB_PANES }))
+            else if (
+              reason === 'no-pane' ||
+              reason === 'undelivered' ||
+              reason === 'not-main' ||
+              reason === 'bad-request'
+            ) flash(t('training.indicatorPaneUnavailable'))
+            else flash(t('training.indicatorOpFailed'))
           })
         return true
       }
@@ -2444,7 +2514,10 @@ export function TrainingPane(): React.JSX.Element {
       stepLot(dir, big)
       return { ok: true }
     },
-    clearFocus: () => setFocusedTrade(null)
+    clearFocus: () => setFocusedTrade(null),
+    eraseAllDrawings,
+    eraseAllIndicators,
+    setSpeed: (speed) => setBarsPerSec(speed)
   })
 
   /**
@@ -2478,6 +2551,7 @@ export function TrainingPane(): React.JSX.Element {
       // V4：当前回放步长周期（焦点窗周期），null 时消费方回退为主图周期
       stepTf: st.replayStepTf ?? st.timeframe,
       playing: st.playing,
+      barsPerSec: st.barsPerSec,
       revealTime: st.cursorTime || 0,
       positions: st.positions,
       positionLabels: labels,
@@ -3268,6 +3342,8 @@ export function TrainingPane(): React.JSX.Element {
               overlays={activeOverlays}
               subPanes={activeSubPanes}
               onAdd={addIndicatorToActive}
+              paneId={activePane}
+              windowId="__main__"
             />
 
             {/* 图表布局：下拉直选 4 种排版（单图 / 上下 / 左右 / 田字格） */}
@@ -3485,6 +3561,12 @@ export function TrainingPane(): React.JSX.Element {
               tool={tool}
               onToolChange={setTool}
               onClearAll={() => clearFocusedDrawings()}
+              clearTargetLabel={clearScopeLabel}
+              paneId={activePane}
+              drawingCount={totalDrawingCount}
+              indicatorCount={totalIndicatorCount}
+              onEraseAllDrawings={eraseAllDrawings}
+              onEraseAllIndicators={eraseAllIndicators}
               drawingSync={drawingSync}
               onToggleSync={toggleDrawingSync}
               drawingsLocked={drawingsLocked}
@@ -3619,7 +3701,7 @@ export function TrainingPane(): React.JSX.Element {
                         <ReplayChart
                           bars={bars}
                           cursor={cursor}
-                          active={activePane === 'main'}
+                          active={!focusInPopup && activePane === 'main'}
                           // 主图实例递出去，跟随中的副窗要靠它同步时间范围
                           onChartReady={onMainChartReady}
                           // V4：仅当主图周期 > 回放步长时才显示"进行中"；否则只画已收盘。
@@ -3684,7 +3766,7 @@ export function TrainingPane(): React.JSX.Element {
                           onMouseDownCapture={() => setActivePane(sub.id)}
                           onWheelCapture={() => setActivePane(sub.id)}
                         >
-                          {focusedPane === sub.id && (
+                          {!focusInPopup && focusedPane === sub.id && (
                             <div className="pointer-events-none absolute inset-0 z-20 border border-[var(--c-accent)]" />
                           )}
                           {
@@ -3699,7 +3781,7 @@ export function TrainingPane(): React.JSX.Element {
                               symbol={activeSession.dataset_symbol ?? ''}
                               mainChart={mainChart}
                               mainSeries={mainSeries}
-                              active={activePane === sub.id}
+                              active={!focusInPopup && activePane === sub.id}
                               // 副窗自己驱动播放时，主图保持独立，不跟它的时间范围
                               playing={playing && activePane === sub.id}
                               // 跟随主图时间范围（每个窗口单独设）

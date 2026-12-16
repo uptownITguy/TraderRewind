@@ -263,20 +263,30 @@ export function registerPopupHandlers(
 
   // ----- 指标操作中继（三段式，复用下单意图拓扑） -----
   // 主窗口把指标增删改发给指定浮窗执行；主进程按 paneId 单投，不广播，
-  // 各窗指标互不影响。浮窗执行后回执 ok（上限满时为 false）。
+  // 各窗指标互不影响。失败时带 reason，让主窗显示准确文案而非一律「副图上限」。
+  type IndicatorFailReason =
+    | 'not-main'
+    | 'bad-request'
+    | 'no-pane'
+    | 'undelivered'
+    | 'timeout'
+    | 'limit'
+    | 'invalid-command'
+  type IndicatorResult = { ok: boolean; reason?: IndicatorFailReason }
+  const fail = (reason: IndicatorFailReason): IndicatorResult => ({ ok: false, reason })
   let indicatorSeq = 0
-  const pendingIndicator = new Map<number, (result: { ok: boolean }) => void>()
+  const pendingIndicator = new Map<number, (result: IndicatorResult) => void>()
 
   ipcMain.handle(
     IPC.INDICATOR_COMMAND,
-    (e, payload: { paneId: string; kind: 'overlay' | 'sub'; cmd: unknown }) => {
+    (e, payload: { paneId: string; kind: 'overlay' | 'sub'; cmd: unknown }): IndicatorResult | Promise<IndicatorResult> => {
       // 只接受主窗口发起；浮窗内的指标操作走本地 + pushPaneState，不绕这里
-      if (!isMainSender(e.sender)) return { ok: false }
-      if (!payload || typeof payload.paneId !== 'string' || !payload.paneId) return { ok: false }
-      if (!manager.has(payload.paneId)) return { ok: false }
+      if (!isMainSender(e.sender)) return fail('not-main')
+      if (!payload || typeof payload.paneId !== 'string' || !payload.paneId) return fail('bad-request')
+      if (!manager.has(payload.paneId)) return fail('no-pane')
 
       const id = ++indicatorSeq
-      return new Promise<{ ok: boolean }>((resolve) => {
+      return new Promise<IndicatorResult>((resolve) => {
         pendingIndicator.set(id, resolve)
         const delivered = manager.sendToPane(
           payload.paneId,
@@ -286,26 +296,31 @@ export function registerPopupHandlers(
         )
         if (!delivered) {
           pendingIndicator.delete(id)
-          resolve({ ok: false })
+          resolve(fail('undelivered'))
           return
         }
         // 兜底：浮窗卡住也不让主窗永远悬着
         setTimeout(() => {
           if (!pendingIndicator.has(id)) return
           pendingIndicator.delete(id)
-          resolve({ ok: false })
+          resolve(fail('timeout'))
         }, 10000)
       })
     }
   )
 
-  ipcMain.on(IPC.INDICATOR_COMMAND_RESULT, (e, id: number, result: { ok?: boolean }) => {
-    if (isMainSender(e.sender)) return
-    const p = pendingIndicator.get(id)
-    if (!p) return
-    pendingIndicator.delete(id)
-    p({ ok: !!result?.ok })
-  })
+  ipcMain.on(
+    IPC.INDICATOR_COMMAND_RESULT,
+    (e, id: number, result: { ok?: boolean; reason?: IndicatorFailReason }) => {
+      if (isMainSender(e.sender)) return
+      const p = pendingIndicator.get(id)
+      if (!p) return
+      pendingIndicator.delete(id)
+      // 浮窗回执 ok:false 目前只有「副图上限」一种来源（applyIndicatorOp 的 add 超上限），
+      // 故归类为 limit；若浮窗将来带回 reason 则透传。
+      p(result.ok ? { ok: true } : result.reason ? fail(result.reason) : fail('limit'))
+    }
+  )
 
   // ----- 画线同步开关中继（三段式，复用下单意图拓扑） -----
   // 浮窗点链环 → 主进程 → 主窗执行 toggleDrawingSync → 回执。

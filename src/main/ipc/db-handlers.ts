@@ -358,9 +358,9 @@ export function registerDbHandlers(): void {
         `INSERT OR REPLACE INTO closed_trades
          (session_id, id, position_id, type, action, open_time, close_time, open_price, close_price,
           lot_size, profit, commission, notes, tags_json, symbol, swap_total, strategy_name, entry_reason,
-          sl_at_close, tp_at_close, r_multiple, mae, mfe, initial_risk_amount, ticket_number, close_reason,
+          sl_at_close, tp_at_close, initial_sl, r_multiple, mae, mfe, initial_risk_amount, ticket_number, close_reason,
           tz, open_local, close_local)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         trade.sessionId, trade.id, trade.positionId, trade.type, trade.action,
@@ -368,7 +368,7 @@ export function registerDbHandlers(): void {
         trade.lotSize, trade.profit, trade.commission, trade.notes ?? null,
         trade.tagsJson ?? null, trade.symbol ?? null, trade.swapTotal ?? 0,
         trade.strategyName ?? null, trade.entryReason ?? null,
-        trade.slAtClose ?? null, trade.tpAtClose ?? null, trade.rMultiple ?? null,
+        trade.slAtClose ?? null, trade.tpAtClose ?? null, trade.initialSl ?? null, trade.rMultiple ?? null,
         trade.mae ?? null, trade.mfe ?? null, trade.initialRiskAmount ?? null,
         trade.ticketNumber ?? null, trade.closeReason ?? null,
         tz, openLocal, closeLocal

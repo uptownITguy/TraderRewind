@@ -247,6 +247,8 @@ const TRAINING_MIGRATIONS: string[] = [
     entry_reason TEXT,
     sl_at_close REAL,
     tp_at_close REAL,
+    /** 进场时首次设定的止损价（计划盈亏比的分母；移动止损不改它）。旧库 NULL，回退 sl_at_close */
+    initial_sl REAL,
     r_multiple REAL,
     symbol TEXT,
     swap_total REAL NOT NULL DEFAULT 0,
@@ -631,6 +633,8 @@ export function runTrainingMigrations(db: Database.Database): void {
   ensureColumn(db, 'closed_trades', 'tz', 'TEXT')
   ensureColumn(db, 'closed_trades', 'open_local', 'TEXT')
   ensureColumn(db, 'closed_trades', 'close_local', 'TEXT')
+  // 进场首次止损价（计划盈亏比分母）：旧库补列后为 NULL，读取时回退 sl_at_close
+  ensureColumn(db, 'closed_trades', 'initial_sl', 'REAL')
   // 建会话时使用的时区：从日志跳回该会话的 K 线时按它展示
   ensureColumn(db, 'sessions', 'tz', 'TEXT')
   // 交易时段（'HH:mm-HH:mm'，空 = 全天不限）：时段外禁止开仓

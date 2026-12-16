@@ -398,7 +398,7 @@ body {
 .tag-chip-auto > .tag-chip-label { white-space: nowrap; }
 /* 精致 ··· 按钮：胶囊圆角 + 中性底 + hover 提亮，比裸三点克制 */
 /* bug15 V2：··· 按钮与标签 chip 统一 —— 方形 24×18、圆角 3px、同高同边框风格（旧为胶囊 26×18 圆角 9px） */
-.tag-chip-more { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 24px; min-width: 24px; height: 18px; padding: 0; border-radius: 3px; border: 0.5px solid var(--border); background: var(--surface-3); color: var(--text-secondary); transition: border-color .12s, color .12s, background .12s; }
+.tag-chip-more { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: auto; min-width: 24px; height: 18px; padding: 0 4px; border-radius: 3px; border: 0.5px solid var(--border); background: var(--surface-3); color: var(--text-secondary); font-size: 10px; line-height: 1; transition: border-color .12s, color .12s, background .12s; }
 .tag-chip-more:hover { border-color: var(--c-accent); color: var(--c-accent); background: var(--c-accent-tint); }
 /* 表格标签列：自适应宽（去掉固定 200px）。
    多标签：width:100% 撑满单元格 → clientWidth 稳定，折叠后不触发重新测量（防振荡）。

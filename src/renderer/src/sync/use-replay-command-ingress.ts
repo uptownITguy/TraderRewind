@@ -19,6 +19,11 @@ export interface ReplayCommandIngressOptions {
   nextWindow: () => OrderResult
   lotStep: (dir: 1 | -1, big: boolean) => OrderResult
   clearFocus: () => void
+  /** 浮窗工具栏请求：全局删除所有绘图 / 所有指标 */
+  eraseAllDrawings: () => void
+  eraseAllIndicators: () => void
+  /** 浮窗倍速按钮：设置主窗全局倍速 */
+  setSpeed: (speed: number) => void
 }
 
 export function useReplayCommandIngress(opts: ReplayCommandIngressOptions): void {
@@ -48,6 +53,15 @@ export function useReplayCommandIngress(opts: ReplayCommandIngressOptions): void
             break
           case 'clearFocus':
             o.clearFocus()
+            break
+          case 'eraseAllDrawings':
+            o.eraseAllDrawings()
+            break
+          case 'eraseAllIndicators':
+            o.eraseAllIndicators()
+            break
+          case 'setSpeed':
+            o.setSpeed(raw.speed)
             break
           default:
             result = { ok: false, error: `未知回放指令: ${(raw as { type?: string })?.type}` }

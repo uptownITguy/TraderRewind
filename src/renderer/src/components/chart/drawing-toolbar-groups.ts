@@ -37,7 +37,9 @@ export type GroupAction =
   | 'lock'
   | 'magnet-strong'
   | 'magnet-weak'
-  | 'erase-one'
+  | 'erase-drawings'
+  | 'erase-indicators'
+  | 'erase-both'
   | 'eraser'
 
 export interface GroupItem {
@@ -52,6 +54,11 @@ export interface GroupItem {
   action?: GroupAction
   /** 库无对应工具：灰色 + 「缺」，不可选 */
   missing?: boolean
+  /** 动态数量标签：主窗渲染时用跨窗实际条数替换「N/M」；浮窗无计数时用通用文案 */
+  dynamic?: 'drawings' | 'indicators' | 'both'
+  /** 浮窗（无计数）时显示的通用文案，不带数字 */
+  genericZh?: string
+  genericEn?: string
 }
 
 export interface ToolGroup {
@@ -302,10 +309,37 @@ export const GROUPS: ToolGroup[] = [
     en: 'Delete',
     icon: 'trash',
     items: [
-      A('clear', '清空本图表绘图', 'Clear Chart Drawings', 'trash', 'clear'),
-      M('erase-one', '删除 1 个绘图', 'Delete 1 Drawing', 'trash'),
-      M('erase-two', '删除 2 个指标', 'Delete 2 Indicators', 'trash'),
-      M('erase-mix', '删除 1 个绘图和 2 个指标', 'Delete 1 & 2', 'trash')
+      A('clear', '清空绘图', 'Clear Drawings', 'trash', 'clear'),
+      {
+        key: 'erase-drawings',
+        zh: '删除 {n} 个绘图',
+        en: 'Delete {n} Drawings',
+        icon: 'trash',
+        action: 'erase-drawings',
+        dynamic: 'drawings',
+        genericZh: '删除所有绘图',
+        genericEn: 'Delete All Drawings'
+      },
+      {
+        key: 'erase-indicators',
+        zh: '删除 {n} 个指标',
+        en: 'Delete {n} Indicators',
+        icon: 'trash',
+        action: 'erase-indicators',
+        dynamic: 'indicators',
+        genericZh: '删除所有指标',
+        genericEn: 'Delete All Indicators'
+      },
+      {
+        key: 'erase-both',
+        zh: '删除 {n} 个绘图和 {m} 个指标',
+        en: 'Delete {n} Drawings & {m} Indicators',
+        icon: 'trash',
+        action: 'erase-both',
+        dynamic: 'both',
+        genericZh: '删除所有绘图和指标',
+        genericEn: 'Delete All Drawings & Indicators'
+      }
     ]
   }
 ]
