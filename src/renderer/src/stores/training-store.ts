@@ -629,11 +629,11 @@ function computeInitialCursor(len: number): number {
  * 不让用户从一片空白开始 —— 打开会话第一眼就得能看见趋势、前高前低、均线走向，
  * 否则完全没法判断这笔单子该不该做。
  *
- * 从 v0.8.1 起这段时长由设置 → 图表「训练前历史」决定（默认两个月），这里只兜一个
- * 下限：至少两周，且至少 `WARMUP_MIN_BARS` 根。大周期上两周可能只剩几十根
- * （H4 84 根、D1 14 根），所以按显示周期再算一个下限，取两者里更长的那段。
+ * 这段时长由设置 → 图表「训练前历史」（天）决定（默认 5 天），这里只兜一个
+ * 下限：至少 `WARMUP_DAYS` 天，且至少 `WARMUP_MIN_BARS` 根。大周期上 5 天可能只剩几十根
+ * （H4 30 根、D1 5 根），所以按显示周期再算一个下限，取两者里更长的那段。
  */
-const WARMUP_DAYS = 14
+const WARMUP_DAYS = 5
 const WARMUP_MIN_BARS = 120
 
 /** 「训练前历史」预热段长度（秒）：打开会话时多读这么一段给用户看盘用。
@@ -642,9 +642,8 @@ export function warmupSeconds(timeframe: string): number {
   const byDays = WARMUP_DAYS * 86400
   const byBars = WARMUP_MIN_BARS * Math.max(0, timeframeSeconds(timeframe))
   const floor = Math.max(byDays, byBars)
-  // 一个月按 30 天算：这里只是「读多长一段数据」，不需要日历精度
-  const months = Math.max(0, Math.floor(useChartThemeStore.getState().theme.historyMonths))
-  return Math.max(floor, months * 30 * 86400)
+  const days = Math.max(0, Math.floor(useChartThemeStore.getState().theme.historyDays))
+  return Math.max(floor, days * 86400)
 }
 
 /**

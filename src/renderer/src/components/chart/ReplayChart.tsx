@@ -28,10 +28,12 @@ import { usePriceAxisZoom, followPriceOnReveal } from '../../hooks/usePriceAxisZ
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
   overlayLines as calcOverlayLines,
+  overlayLinesTail as calcOverlayLinesTail,
   subPaneView as calcSubPaneView,
   indicatorTitle,
   type IndicatorInstance,
   type IndicatorKind,
+  type IndicatorTailPrev,
   type OverlayId,
   type Series,
   type SubPaneId
@@ -1078,19 +1080,61 @@ export function ReplayChart({
    * 否则在 H1 上刚打到 13:20 时，MA/MACD 的最后一点会用到 13:59 的收盘价，
    * 均线跟着往一根还没发生过的方向拐 —— 和 K 线本身被截断的口径就对不上了。
    */
+  /**
+   * 指标计算用的 K 线 = 可见窗口（0..cursor），末根替换为 partialBar。
+   *
+   * 以前是 bars.slice() 复制完整历史、指标对整段（含未揭示的未来）全量重算，
+   * 再只显示前 visibleCount 根 —— 回放越往后越浪费。改为只算到游标处：
+   *  · 数组长度随 cursor 增长 → 可用 overlayLinesTail 做尾部增量（ema/boll）；
+   *  · cursor 不变、只有 partialBar 变（同一根数值更新）→ 回落全量，保证正确。
+   */
+  const calcPrevRef = useRef<{ src: Bar[]; len: number; cursor: number }>({ src: bars, len: 0, cursor: -1 })
+  const calcAppendedRef = useRef(false)
   const calcBars = useMemo(() => {
-    if (!partialBar || bars.length === 0 || cursor < 0 || cursor >= bars.length) return bars
-    const out = bars.slice()
-    out[cursor] = partialBar
+    const visibleCount = Math.min(bars.length, cursor + 1)
+    const prev = calcPrevRef.current
+    // 纯末尾追加：数据源不变、只多一根（cursor 前进 1）
+    const appended =
+      prev.src === bars && visibleCount === prev.len + 1 && cursor === prev.cursor + 1
+    calcAppendedRef.current = appended
+    const out = bars.slice(0, visibleCount)
+    if (partialBar && visibleCount > 0 && cursor === visibleCount - 1) {
+      out[visibleCount - 1] = partialBar
+    }
+    calcPrevRef.current = { src: bars, len: visibleCount, cursor }
     return out
   }, [bars, cursor, partialBar])
+
+  /** ema/boll 尾部增量缓存（uid → 上一份 values + 参数签名） */
+  const overlayTailRef = useRef<Map<string, IndicatorTailPrev & { paramsSig: string }>>(new Map())
 
   const overlayData = useMemo(() => {
     const out: { key: string; uid: string; slot: string; color: string; values: Series }[] = []
     for (const inst of overlays) {
       // 点了小眼睛就不画线（也不建 series），参数还留着
       if (inst.hidden) continue
-      for (const line of calcOverlayLines(inst.id as OverlayId, calcBars, inst.params, inst.colors)) {
+      const paramsSig = `${inst.id}|${JSON.stringify(inst.params ?? null)}`
+      const cache = overlayTailRef.current.get(inst.uid)
+      // 只有 ema/boll 支持安全尾部增量；其余指标走全量
+      const isTail = inst.id === 'ema' || inst.id === 'boll'
+      const lines =
+        (isTail
+          ? calcOverlayLinesTail(
+              inst.id as 'ema' | 'boll',
+              calcBars,
+              inst.params,
+              inst.colors,
+              calcAppendedRef.current && cache && cache.paramsSig === paramsSig ? cache : null
+            )
+          : null) ?? calcOverlayLines(inst.id as OverlayId, calcBars, inst.params, inst.colors)
+      if (isTail) {
+        overlayTailRef.current.set(inst.uid, {
+          barsLen: calcBars.length,
+          paramsSig,
+          valuesByKey: Object.fromEntries(lines.map((l) => [l.key, l.values]))
+        })
+      }
+      for (const line of lines) {
         // series key 带上实例 uid：同一个指标添加两次也不会互相覆盖
         out.push({
           key: `${inst.uid}:${line.key}`,
@@ -2300,6 +2344,9 @@ export function ReplayChart({
   }, [indicatorStructure, overlayData, subPaneData])
 
   // ---------- 指标 series：只灌数据 ----------
+  // 增量灌数状态：纯末尾追加时只 update 尾部，不再对每条线整表 setData。
+  const indPrevLenRef = useRef(0)
+  const indStructureRef = useRef('')
   useEffect(() => {
     const visibleCount = Math.min(bars.length, cursor + 1)
     const timeAt = (i: number): UTCTimestamp => bars[i].time as UTCTimestamp
@@ -2313,9 +2360,26 @@ export function ReplayChart({
       return out
     }
 
+    // 纯追加判定：calcBars 确认末尾加一根 + 结构签名不变 + 上次长度有效。
+    // 追加时更新 [prevLen-1, visibleCount)：上一根 partialBar 变成完整值 + 新增一根。
+    const appended =
+      calcAppendedRef.current &&
+      indPrevLenRef.current > 1 &&
+      visibleCount > indPrevLenRef.current &&
+      indStructureRef.current === indicatorStructure
+    const tailFrom = appended ? indPrevLenRef.current - 1 : -1
+
     for (const line of overlayData) {
       const s = indicatorRefs.current.get(line.key) as ISeriesApi<'Line'> | undefined
-      if (s) s.setData(toLineData(line.values))
+      if (!s) continue
+      if (appended) {
+        for (let i = tailFrom; i < visibleCount; i++) {
+          const v = line.values[i]
+          s.update(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
+        }
+      } else {
+        s.setData(toLineData(line.values))
+      }
     }
 
     for (const entry of subPaneData) {
@@ -2323,20 +2387,44 @@ export function ReplayChart({
         const api = indicatorRefs.current.get(`${entry.uid}:${ser.key}`)
         if (!api) continue
         if (ser.type === 'hist') {
-          const data: HistogramData[] = []
-          for (let i = 0; i < visibleCount; i++) {
-            const v = ser.values[i]
-            if (v == null) continue
-            const color = ser.colors?.[i]
-            data.push(color ? { time: timeAt(i), value: v, color } : { time: timeAt(i), value: v })
+          if (appended) {
+            for (let i = tailFrom; i < visibleCount; i++) {
+              const v = ser.values[i]
+              const color = ser.colors?.[i]
+              const pt =
+                v == null
+                  ? { time: timeAt(i) }
+                  : color
+                    ? { time: timeAt(i), value: v, color }
+                    : { time: timeAt(i), value: v }
+              ;(api as ISeriesApi<'Histogram'>).update(pt)
+            }
+          } else {
+            const data: HistogramData[] = []
+            for (let i = 0; i < visibleCount; i++) {
+              const v = ser.values[i]
+              if (v == null) continue
+              const color = ser.colors?.[i]
+              data.push(color ? { time: timeAt(i), value: v, color } : { time: timeAt(i), value: v })
+            }
+            ;(api as ISeriesApi<'Histogram'>).setData(data)
           }
-          ;(api as ISeriesApi<'Histogram'>).setData(data)
         } else {
-          ;(api as ISeriesApi<'Line'>).setData(toLineData(ser.values))
+          const ls = api as ISeriesApi<'Line'>
+          if (appended) {
+            for (let i = tailFrom; i < visibleCount; i++) {
+              const v = ser.values[i]
+              ls.update(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
+            }
+          } else {
+            ls.setData(toLineData(ser.values))
+          }
         }
       }
     }
 
+    indPrevLenRef.current = visibleCount
+    indStructureRef.current = indicatorStructure
     redrawRef.current()
   }, [indicatorStructure, overlayData, subPaneData, bars, cursor])
 
