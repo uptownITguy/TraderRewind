@@ -31,6 +31,12 @@ const PAGE_STEP = 1000
 
 export interface DataWindowMeta {
   pageId: string
+  /**
+   * 数据集/会话身份：datasetId:timeframe。
+   * 窗口翻页时不变，换数据集/会话/周期时变——SecondaryChart 据此区分
+   * 「翻页补数据」（保持视野）与「真正换数据」（归位到最新），避免拖看历史被跳到最新。
+   */
+  identity: string
   from: number
   to: number
   /** 左侧是否还有更早数据；false = 已到数据集起点 */
@@ -109,7 +115,7 @@ export function usePopupDataWindow(input: Input): Result {
             atStartRef.current = false
           }
           setWindowRawBars(bars)
-          setMeta({ pageId, from, to, hasOlder, windowBars: popupWindowBars })
+          setMeta({ pageId, identity: `${datasetId}:${timeframe}`, from, to, hasOlder, windowBars: popupWindowBars })
         })
         .catch(() => {
           if (seq !== reqSeqRef.current) return

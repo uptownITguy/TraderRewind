@@ -259,6 +259,8 @@ interface Props {
    * 结构兼容 popup/use-popup-data-window 的 DataWindowMeta，这里内联窄化避免跨层 import。
    */
   windowMeta?: {
+    /** 数据集/会话身份：翻页不变、换数据变；用于区分"翻页保持视野"与"换数据归位" */
+    identity?: string
     from: number
     to: number
     hasOlder: boolean
@@ -436,6 +438,8 @@ export function SecondaryChart({
   // A 方案：窗口边界检测用 ref 读最新 props，避免 tick effect 因 props 变化反复重建
   const windowMetaRef = useRef(windowMeta)
   windowMetaRef.current = windowMeta
+  /** 上次的数据集/会话身份：窗口化翻页时 rawBars 引用变但 identity 不变，不归位 */
+  const prevIdentityRef = useRef<string | null>(null)
   const onWindowNearLeftRef = useRef(onWindowNearLeft)
   onWindowNearLeftRef.current = onWindowNearLeft
   const onWindowLiveEdgeRef = useRef(onWindowLiveEdge)
@@ -2477,8 +2481,19 @@ export function SecondaryChart({
     // bug16③：切周期（timeframe 变化）也算换数据——rawBars 是同一份 M1 源，引用不变，
     // 旧判定会漏掉切周期，导致旧逻辑范围套在新周期数据上（K 线挤最左、右侧大片空白）
     const tfChanged = prevTfRef.current !== timeframe
-    const datasetChanged =
-      (prevRawBarsRef.current !== null && prevRawBarsRef.current !== rawBars) || tfChanged
+    /**
+     * A 方案窗口化：浮窗翻页会换 rawBars 引用，但不是换数据集——若按旧逻辑判 datasetChanged
+     * 会"落回最新一根"，用户拖看历史时被跳到最新（实测回归）。
+     * 窗口化模式改用 identity（datasetId:timeframe）变化判定真正换会话/数据集；
+     * 分屏（无 windowMeta）沿用 rawBars 引用判定，行为不变。
+     */
+    const wm = windowMetaRef.current
+    const identityChanged =
+      !!wm && prevIdentityRef.current !== null && prevIdentityRef.current !== wm.identity
+    const rawChanged =
+      prevRawBarsRef.current !== null && prevRawBarsRef.current !== rawBars
+    const datasetChanged = (wm ? identityChanged : rawChanged) || tfChanged
+    prevIdentityRef.current = wm?.identity ?? null
     prevRawBarsRef.current = rawBars
     prevTfRef.current = timeframe
     firstTimeRef.current = head
