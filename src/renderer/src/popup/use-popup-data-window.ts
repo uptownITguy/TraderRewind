@@ -63,6 +63,8 @@ interface Result {
   meta: DataWindowMeta | null
   /** 视野接近左界时由 SecondaryChart 调用：向左补一页更早数据 */
   loadOlder: () => void
+  /** 定位到指定时间：把窗口平移到目标附近（点击平仓记录定位用） */
+  jumpToTime: (time: number) => void
 }
 
 /**
@@ -86,6 +88,12 @@ export function usePopupDataWindow(input: Input): Result {
   onDataStartRef.current = onDataStart
   const atLiveEdgeRef = useRef(atLiveEdge)
   atLiveEdgeRef.current = atLiveEdge
+  /** 定位锁：jumpToTime 后锁住跟随，直到用户滚回右端(atLiveEdge=true)才解锁，防被拉回 */
+  const followLockedRef = useRef(false)
+  // 用户滚回右端 → 解锁跟随（定位的目标已看完）
+  useEffect(() => {
+    if (atLiveEdge) followLockedRef.current = false
+  }, [atLiveEdge])
 
   const tfSec = timeframeSeconds(timeframe)
   const stepSec = tfSec > 0 ? tfSec : 60
@@ -126,6 +134,24 @@ export function usePopupDataWindow(input: Input): Result {
     [datasetId, timeframe, firstTime, stepSec]
   )
 
+  /**
+   * 定位到指定时间：把窗口平移到以 t 为中心（替换式取数，窗口长度恒定）。
+   * 用于"点击平仓记录定位"——目标交易不在当前窗口时，先补数据到目标附近。
+   * 跟随锁复用 atLiveEdge：定位成功后的视野不在右端 → 上报 false → 自动暂停跟随，
+   * 不会被 revealTime 右滑拉回；用户滚回右端才恢复跟随。
+   */
+  const jumpToTime = useCallback(
+    (t: number) => {
+      if (!datasetId || t <= 0) return
+      followLockedRef.current = true
+      const half = Math.floor((popupWindowBars + WARMUP_BARS) / 2) * stepSec
+      const to = Math.min(barsLast > 0 ? barsLast : t + half, t + half)
+      const from = Math.max(0, t - half)
+      fetchWindow(from, to)
+    },
+    [datasetId, barsLast, popupWindowBars, stepSec, fetchWindow]
+  )
+
   /** 向左补一页更早数据（回看用）；右界不动，左界前移一页 */
   const loadOlder = useCallback(() => {
     const cur = rangeRef.current
@@ -155,7 +181,7 @@ export function usePopupDataWindow(input: Input): Result {
       // R5：用户回看中（视野离开右端）暂停跟随，避免脚下数据被滑窗裁掉
       const cur = rangeRef.current
       const threshold = cur.to - (popupLookaheadBars / 2) * stepSec
-      if (atLiveEdgeRef.current && threshold > 0 && revealTime >= threshold) {
+      if (!followLockedRef.current && atLiveEdgeRef.current && threshold > 0 && revealTime >= threshold) {
         const to = Math.min(barsLast, revealTime + popupLookaheadBars * stepSec)
         const from = Math.max(0, cur.from + (to - cur.to))
         fetchWindow(from, to)
@@ -171,5 +197,5 @@ export function usePopupDataWindow(input: Input): Result {
     fetchWindow(from, to)
   }, [datasetId, timeframe, revealTime, barsLast, windowSpanSec, stepSec, popupWindowBars, popupLookaheadBars, fetchWindow])
 
-  return { windowRawBars, meta, loadOlder }
+  return { windowRawBars, meta, loadOlder, jumpToTime }
 }

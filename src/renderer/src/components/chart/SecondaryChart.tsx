@@ -270,6 +270,11 @@ interface Props {
   onWindowNearLeft?: (() => void) | null
   /** 视野是否贴最新端（R5：false=用户回看中，宿主暂停窗口跟随右滑） */
   onWindowLiveEdge?: ((atLive: boolean) => void) | null
+  /**
+   * 定位目标不在当前数据窗口时回调（宿主 jumpToTime 补数据）。
+   * 仅浮窗窗口化模式传；分屏不传（全量数据无需补）。
+   */
+  onFocusOutOfWindow?: ((time: number) => void) | null
 }
 
 type Range = { from: number; to: number }
@@ -427,7 +432,8 @@ export function SecondaryChart({
   headerInsetLeft = 0,
   windowMeta = null,
   onWindowNearLeft = null,
-  onWindowLiveEdge = null
+  onWindowLiveEdge = null,
+  onFocusOutOfWindow = null
 }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const theme = useChartThemeStore((s) => s.theme ?? DEFAULT_CHART_THEME)
@@ -2207,12 +2213,26 @@ export function SecondaryChart({
    * 主图同一轮也会改自己的时间范围；跟随中的副窗先静默一会儿，
    * 别让主图推过来的范围把本窗刚摆好的「150 根」覆盖掉（见 FOCUS_SYNC_MUTE_MS）。
    */
+  /** 已为哪个 focusSeq 完成定位（防 bars 更新导致重复定位） */
+  const focusDoneRef = useRef(-1)
   useEffect(() => {
     const chart = chartRef.current
     const series = seriesRef.current
     const trade = focusedRef.current
     const list = barsRef.current
     if (!chart || !series || !trade || list.length < 2) return
+    if (focusDoneRef.current === focusSeq) return // 本次定位已完成
+
+    // A 方案窗口化：目标交易不在当前数据窗口时，indexAtTime 会钳位到窗口边缘，
+    // 直接定位会落到错误位置。先请宿主把窗口平移到目标时间（替换式取数，窗口恒定）。
+    if (onFocusOutOfWindow && windowMetaRef.current) {
+      const t = trade.entryTime
+      if (t < list[0].time || t > list[list.length - 1].time) {
+        onFocusOutOfWindow(t)
+        return // 不标记 done，等补数据后 bars 更新重跑本 effect
+      }
+    }
+
     const range = focusLogicalRange({
       total: list.length,
       // 本窗的 bars 已经只到回放进度，最后一根就是上限
@@ -2221,10 +2241,11 @@ export function SecondaryChart({
       idxOut: indexAtTime(list, trade.exitTime)
     })
     if (!range) return
+    focusDoneRef.current = focusSeq
     focusAtRef.current = performance.now()
     // V28/D3：归位只挪时间轴，不碰价格轴缩放模式（Auto/Manual 由 A 按钮与用户操作决定）
     chart.timeScale().setVisibleLogicalRange(range)
-  }, [focusedTrade?.id, focusSeq])
+  }, [focusedTrade?.id, focusSeq, bars, onFocusOutOfWindow])
 
   /**
    * 手动「归位」：只有收到 recenterSeq 的那个窗口把视野拉回最新一根。

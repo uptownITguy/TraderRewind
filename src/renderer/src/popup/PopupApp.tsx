@@ -84,7 +84,7 @@ export function PopupApp(): React.JSX.Element {
   const showToastRef = useRef<(msg: string) => void>(() => undefined)
   /** R5：视野是否贴最新端；false=用户回看中，hook 暂停窗口跟随右滑 */
   const [atLiveEdge, setAtLiveEdge] = useState(true)
-  const { windowRawBars: rawBars, meta: dataWindowMeta, loadOlder } = usePopupDataWindow({
+  const { windowRawBars: rawBars, meta: dataWindowMeta, loadOlder, jumpToTime } = usePopupDataWindow({
     datasetId: snapshot?.datasetId ?? null,
     timeframe: tf,
     revealTime: snapshot?.revealTime ?? 0,
@@ -876,6 +876,7 @@ export function PopupApp(): React.JSX.Element {
         windowMeta={dataWindowMeta}
         onWindowNearLeft={dataWindowMeta ? loadOlder : undefined}
         onWindowLiveEdge={setAtLiveEdge}
+        onFocusOutOfWindow={dataWindowMeta ? jumpToTime : undefined}
         revealTime={snapshot.revealTime}
         timeframe={tf}
         stepTf={snapshot.stepTf}
