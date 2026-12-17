@@ -10,6 +10,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { GripHorizontal, Play, Pause, SkipBack, SkipForward } from 'lucide-react'
 import { SecondaryChart } from '../components/chart/SecondaryChart'
+import { usePopupDataWindow } from './use-popup-data-window'
 import { FavoriteToolsBar } from '../components/chart/favorite-tools'
 import type { PendingOrderView } from '../components/chart/ReplayChart'
 import type { Position, ClosedTrade } from '../stores/training-store'
@@ -22,7 +23,6 @@ import {
 } from '@shared/utils/indicators'
 import {
   BASE_TIMEFRAMES,
-  bufferToBars,
   timeframeSeconds,
   type Bar
 } from '@shared/utils/timeframe'
@@ -78,8 +78,19 @@ function readPaneState(raw: unknown): {
 export function PopupApp(): React.JSX.Element {
   const { t } = useT()
   const [snapshot, setSnapshot] = useState<ReplaySnapshot | null>(null)
-  const [rawBars, setRawBars] = useState<Bar[]>([])
   const [tf, setTf] = useState<string>(params.get('tf') || 'M5')
+  // A 方案：K 线数据窗口化——浮窗只加载末端恒定窗口，回看靠 loadOlder 翻页补数据
+  // showToastRef 转发提示函数（showToast 定义在组件中部，hook 需提前调用）
+  const showToastRef = useRef<(msg: string) => void>(() => undefined)
+  /** R5：视野是否贴最新端；false=用户回看中，hook 暂停窗口跟随右滑 */
+  const [atLiveEdge, setAtLiveEdge] = useState(true)
+  const { windowRawBars: rawBars, meta: dataWindowMeta, loadOlder } = usePopupDataWindow({
+    datasetId: snapshot?.datasetId ?? null,
+    timeframe: tf,
+    revealTime: snapshot?.revealTime ?? 0,
+    atLiveEdge,
+    onDataStart: () => showToastRef.current('已到数据起点')
+  })
   // 跟随状态与分屏一致：默认跟随（分屏格子默认就是 true），弹出后从格子状态继承。
   // 浮窗没有主图实例可跟，这个开关在浮窗里落地为「跟随最新 K 线」。
   const [follow, setFollow] = useState<boolean>(true)
@@ -459,32 +470,8 @@ export function PopupApp(): React.JSX.Element {
       })
   }, [])
 
-  // K 线：按主窗实际加载的区间一次性取全量（回放只揭示、不新增数据）
-  // 用主窗快照的 barsFirst/barsLast，保证浮窗与主窗是同一批数据——
-  // 不用 fetchStart/sessionEnd 自行推断，否则会话区间被夹断时浮窗数据末端
-  // 会早于回放游标，revealTime 越界后 bars 恒定、画面卡死。
-  const dataKey = snapshot?.datasetId && snapshot.barsLast > 0
-    ? `${snapshot.datasetId}:${snapshot.barsFirst}:${snapshot.barsLast}`
-    : null
-  useEffect(() => {
-    if (!dataKey || !snapshot?.datasetId) return
-    let cancelled = false
-    ;(async () => {
-      const range: any = await window.api.getCandlesRange(
-        snapshot.datasetId!,
-        snapshot.barsFirst,
-        snapshot.barsLast
-      )
-      if (cancelled) return
-      setRawBars(range?.buffer ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0) : [])
-    })().catch(() => {
-      if (!cancelled) setRawBars([])
-    })
-    return () => {
-      cancelled = true
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dataKey])
+  // K 线取数已迁到 usePopupDataWindow（见组件顶部）：只加载数据末端恒定窗口，
+  // 回看接近左界时 loadOlder 翻页补数据，避免全量灌入导致 LWC 缩放重绘卡顿。
 
   /**
    * 浮窗点链环：请求主窗切换同步（开关真源仍在主窗）。
@@ -507,6 +494,8 @@ export function PopupApp(): React.JSX.Element {
     setToast(msg)
     setTimeout(() => setToast(null), 2500)
   }, [])
+  // 供窗口化 hook 在数据到头时弹提示（hook 在组件顶部调用，晚定义的 showToast 用 ref 转发）
+  showToastRef.current = showToast
 
   const submit = useCallback(
     async (intent: OrderIntent): Promise<boolean> => {
@@ -883,6 +872,9 @@ export function PopupApp(): React.JSX.Element {
       <SecondaryChart
         paneId={PANE_ID}
         rawBars={rawBars}
+        windowMeta={dataWindowMeta}
+        onWindowNearLeft={dataWindowMeta?.hasOlder ? loadOlder : undefined}
+        onWindowLiveEdge={setAtLiveEdge}
         revealTime={snapshot.revealTime}
         timeframe={tf}
         stepTf={snapshot.stepTf}

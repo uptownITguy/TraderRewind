@@ -254,6 +254,20 @@ interface Props {
    * embedded 不传，主窗内副图 22px 抬头与拖出手势保持原样。
    */
   headerInsetLeft?: number
+  /**
+   * A 方案（浮窗数据窗口化）：窗口元信息。仅浮窗传入；主窗内副图不传 → 行为字节级不变。
+   * 结构兼容 popup/use-popup-data-window 的 DataWindowMeta，这里内联窄化避免跨层 import。
+   */
+  windowMeta?: {
+    from: number
+    to: number
+    hasOlder: boolean
+    windowBars: number
+  } | null
+  /** 视野接近窗口左界（距左界 < 20%）时回调，宿主据此 loadOlder 补更早数据 */
+  onWindowNearLeft?: (() => void) | null
+  /** 视野是否贴最新端（R5：false=用户回看中，宿主暂停窗口跟随右滑） */
+  onWindowLiveEdge?: ((atLive: boolean) => void) | null
 }
 
 type Range = { from: number; to: number }
@@ -408,7 +422,10 @@ export function SecondaryChart({
   headerExtra = null,
   headerFavoriteBar = null,
   chromeMode = 'embedded',
-  headerInsetLeft = 0
+  headerInsetLeft = 0,
+  windowMeta = null,
+  onWindowNearLeft = null,
+  onWindowLiveEdge = null
 }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const theme = useChartThemeStore((s) => s.theme ?? DEFAULT_CHART_THEME)
@@ -416,6 +433,14 @@ export function SecondaryChart({
 
   const hostRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  // A 方案：窗口边界检测用 ref 读最新 props，避免 tick effect 因 props 变化反复重建
+  const windowMetaRef = useRef(windowMeta)
+  windowMetaRef.current = windowMeta
+  const onWindowNearLeftRef = useRef(onWindowNearLeft)
+  onWindowNearLeftRef.current = onWindowNearLeft
+  const onWindowLiveEdgeRef = useRef(onWindowLiveEdge)
+  onWindowLiveEdgeRef.current = onWindowLiveEdge
+  const lastLiveEdgeRef = useRef(true)
   const chartRef = useRef<IChartApi | null>(null)
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   /** 画线桥：TradingView 式绘图引擎（与主图同一套桥） */
@@ -1531,6 +1556,7 @@ export function SecondaryChart({
   useEffect(() => {
     let raf = 0
     let lastSig = ''
+    let lastNearLeftAt = 0
     const tick = (): void => {
       const chart = chartRef.current
       const series = seriesRef.current
@@ -1556,6 +1582,25 @@ export function SecondaryChart({
         if (sig !== lastSig) {
           lastSig = sig
           redraw()
+        }
+        // A 方案：视野接近已加载窗口左界（<20%）时通知宿主补更早数据。
+        // 用逻辑索引判断（lr.from 相对窗口根数），与周期/时间单位无关。
+        const liveCb = onWindowLiveEdgeRef.current
+        const totalBars = barsRef.current.length
+        const nowLive = !lr || !Number.isFinite(lr.to) || (totalBars > 0 && lr.to >= totalBars - 3)
+        if (liveCb && nowLive !== lastLiveEdgeRef.current) {
+          lastLiveEdgeRef.current = nowLive
+          liveCb(nowLive)
+        }
+        const wm = windowMetaRef.current
+        const cb = onWindowNearLeftRef.current
+        if (wm && cb && wm.hasOlder && lr && Number.isFinite(lr.from)) {
+          const now = performance.now()
+          // 600ms 节流：用户持续贴左界时以 ~1.6 页/秒连续补（能一路回看），又不至于风暴
+          if (now - lastNearLeftAt > 600 && lr.from <= wm.windowBars * 0.2) {
+            lastNearLeftAt = now
+            cb()
+          }
         }
       }
       raf = requestAnimationFrame(tick)
