@@ -2233,12 +2233,14 @@ export function SecondaryChart({
       }
     }
 
+    const idxIn = indexAtTime(list, trade.entryTime)
+    const idxOut = indexAtTime(list, trade.exitTime)
     const range = focusLogicalRange({
       total: list.length,
       // 本窗的 bars 已经只到回放进度，最后一根就是上限
       lastRevealed: list.length - 1,
-      idxIn: indexAtTime(list, trade.entryTime),
-      idxOut: indexAtTime(list, trade.exitTime)
+      idxIn,
+      idxOut
     })
     if (!range) return
     focusDoneRef.current = focusSeq
@@ -2551,6 +2553,13 @@ export function SecondaryChart({
     series.setData(bars.map((b) => toCandle(b)))
 
     if (!prev || freshChart || datasetChanged) {
+      /**
+       * 刚点过订单定位（含窗口外 jumpToTime 换窗）时，定位 effect 已把视野摆到
+       * 目标交易。换窗让 bars 变化会走到这个「新数据落回最新一根」分支，若照常
+       * 落到末尾，就会把刚摆好的视野覆盖掉（实测连线偏 892 根、第二次点才出现）。
+       * 400ms 内只灌数据、不动视野，让定位结果保留。
+       */
+      if (performance.now() < focusAtRef.current + FOCUS_SYNC_MUTE_MS) return
       // 新数据：落回最新一根，保留用户原来的根数（第一次就给默认根数）
       const span = prev ? prev.to - prev.from : DEFAULT_VISIBLE_BARS
       const next = latestLogicalRange(bars.length - 1, span, latestRightPad(timeframe))
