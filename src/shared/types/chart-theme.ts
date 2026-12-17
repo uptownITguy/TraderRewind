@@ -46,7 +46,26 @@ export interface ChartTheme {
    * 0 = 只留指标预热要用的最小下限（见 warmupSeconds）。
    */
   historyDays: number
+  /**
+   * 浮窗一次渲染的 K 线窗口根数（按浮窗显示周期）。
+   * 浮窗采用数据窗口化（只加载/渲染一个恒定窗口），这是核心性能旋钮：
+   * 越大回看越宽但缩放重绘越慢；实测 1000 根已流畅，2000 留余量。
+   * 只影响浮窗，主窗与主窗内分屏不走窗口化。
+   */
+  popupWindowBars: number
+  /**
+   * 浮窗窗口右界超出回放游标的前瞻根数。
+   * 回放推进落在已加载窗口内才不会卡住；越大越不必频繁取数，但窗口总长随之增加。
+   */
+  popupLookaheadBars: number
 }
+
+/** 浮窗渲染窗口的允许范围（根）：上限 4000 是 8GB 内存基线与实测流畅度的折中 */
+export const POPUP_WINDOW_BARS_MIN = 500
+export const POPUP_WINDOW_BARS_MAX = 4000
+/** 浮窗前瞻余量的允许范围（根） */
+export const POPUP_LOOKAHEAD_BARS_MIN = 200
+export const POPUP_LOOKAHEAD_BARS_MAX = 2000
 
 /** 未来空白的允许范围（再多拖起来就飘了） */
 export const FUTURE_BARS_MIN = 0
@@ -74,7 +93,10 @@ export const DEFAULT_CHART_THEME: ChartTheme = {
   axisWeekday: true,
   futureBars: 60,
   // 5 天：够看清趋势位置，又不至于打开会话要等（两个月在 M1 下要渲染数万根，明显卡）
-  historyDays: 5
+  historyDays: 5,
+  // 浮窗数据窗口化：2000 渲染 + 1000 前瞻，实测流畅且留余量
+  popupWindowBars: 2000,
+  popupLookaheadBars: 1000
 }
 
 /** 预设配色 */
@@ -194,6 +216,19 @@ export function normalizeTheme(input: unknown): ChartTheme {
     out.historyDays = Math.min(
       HISTORY_DAYS_MAX,
       Math.max(HISTORY_DAYS_MIN, Math.round(raw.historyDays))
+    )
+  }
+  // 浮窗窗口化：新字段，旧配置读不到时用默认值（2000/1000），并夹在硬上限内
+  if (typeof raw.popupWindowBars === 'number' && Number.isFinite(raw.popupWindowBars)) {
+    out.popupWindowBars = Math.min(
+      POPUP_WINDOW_BARS_MAX,
+      Math.max(POPUP_WINDOW_BARS_MIN, Math.round(raw.popupWindowBars))
+    )
+  }
+  if (typeof raw.popupLookaheadBars === 'number' && Number.isFinite(raw.popupLookaheadBars)) {
+    out.popupLookaheadBars = Math.min(
+      POPUP_LOOKAHEAD_BARS_MAX,
+      Math.max(POPUP_LOOKAHEAD_BARS_MIN, Math.round(raw.popupLookaheadBars))
     )
   }
   if (typeof raw.crosshairWidth === 'number' && (raw.crosshairWidth === 1 || raw.crosshairWidth === 2)) {

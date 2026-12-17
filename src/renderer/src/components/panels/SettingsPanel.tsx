@@ -64,6 +64,10 @@ import {
   FUTURE_BARS_MAX,
   HISTORY_DAYS_MIN,
   HISTORY_DAYS_MAX,
+  POPUP_WINDOW_BARS_MIN,
+  POPUP_WINDOW_BARS_MAX,
+  POPUP_LOOKAHEAD_BARS_MIN,
+  POPUP_LOOKAHEAD_BARS_MAX,
   type CrosshairStyle
 } from '@shared/types/chart-theme'
 
@@ -889,6 +893,69 @@ export function SettingsPanel(): React.JSX.Element {
                 />
                 <span className="text-[10.5px] text-[var(--text-faint)]">
                   {t('settings.chart.historyDaysUnit')}
+                </span>
+              </div>
+            </div>
+            {/* 浮窗数据窗口化：只影响浮窗；主窗与主窗内分屏不走窗口化 */}
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+              <span
+                className="shrink-0 text-[12px] text-[var(--text-secondary)]"
+                title={t('settings.chart.popupWindowBarsHint')}
+              >
+                {t('settings.chart.popupWindowBars')}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  value={chartTheme.popupWindowBars}
+                  min={POPUP_WINDOW_BARS_MIN}
+                  max={POPUP_WINDOW_BARS_MAX}
+                  step={100}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v)) return
+                    patchTheme({
+                      popupWindowBars: Math.min(
+                        POPUP_WINDOW_BARS_MAX,
+                        Math.max(POPUP_WINDOW_BARS_MIN, Math.round(v))
+                      )
+                    })
+                  }}
+                  className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
+                />
+                <span className="text-[10.5px] text-[var(--text-faint)]">
+                  {t('settings.chart.popupBarsUnit')}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+              <span
+                className="shrink-0 text-[12px] text-[var(--text-secondary)]"
+                title={t('settings.chart.popupLookaheadBarsHint')}
+              >
+                {t('settings.chart.popupLookaheadBars')}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  value={chartTheme.popupLookaheadBars}
+                  min={POPUP_LOOKAHEAD_BARS_MIN}
+                  max={POPUP_LOOKAHEAD_BARS_MAX}
+                  step={100}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v)) return
+                    patchTheme({
+                      popupLookaheadBars: Math.min(
+                        POPUP_LOOKAHEAD_BARS_MAX,
+                        Math.max(POPUP_LOOKAHEAD_BARS_MIN, Math.round(v))
+                      )
+                    })
+                  }}
+                  className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
+                />
+                <span className="text-[10.5px] text-[var(--text-faint)]">
+                  {t('settings.chart.popupBarsUnit')}
                 </span>
               </div>
             </div>

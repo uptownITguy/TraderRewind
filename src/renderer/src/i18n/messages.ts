@@ -189,6 +189,15 @@ const baseZh = {
   'settings.chart.historyDaysUnit': '天',
   'settings.chart.historyDaysHint':
     '打开训练会话时，往前多读几天 K 线。回放仍然从你设定的开始时间起跑，前面这段只用来回看趋势与前高前低；0 = 只读指标预热需要的最小下限',
+  'settings.chart.popupWindowBars': '浮窗渲染窗口',
+  'settings.chart.popupBarsUnit': '根',
+  'settings.chart.popupWindowBarsHint':
+    '浮窗一次渲染的 K 线根数（按浮窗周期）。调小更流畅但可回看范围变窄，调大反之；只影响浮窗，主窗与分屏不变。上限 4000 保护性能',
+  'settings.chart.popupLookaheadBars': '浮窗前瞻余量',
+  'settings.chart.popupLookaheadBarsHint':
+    '浮窗窗口右界超出回放游标多少根。回放推进落在已加载窗口内才不卡；调大减少取数次数，但窗口总长增加。只影响浮窗',
+
+  'popup.dataStartReached': '已到数据起点',
 
   'settings.about.title': '关于',
   'settings.about.version': '版本',
@@ -620,6 +629,15 @@ const baseEn: Record<keyof typeof baseZh, string> = {
   'settings.chart.historyDaysUnit': 'days',
   'settings.chart.historyDaysHint':
     'How many extra days of candles to load before the session start. Playback still begins at the start time you set; the earlier stretch is only there to read trend and prior highs/lows; 0 = just the minimum indicator warm-up',
+  'settings.chart.popupWindowBars': 'Popup render window',
+  'settings.chart.popupBarsUnit': 'bars',
+  'settings.chart.popupWindowBarsHint':
+    'How many candles the popup renders at once (in the popup\'s timeframe). Smaller = smoother but less history visible; larger = the opposite. Affects only the popup, not the main window or grid panes. Capped at 4000 to protect performance',
+  'settings.chart.popupLookaheadBars': 'Popup lookahead',
+  'settings.chart.popupLookaheadBarsHint':
+    'How many bars the popup window extends beyond the playback cursor. Playback stays smooth only while it runs inside the loaded window; larger = fewer fetches but a bigger window. Affects only the popup',
+
+  'popup.dataStartReached': 'Reached the start of data',
 
   'settings.about.title': 'About',
   'settings.about.version': 'Version',

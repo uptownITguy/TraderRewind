@@ -90,7 +90,7 @@ export function PopupApp(): React.JSX.Element {
     revealTime: snapshot?.revealTime ?? 0,
     barsLast: snapshot?.barsLast ?? 0,
     atLiveEdge,
-    onDataStart: () => showToastRef.current('已到数据起点')
+    onDataStart: () => showToastRef.current(t('popup.dataStartReached'))
   })
   // 跟随状态与分屏一致：默认跟随（分屏格子默认就是 true），弹出后从格子状态继承。
   // 浮窗没有主图实例可跟，这个开关在浮窗里落地为「跟随最新 K 线」。

@@ -19,19 +19,15 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { bufferToBars, timeframeSeconds, type Bar } from '@shared/utils/timeframe'
+import { useChartThemeStore } from '../stores/chart-theme-store'
+import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
 
-/** 渲染窗口根数（按显示周期）—— 实测 1000 根已流畅，2000 留余量 */
-const WINDOW_BARS = 2000
-/** 预热段根数：窗口左侧额外多取，用于指标预热与回退补数据缓冲 */
+/** 预热段根数：窗口左侧额外多取，用于指标预热与回退补数据缓冲（内部细节，不暴露设置） */
 const WARMUP_BARS = 300
-/** 跟随步长：窗口右滑一次的根数 */
+/** 跟随步长：窗口右滑一次的根数（内部细节，与窗口大小联动，不暴露设置） */
 const PAGE_STEP = 1000
-/**
- * 前瞻余量：初始/右滑时窗口右界超出 revealTime 这么多根，让回放推进落在已加载窗口内，
- * 不必每根取数。回放逼近右界（剩 < LOOKAHEAD/2）才右滑一页。
- * 关键：没有前瞻会导致"回放推进但浮窗数据不更新→画面卡死"（用户实测 bug）。
- */
-const LOOKAHEAD_BARS = 1000
+// 渲染窗口根数与前瞻余量来自设置（ChartTheme.popupWindowBars / popupLookaheadBars），
+// 由设置页暴露、带硬上限。关键：没有前瞻会导致"回放推进但浮窗数据不更新→画面卡死"。
 
 export interface DataWindowMeta {
   pageId: string
@@ -70,6 +66,10 @@ interface Result {
 export function usePopupDataWindow(input: Input): Result {
   const { datasetId, timeframe, revealTime, barsLast, firstTime = 0, atLiveEdge = true, onDataStart } = input
 
+  // 窗口大小 / 前瞻余量来自设置（带硬上限）；配置变化会触发窗口重算
+  const popupWindowBars = useChartThemeStore((s) => s.theme?.popupWindowBars ?? DEFAULT_CHART_THEME.popupWindowBars)
+  const popupLookaheadBars = useChartThemeStore((s) => s.theme?.popupLookaheadBars ?? DEFAULT_CHART_THEME.popupLookaheadBars)
+
   const [windowRawBars, setWindowRawBars] = useState<Bar[]>([])
   const [meta, setMeta] = useState<DataWindowMeta | null>(null)
 
@@ -83,7 +83,7 @@ export function usePopupDataWindow(input: Input): Result {
 
   const tfSec = timeframeSeconds(timeframe)
   const stepSec = tfSec > 0 ? tfSec : 60
-  const windowSpanSec = (WINDOW_BARS + WARMUP_BARS) * stepSec
+  const windowSpanSec = (popupWindowBars + WARMUP_BARS) * stepSec
 
   const fetchWindow = useCallback(
     (from: number, to: number) => {
@@ -109,7 +109,7 @@ export function usePopupDataWindow(input: Input): Result {
             atStartRef.current = false
           }
           setWindowRawBars(bars)
-          setMeta({ pageId, from, to, hasOlder, windowBars: WINDOW_BARS })
+          setMeta({ pageId, from, to, hasOlder, windowBars: popupWindowBars })
         })
         .catch(() => {
           if (seq !== reqSeqRef.current) return
@@ -133,14 +133,15 @@ export function usePopupDataWindow(input: Input): Result {
   const initKeyRef = useRef('')
   useEffect(() => {
     if (!datasetId || revealTime <= 0) return
-    const key = `v3:${datasetId}:${timeframe}`
+    // key 含窗口配置：改设置后重新落窗口；v4 升版避免旧 key 残留
+    const key = `v4:${datasetId}:${timeframe}:${popupWindowBars}:${popupLookaheadBars}`
     if (initKeyRef.current === key) {
       // 同数据集同周期：revealTime 逼近窗口右界时右滑一页（低频取数）
       // R5：用户回看中（视野离开右端）暂停跟随，避免脚下数据被滑窗裁掉
       const cur = rangeRef.current
-      const threshold = cur.to - (LOOKAHEAD_BARS / 2) * stepSec
+      const threshold = cur.to - (popupLookaheadBars / 2) * stepSec
       if (atLiveEdgeRef.current && threshold > 0 && revealTime >= threshold) {
-        const to = Math.min(barsLast, revealTime + LOOKAHEAD_BARS * stepSec)
+        const to = Math.min(barsLast, revealTime + popupLookaheadBars * stepSec)
         const from = Math.max(0, cur.from + (to - cur.to))
         fetchWindow(from, to)
       }
@@ -149,11 +150,11 @@ export function usePopupDataWindow(input: Input): Result {
     initKeyRef.current = key
     atStartRef.current = false
     // 右界带前瞻：回放推进落在已加载窗口内，不必每根取数（否则浮窗画面卡死）
-    const to = Math.min(barsLast > 0 ? barsLast : revealTime + LOOKAHEAD_BARS * stepSec,
-      revealTime + LOOKAHEAD_BARS * stepSec)
+    const to = Math.min(barsLast > 0 ? barsLast : revealTime + popupLookaheadBars * stepSec,
+      revealTime + popupLookaheadBars * stepSec)
     const from = Math.max(0, to - windowSpanSec)
     fetchWindow(from, to)
-  }, [datasetId, timeframe, revealTime, barsLast, windowSpanSec, stepSec, fetchWindow])
+  }, [datasetId, timeframe, revealTime, barsLast, windowSpanSec, stepSec, popupWindowBars, popupLookaheadBars, fetchWindow])
 
   return { windowRawBars, meta, loadOlder }
 }
