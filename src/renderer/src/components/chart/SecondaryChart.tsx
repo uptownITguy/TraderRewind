@@ -2574,7 +2574,11 @@ export function SecondaryChart({
      * 与回放推进同款平移，保持用户正在看的行情段不变，从而能无缝继续往历史拖。
      * 判定：窗口化(wm) + 非换会话(已排除 datasetChanged) + 左侧确实补进了根数。
      */
-    if (wm && !datasetChanged && bars.length > prevLen) {
+    // 刚点过订单定位（jumpToTime 补窗口数据）时，定位 effect 先于本 effect 跑，
+    // 若这里再做 delta 平移会把刚摆好的视野冲掉（实测"定位偏了几根"）。
+    // 与「主图→本窗同步」同款静音：400ms 内跳过 delta，只灌数据不动视野。
+    const justFocused = performance.now() < focusAtRef.current + FOCUS_SYNC_MUTE_MS
+    if (wm && !datasetChanged && bars.length > prevLen && !justFocused) {
       const delta = bars.length - prevLen
       const target = { from: prev.from + delta, to: prev.to + delta }
       pinLogicalRange(target)
