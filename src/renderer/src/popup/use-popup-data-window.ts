@@ -24,8 +24,14 @@ import { bufferToBars, timeframeSeconds, type Bar } from '@shared/utils/timefram
 const WINDOW_BARS = 2000
 /** 预热段根数：窗口左侧额外多取，用于指标预热与回退补数据缓冲 */
 const WARMUP_BARS = 300
-/** 跟随步长：回放推进超过 S 根才右滑一页，避免每帧取数 */
+/** 跟随步长：窗口右滑一次的根数 */
 const PAGE_STEP = 1000
+/**
+ * 前瞻余量：初始/右滑时窗口右界超出 revealTime 这么多根，让回放推进落在已加载窗口内，
+ * 不必每根取数。回放逼近右界（剩 < LOOKAHEAD/2）才右滑一页。
+ * 关键：没有前瞻会导致"回放推进但浮窗数据不更新→画面卡死"（用户实测 bug）。
+ */
+const LOOKAHEAD_BARS = 1000
 
 export interface DataWindowMeta {
   pageId: string
@@ -39,8 +45,10 @@ export interface DataWindowMeta {
 interface Input {
   datasetId: number | null
   timeframe: string
-  /** 回放游标（秒）：窗口右锚，与绘制截断同一口径 */
+  /** 回放游标（秒）：窗口左锚基准，与绘制截断同一口径 */
   revealTime: number
+  /** 主窗已加载数据末端（秒）：窗口右界上限，防止前瞻超出数据范围 */
+  barsLast: number
   /** 数据集最早时间（秒）；0 表示未知，交给 SQL 空结果兜底判定到头 */
   firstTime?: number
   /** 视野是否贴最新端（R5）：false=用户正在回看，暂停窗口跟随右滑 */
@@ -60,7 +68,7 @@ interface Result {
  * loadOlder 左滑一页。任意时刻只保留一个恒定长度区间，与回看深度无关、性能恒定。
  */
 export function usePopupDataWindow(input: Input): Result {
-  const { datasetId, timeframe, revealTime, firstTime = 0, atLiveEdge = true, onDataStart } = input
+  const { datasetId, timeframe, revealTime, barsLast, firstTime = 0, atLiveEdge = true, onDataStart } = input
 
   const [windowRawBars, setWindowRawBars] = useState<Bar[]>([])
   const [meta, setMeta] = useState<DataWindowMeta | null>(null)
@@ -121,28 +129,31 @@ export function usePopupDataWindow(input: Input): Result {
     fetchWindow(from, cur.to)
   }, [meta?.hasOlder, stepSec, fetchWindow])
 
-  // 首次加载 / 换数据集 / 换周期：按 revealTime 落一个贴游标的初始窗口
+  // 首次加载 / 换数据集 / 换周期：按 revealTime 落一个带前瞻余量的初始窗口
   const initKeyRef = useRef('')
   useEffect(() => {
     if (!datasetId || revealTime <= 0) return
-    const key = `v2:${datasetId}:${timeframe}`
+    const key = `v3:${datasetId}:${timeframe}`
     if (initKeyRef.current === key) {
-      // 同数据集同周期：跟随——revealTime 推进超过 S 根才右滑一页（低频）
+      // 同数据集同周期：revealTime 逼近窗口右界时右滑一页（低频取数）
       // R5：用户回看中（视野离开右端）暂停跟随，避免脚下数据被滑窗裁掉
       const cur = rangeRef.current
-      if (atLiveEdgeRef.current && revealTime > cur.to + PAGE_STEP * stepSec) {
-        const to = revealTime
-        const from = Math.max(0, to - windowSpanSec)
+      const threshold = cur.to - (LOOKAHEAD_BARS / 2) * stepSec
+      if (atLiveEdgeRef.current && threshold > 0 && revealTime >= threshold) {
+        const to = Math.min(barsLast, revealTime + LOOKAHEAD_BARS * stepSec)
+        const from = Math.max(0, cur.from + (to - cur.to))
         fetchWindow(from, to)
       }
       return
     }
     initKeyRef.current = key
     atStartRef.current = false
-    const to = revealTime
+    // 右界带前瞻：回放推进落在已加载窗口内，不必每根取数（否则浮窗画面卡死）
+    const to = Math.min(barsLast > 0 ? barsLast : revealTime + LOOKAHEAD_BARS * stepSec,
+      revealTime + LOOKAHEAD_BARS * stepSec)
     const from = Math.max(0, to - windowSpanSec)
     fetchWindow(from, to)
-  }, [datasetId, timeframe, revealTime, windowSpanSec, fetchWindow])
+  }, [datasetId, timeframe, revealTime, barsLast, windowSpanSec, stepSec, fetchWindow])
 
   return { windowRawBars, meta, loadOlder }
 }

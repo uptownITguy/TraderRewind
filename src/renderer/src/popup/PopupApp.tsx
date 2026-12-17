@@ -88,6 +88,7 @@ export function PopupApp(): React.JSX.Element {
     datasetId: snapshot?.datasetId ?? null,
     timeframe: tf,
     revealTime: snapshot?.revealTime ?? 0,
+    barsLast: snapshot?.barsLast ?? 0,
     atLiveEdge,
     onDataStart: () => showToastRef.current('已到数据起点')
   })
