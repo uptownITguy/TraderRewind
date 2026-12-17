@@ -129,7 +129,16 @@ export function usePopupDataWindow(input: Input): Result {
   /** 向左补一页更早数据（回看用）；右界不动，左界前移一页 */
   const loadOlder = useCallback(() => {
     const cur = rangeRef.current
-    if (!cur.from || !meta?.hasOlder) return
+    if (!cur.from) return
+    if (!meta?.hasOlder) {
+      // 已到数据集起点：若之前没提示过就弹一次（atStartRef 防重复），
+      // 避免用户拖到左界时静默卡住、不知道原因。
+      if (!atStartRef.current) {
+        atStartRef.current = true
+        onDataStartRef.current?.()
+      }
+      return
+    }
     const from = Math.max(0, cur.from - PAGE_STEP * stepSec)
     if (from >= cur.from) return
     fetchWindow(from, cur.to)

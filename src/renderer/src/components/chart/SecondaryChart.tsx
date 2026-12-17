@@ -1598,9 +1598,10 @@ export function SecondaryChart({
         }
         const wm = windowMetaRef.current
         const cb = onWindowNearLeftRef.current
-        if (wm && cb && wm.hasOlder && lr && Number.isFinite(lr.from)) {
+        if (wm && cb && lr && Number.isFinite(lr.from)) {
           const now = performance.now()
-          // 600ms 节流：用户持续贴左界时以 ~1.6 页/秒连续补（能一路回看），又不至于风暴
+          // 600ms 节流：用户持续贴左界时以 ~1.6 页/秒连续补（能一路回看），又不至于风暴。
+          // 不再过滤 hasOlder：到头时也要通知宿主（hook 据此弹"已到数据起点"提示）。
           if (now - lastNearLeftAt > 600 && lr.from <= wm.windowBars * 0.2) {
             lastNearLeftAt = now
             cb()
@@ -2541,6 +2542,20 @@ export function SecondaryChart({
         target.from += add
         target.to += add
       }
+      pinLogicalRange(target)
+      requestAnimationFrame(() => pinLogicalRange(target))
+      return
+    }
+    /**
+     * A 方案窗口化：浮窗回看翻页（loadOlder 在左侧补进 PAGE_STEP 根）后，
+     * 新 bars 比旧的长，逻辑索引整体右移。若视野仍钉在旧索引，用户看到的行情会
+     * 跳到更早那段（或表现为"卡住拖不动"）。这里按新增根数 delta 右移视野——
+     * 与回放推进同款平移，保持用户正在看的行情段不变，从而能无缝继续往历史拖。
+     * 判定：窗口化(wm) + 非换会话(已排除 datasetChanged) + 左侧确实补进了根数。
+     */
+    if (wm && !datasetChanged && bars.length > prevLen) {
+      const delta = bars.length - prevLen
+      const target = { from: prev.from + delta, to: prev.to + delta }
       pinLogicalRange(target)
       requestAnimationFrame(() => pinLogicalRange(target))
       return

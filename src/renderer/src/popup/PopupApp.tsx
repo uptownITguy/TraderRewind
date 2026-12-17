@@ -874,7 +874,7 @@ export function PopupApp(): React.JSX.Element {
         paneId={PANE_ID}
         rawBars={rawBars}
         windowMeta={dataWindowMeta}
-        onWindowNearLeft={dataWindowMeta?.hasOlder ? loadOlder : undefined}
+        onWindowNearLeft={dataWindowMeta ? loadOlder : undefined}
         onWindowLiveEdge={setAtLiveEdge}
         revealTime={snapshot.revealTime}
         timeframe={tf}
