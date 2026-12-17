@@ -2401,7 +2401,31 @@ export function SecondaryChart({
     const chart = chartRef.current
     if (!chart) return
     muteRef.current.self = performance.now() + SYNC_MUTE_MS
-    chart.timeScale().setVisibleLogicalRange({ from: r.from, to: r.to })
+    /**
+     * 通用保险：视野 logical 索引不许越出当前 series 的数据范围。
+     * 换窗/换数据竞态时，旧的大索引（如 2175）会被钉到只有 1239 根的新数据上，
+     * 画面只剩边缘 2 根、右侧全空。这里统一按数据末端钳位，保证任何调用方
+     * （主图同步 / delta 平移 / 原样钉死 / 定位）都不会把视野摆到数据之外。
+     * 允许右侧留白以维持"最新一根贴边"的观感（沿用调用方已算好的 pad）。
+     */
+    const series = seriesRef.current
+    const dataLen = series ? series.data().length : 0
+    let { from, to } = r
+    if (dataLen > 0) {
+      const maxIdx = dataLen - 1 // 最后一根的逻辑索引
+      const span = to - from
+      if (span > 0) {
+        // 右端越过数据末端：整体左移，跨度不变（与 focusLogicalRange 同口径）
+        if (to > maxIdx) {
+          to = maxIdx
+          from = to - span
+          if (from < 0) { to -= from; from = 0 }
+        }
+        // 左端为负：整体右移（贴开头的边界保护）
+        if (from < 0) { to -= from; from = 0 }
+      }
+    }
+    chart.timeScale().setVisibleLogicalRange({ from, to })
   }, [])
 
   // 数据换了一批：先灌数据，再把视野按原样钉住（或落到最新）
@@ -2585,6 +2609,13 @@ export function SecondaryChart({
       requestAnimationFrame(() => pinLogicalRange(target))
       return
     }
+    /**
+     * 刚点过订单定位（含窗口外的 jumpToTime 换窗）时，定位 effect 已经把视野摆到
+     * 目标交易；此时 bars 因换窗变短，若在这里把 setData 之前读到的旧逻辑索引
+     * prev（可能是旧窗口的大索引，如 2175）原样钉回去，就会把刚摆好的视野冲掉，
+     * 画面只剩边缘 2 根。与上面的 delta 分支同款 400ms 门控：只灌数据，不动视野。
+     */
+    if (justFocused) return
     // 历史区 / 独立窗口 / 后退：逻辑范围原样钉死，一步都不动
     const target = { from: prev.from, to: prev.to }
     pinLogicalRange(target)
