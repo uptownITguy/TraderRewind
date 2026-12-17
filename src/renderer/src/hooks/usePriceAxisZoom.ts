@@ -121,7 +121,17 @@ export function followPriceOnReveal(
 ): boolean {
   if (!series || revealTime == null) return false
   const scale = series.priceScale()
-  // Auto 模式：LWC 原生跟随，不要插手（否则会破坏用户刚点的 Auto）
+  /**
+   * Auto 模式：LWC 原生跟随，绝不能插手。
+   *
+   * 必须用 options().autoScale 判断模式，不能用 getVisibleRange() 是否为 null：
+   * LWC 在 autoScale=true 时也会算出并返回一个 priceRange（网格要画），
+   * 用它判模式会把 Auto 误当 Manual，进而走到下面的 setVisibleRange —— 而
+   * setVisibleRange 内部会 setAutoScale(false)，直接把用户刚点亮的 Auto 关掉。
+   * 实测：主图开着 Auto，点一下浮窗使主图失焦、本 effect 重跑，最新价越过
+   * 可视上界就触发平移，Auto 被静默关掉（用户反馈"点浮窗后自动缩放丢失"）。
+   */
+  if (scale.options().autoScale) return false
   const range = scale.getVisibleRange()
   if (!range) return false
   const data = series.data()
