@@ -69,7 +69,7 @@ TraderRewind hides the right side of the chart and makes you advance one bar at 
 - Every bar forces a decision: trade or skip, long or short, where does the stop go
 - You only see what comes next after you close the position
 - Trades accumulate into a training set, and the report tells you your real win rate,
-  profit factor and max drawdown
+  return percentage, risk/reward ratio and max drawdown
 
 **How this differs from backtesting**: a backtest runs rules written in code. This runs your
 judgement, in real time. It trains your hands, not your strategy file.
@@ -89,8 +89,8 @@ every trade in the set with its tags and notes.
 
 ![Training report](docs/screenshots/training-report.png)
 
-Total return in R, average per trade, win rate, profit factor, max drawdown, the R equity
-curve and a per-trade breakdown. **Click any trade and the chart jumps back to that bar,
+Total return (percentage + amount), average per trade, win rate, risk/reward ratio, max drawdown,
+the % return curve and a per-trade breakdown. **Click any trade and the chart jumps back to that bar,
 drawing its entry and exit lines.**
 
 ### Data sources: your own broker, straight from the desktop app
@@ -139,7 +139,7 @@ When creating a session you choose:
 | Backtest range | Constrained by the data you actually have — you can't pick empty dates |
 | Initial timeframe | Which timeframe the chart opens on; you can still switch later |
 | Session name | Optional; defaults to "symbol + range" |
-| Risk per trade | Defines what 1R is worth; the report measures everything in R |
+| Risk per trade | Risk amount you're willing to take per trade (a risk reference); the report shows total return and drawdown as percentages and amounts |
 | Trading window | Restrict entries to certain hours, or "all day" |
 
 Progress, balance, current bar and selected timeframe are saved automatically, so closing the
@@ -265,15 +265,15 @@ The report opens automatically at the end of a replay, and can be opened at any 
 
 | Metric | Meaning |
 |---|---|
-| Total return (R) | Total P&L measured in R, where 1R = your per-trade risk |
+| Total return | Return relative to the initial balance (percentage) + P&L amount |
 | Average per trade | Mean R across trades |
 | Win rate | Winning trades / total |
-| Profit factor | Average win ÷ average loss |
-| Max drawdown | Largest peak-to-trough drop of the equity curve, in R and in percent |
+| Risk/reward ratio | Planned R:R = target distance ÷ stop distance, both fixed at entry; the stop is the one first set when entering and is not changed by later stop moves. Shows `--` when there is no stop or the stop price is zero |
+| Max drawdown | Largest peak-to-trough drop of the equity curve, as an amount and a percentage |
 
-**R equity curve**
+**% return curve**
 
-Cumulative R in close order — the quickest way to see "I gave back everything I made earlier".
+Cumulative return relative to the initial balance, in close order — the quickest way to see "I gave back everything I made earlier".
 
 **Per-trade breakdown**
 
@@ -493,9 +493,10 @@ training and market databases directly — no CSV export and no SQL required.
   `get_candles`, `analyze_trades`.
 - **DeepSeek Harness**: copy the `cordis.patch.yml` entry from the settings page,
   or install the local bundle in `integrations/dsh-mcp/`.
-- **R convention**: the server exposes both the app's `rMultiple` and
-  `rOnRiskTarget` (profit / session risk budget). The former is distorted when
-  the stop has been moved; see [docs/mcp.md](docs/mcp.md).
+- **R and planned R:R convention**: the server exposes the app's `rMultiple`,
+  `rOnRiskTarget` (profit / session risk budget — `rMultiple` is distorted when the
+  stop has been moved), and `plannedRR` computed from the entry-time stop/target
+  (null when there is no stop); see [docs/mcp.md](docs/mcp.md).
 
 A worked example over 379 XAUUSD trades (loss commonalities / win commonalities)
 is in [reports/](reports/); every number there was pulled through this MCP server.
