@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from 'react'
 import { compactFromBars } from '@shared/utils/compact-bars'
 import type { IndicatorInstance, Series } from '@shared/utils/indicators'
 import type { Bar } from '@shared/utils/timeframe'
+import { buildSliceRequestKey } from '@shared/utils/pane-window-math'
 
 type Theme = { upColor: string; downColor: string }
 
@@ -140,7 +141,7 @@ export function useMarketIndicatorsWorker(input: Input): WorkerIndicatorSlices |
     const worker = workerRef.current
     if (!worker || bars.length === 0 || winTo <= winFrom) return
     const partialKey = partialBar ? `${partialBar.time}:${partialBar.close}:${partialBar.high}:${partialBar.low}` : ''
-    const reqKey = `${winFrom}:${winTo}:${visibleCount}:${partialKey}:v${configVersion}`
+    const reqKey = buildSliceRequestKey(winFrom, winTo, visibleCount, partialKey, configVersion)
     if (reqKey === lastReqKeyRef.current) return
     lastReqKeyRef.current = reqKey
     const seq = ++seqRef.current

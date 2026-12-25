@@ -26,6 +26,7 @@ import {
 } from 'lightweight-charts'
 import { usePriceAxisZoom, followPriceOnReveal } from '../../hooks/usePriceAxisZoom'
 import { usePaneDataWindow } from '../../hooks/use-pane-data-window'
+import { isSliceForCurrentWindow } from '@shared/utils/pane-window-math'
 import { useTrainingStore } from '../../stores/training-store'
 import { useMarketIndicatorsWorker } from '../../hooks/use-market-indicators-worker'
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
@@ -797,7 +798,7 @@ export function ReplayChart({
   })
   // signature 末尾含 configVersion，用前缀比对窗口/游标/partialBar 是否匹配
   const workerReady =
-    workerSlices != null && workerSlices.signature.startsWith(`${workerSliceSignature}:v`)
+    workerSlices != null && isSliceForCurrentWindow(workerSlices.signature, workerSliceSignature)
 
   const containerRef = useRef<HTMLDivElement>(null)
   /** 最外层容器：用来量「主图指标图例占了多高」（提示条要排在它下面） */

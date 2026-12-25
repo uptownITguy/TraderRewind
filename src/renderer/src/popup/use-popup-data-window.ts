@@ -21,11 +21,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { bufferToBars, timeframeSeconds, type Bar } from '@shared/utils/timeframe'
 import { useChartThemeStore } from '../stores/chart-theme-store'
 import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
-
-/** 预热段根数：窗口左侧额外多取，用于指标预热与回退补数据缓冲（内部细节，不暴露设置） */
-const WARMUP_BARS = 300
-/** 跟随步长：窗口右滑一次的根数（内部细节，与窗口大小联动，不暴露设置） */
-const PAGE_STEP = 1000
+import {
+  PANE_WARMUP_BARS as WARMUP_BARS,
+  PANE_PAGE_STEP as PAGE_STEP,
+  mergeOlderWindow,
+  popupNewerWindow
+} from '@shared/utils/pane-window-math'
 // 渲染窗口根数与前瞻余量来自设置（ChartTheme.popupWindowBars / popupLookaheadBars），
 // 由设置页暴露、带硬上限。关键：没有前瞻会导致"回放推进但浮窗数据不更新→画面卡死"。
 
@@ -240,10 +241,11 @@ export function usePopupDataWindow(input: Input): Result {
         // 否则时间锚点二分会找不到原视野中心 K 线而硬跳一整页
         const prevBars = windowRawBarsRef.current
         const maxBars = popupWindowBars + WARMUP_BARS + PAGE_STEP
-        const merged = older.concat(prevBars)
-        const trimmed = merged.length > maxBars ? merged.slice(0, maxBars) : merged
-        const actualFrom = trimmed[0].time
-        const actualTo = trimmed[trimmed.length - 1].time
+        const { bars: trimmed, from: actualFrom, to: actualTo } = mergeOlderWindow(
+          older,
+          prevBars,
+          maxBars
+        )
         // meta.to 与实际末根严格一致；窗口恒定有界，不累积内存
         applyWindow(
           actualFrom,
@@ -275,13 +277,11 @@ export function usePopupDataWindow(input: Input): Result {
       barsLast > 0 ? barsLast : revealTime + popupLookaheadBars * stepSec,
       revealTime + popupLookaheadBars * stepSec
     )
-    if (cur.to >= targetRight) return
-    const to = Math.min(targetRight, cur.to + PAGE_STEP * stepSec)
     const maxSpanSec = (popupWindowBars + WARMUP_BARS + PAGE_STEP) * stepSec
-    // 十二轮 P2-1：右补左删时左界只右移不倒退，避免接近 targetRight 的半页回扩
-    const from = Math.max(cur.from, to - maxSpanSec)
-    if (from >= cur.to && to <= cur.to) return
-    fetchWindow(from, to)
+    // 十二轮 P2-1：右补左删时左界只右移不倒退，追上 targetRight 后返回 null 解除跟随锁
+    const next = popupNewerWindow(cur, targetRight, PAGE_STEP * stepSec, maxSpanSec)
+    if (!next) return
+    fetchWindow(next.from, next.to)
   }, [barsLast, revealTime, popupLookaheadBars, popupWindowBars, stepSec, fetchWindow])
 
   // 首次加载 / 换数据集 / 换周期：按 revealTime 落一个带前瞻余量的初始窗口

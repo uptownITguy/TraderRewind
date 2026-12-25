@@ -17,17 +17,26 @@
 
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { indexAtTime, type Bar } from '@shared/utils/timeframe'
+import {
+  PANE_VISIBLE_BARS,
+  PANE_WARMUP_BARS,
+  PANE_PAGE_STEP,
+  PANE_BASE_SPAN,
+  PANE_MAX_SPAN,
+  prependShift,
+  shiftRangeOnPrepend,
+  followWindow,
+  olderWindow,
+  newerWindow
+} from '@shared/utils/pane-window-math'
 
-/** 可视基准根数（与浮窗 popupWindowBars 默认 2000 对齐） */
-export const PANE_VISIBLE_BARS = 2000
-/** 缓冲/指标预热根数（与浮窗 WARMUP_BARS 对齐） */
-export const PANE_WARMUP_BARS = 300
-/** 左翻/右滑一页的根数（与浮窗 PAGE_STEP 对齐） */
-export const PANE_PAGE_STEP = 1000
-/** 基础窗口跨度：2000 + 300 */
-export const PANE_BASE_SPAN = PANE_VISIBLE_BARS + PANE_WARMUP_BARS
-/** 窗口跨度上限：基础跨度 + 一页；左补右删时右界按此裁剪 */
-export const PANE_MAX_SPAN = PANE_BASE_SPAN + PANE_PAGE_STEP
+export {
+  PANE_VISIBLE_BARS,
+  PANE_WARMUP_BARS,
+  PANE_PAGE_STEP,
+  PANE_BASE_SPAN,
+  PANE_MAX_SPAN
+}
 
 export interface PaneWindowState {
   /** 全量 bars 中的窗口左下标（含），也是 LWC 逻辑下标 0 对应的全量下标 */
@@ -88,10 +97,10 @@ export function usePaneDataWindow({
     prevFirstTimeRef.current = firstTime
     if (override !== null) setOverride(null)
   } else if (firstTime > 0 && prevFirstTimeRef.current > firstTime) {
-    const shift = indexAtTime(bars, prevFirstTimeRef.current)
+    const shift = prependShift(bars, prevFirstTimeRef.current)
     if (shift > 0) {
       const cur = winRef.current
-      setOverride(cur ? { from: cur.from + shift, to: cur.to + shift } : null)
+      setOverride(cur ? shiftRangeOnPrepend(cur, shift) : null)
     }
     prevFirstTimeRef.current = firstTime
   }
@@ -106,10 +115,10 @@ export function usePaneDataWindow({
       to = Math.min(fullCount, Math.max(from + 1, override.to))
       following = false
     } else {
-      to = fullCount
-      from = Math.max(0, to - PANE_BASE_SPAN)
       // 跟随推进超过上限时右滑一页（低频全量 setData，多数 tick 走增量 update）
-      if (to - from > PANE_MAX_SPAN) from = to - PANE_BASE_SPAN
+      const range = followWindow(fullCount)
+      from = range.from
+      to = range.to
       following = true
     }
     return {
@@ -133,10 +142,9 @@ export function usePaneDataWindow({
       if (hasDbOlder) onNeedOlderHistoryRef.current?.()
       return false
     }
-    const from = Math.max(0, cur.from - PANE_PAGE_STEP)
-    const to = Math.min(fullCountRef.current, from + PANE_MAX_SPAN)
-    if (from === cur.from && to === cur.to) return false
-    setOverride({ from, to })
+    const next = olderWindow(cur, fullCountRef.current)
+    if (next.from === cur.from && next.to === cur.to) return false
+    setOverride(next)
     return true
   }, [hasDbOlder])
 
@@ -145,14 +153,13 @@ export function usePaneDataWindow({
     const cur = winRef.current
     const total = fullCountRef.current
     if (!cur || cur.to >= total) return false
-    const to = Math.min(total, cur.to + PANE_PAGE_STEP)
-    const from = Math.max(0, to - PANE_MAX_SPAN)
-    if (to >= total) {
+    const next = newerWindow(cur, total)
+    if (!next) {
       // 真的追上了全量最新末端，才解除回看锁恢复跟随
       setOverride(null)
       return true
     }
-    setOverride({ from, to })
+    setOverride(next)
     return true
   }, [])
 
