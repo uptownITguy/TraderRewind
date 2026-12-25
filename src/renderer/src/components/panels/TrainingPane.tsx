@@ -426,6 +426,15 @@ export function TrainingPane(): React.JSX.Element {
    * 只能自己从原始数据重新聚合 —— 拿主图那份是变不出别的周期的。
    */
   const rawBars = useTrainingStore((s) => s.rawBars)
+  // BUG-1：分屏格子触达内存最左端时共用主窗的 SQLite 前置补载
+  const historyFirstTime = useTrainingStore((s) => s.historyFirstTime)
+  const reachedHistoryStart = useTrainingStore((s) => s.reachedHistoryStart)
+  const prependHistory = useTrainingStore((s) => s.prependHistory)
+  const hasDbOlder =
+    !reachedHistoryStart &&
+    historyFirstTime > 0 &&
+    rawBars.length > 0 &&
+    (rawBars[0]?.time ?? 0) > historyFirstTime
   const cursor = useTrainingStore((s) => s.cursor)
   /** 精确到分钟的回放位置（= 最后一根已揭示的 1 分钟 K 线的时间） */
   const cursorTime = useTrainingStore((s) => s.cursorTime)
@@ -3794,6 +3803,9 @@ export function TrainingPane(): React.JSX.Element {
                           {
                             <SecondaryChart
                               paneId={sub.id}
+                              gridWindow
+                              hasDbOlder={hasDbOlder}
+                              onNeedOlderHistory={() => { void prependHistory() }}
                               rawBars={rawBars}
                               // 只画到当前回放进度，别把以后的 K 线漏出来
                               revealTime={cursorTime}

@@ -21,6 +21,7 @@ import {
   normalizeTimezone,
   tzPartsFromSec
 } from '@shared/types/timezone'
+import { calcPlannedRR } from '@shared/utils/rr'
 
 export const MCP_TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] as const
 export type McpTimeframe = (typeof MCP_TIMEFRAMES)[number]
@@ -64,6 +65,8 @@ export interface TradeRow {
   close_reason: string | null
   sl_at_close: number | null
   tp_at_close: number | null
+  /** 进场首次止损（四大问题·问题3：计划盈亏比的真正基准，旧记录为 null） */
+  initial_sl?: number | null
   r_multiple: number | null
   initial_risk_amount: number | null
   ticket_number: number | null
@@ -348,18 +351,35 @@ export function normalizeTrade(
     (row.close_reason === 'sl' || row.close_reason === 'tp') &&
     row.sl_at_close != null &&
     Number.isFinite(row.sl_at_close)
-  const initialRiskUsd = canTrustStop
-    ? Math.abs(row.open_price - (row.sl_at_close as number)) * row.lot_size * contractSize
-    : null
-  const riskBasis: TradeRecord['riskBasis'] = canTrustStop
-    ? 'initial_stop'
-    : stopMoved
-      ? 'moved_stop'
-      : 'unknown'
-  const plannedRR =
-    canTrustStop && row.tp_at_close != null && initialRiskUsd != null && initialRiskUsd > 0
-      ? (Math.abs(row.tp_at_close - row.open_price) * row.lot_size * contractSize) / initialRiskUsd
+  /**
+   * 四大问题·问题3：优先读数据库 initial_sl 列（进场首次止损，移动止损不改），
+   * 仅旧记录 initial_sl == null 时回退 canTrustStop 的 sl_at_close。
+   * 计划盈亏比统一复用 calcPlannedRR，与成交明细 / 导出 Excel / UI 完全同口径。
+   */
+  const reliableSl =
+    row.initial_sl != null && Number.isFinite(row.initial_sl)
+      ? row.initial_sl
+      : canTrustStop
+        ? (row.sl_at_close as number)
+        : null
+  const initialRiskUsd =
+    reliableSl != null
+      ? Math.abs(row.open_price - reliableSl) * row.lot_size * contractSize
       : null
+  const riskBasis: TradeRecord['riskBasis'] =
+    reliableSl != null
+      ? 'initial_stop'
+      : stopMoved
+        ? 'moved_stop'
+        : 'unknown'
+  const plannedRR = calcPlannedRR({
+    side: row.type,
+    entryPrice: row.open_price,
+    exitPrice: row.close_price,
+    initialSl: reliableSl,
+    sl: row.sl_at_close,
+    tp: row.tp_at_close
+  })
 
   return {
     uid: `${row.session_id}:${row.id}`,
@@ -390,7 +410,7 @@ export function normalizeTrade(
     rMultiple: row.r_multiple,
     rOnRiskTarget: row.profit / riskTarget,
     riskTargetUsd: riskTarget,
-    initialSlPrice: canTrustStop ? row.sl_at_close : null,
+    initialSlPrice: reliableSl,
     initialRiskUsd,
     riskBasis,
     stopMoved,

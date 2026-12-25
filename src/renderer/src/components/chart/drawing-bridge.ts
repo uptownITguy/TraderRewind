@@ -257,9 +257,23 @@ export class DrawingBridge {
     this.manager = new DrawingManager(chart, series, {
       magnet: 'weak',
       magnetSource: (time) => {
+        // 四大问题·问题2：主窗几万根 K 线下 .find() 是 O(N)，每次 pointermove 线性扫
+        // 会挤掉画线预览帧（拖动看不到、松开才出现）。bars 按 time 升序，改二分 O(log N)。
         const t = Number(time)
-        const bar = opts.bars().find((b) => b.time === t)
-        return bar ? { time, values: [bar.open, bar.high, bar.low, bar.close] } : null
+        const list = opts.bars()
+        let lo = 0
+        let hi = list.length - 1
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1
+          const mt = list[mid].time
+          if (mt === t) {
+            const b = list[mid]
+            return { time, values: [b.open, b.high, b.low, b.close] }
+          }
+          if (mt < t) lo = mid + 1
+          else hi = mid - 1
+        }
+        return null
       },
       formatLabel: makeDrawingLabelFormatter(opts.locale)
     })

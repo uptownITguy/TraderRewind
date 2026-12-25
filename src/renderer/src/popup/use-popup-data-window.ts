@@ -41,6 +41,8 @@ export interface DataWindowMeta {
   to: number
   /** 左侧是否还有更早数据；false = 已到数据集起点 */
   hasOlder: boolean
+  /** 右侧是否还有更新的已揭示数据；false = 已追到 revealTime 前瞻右界（P1-1 消除单位混用） */
+  hasNewer: boolean
   windowBars: number
 }
 
@@ -65,6 +67,8 @@ interface Result {
   meta: DataWindowMeta | null
   /** 视野接近左界时由 SecondaryChart 调用：向左补一页更早数据 */
   loadOlder: () => void
+  /** 左翻/jumpToTime 后视野接近右界时调用：向右补一页更新数据（P0-2） */
+  loadNewer: () => void
   /** 定位到指定时间：把窗口平移到目标附近（点击平仓记录定位用） */
   jumpToTime: (time: number) => void
 }
@@ -104,13 +108,53 @@ export function usePopupDataWindow(input: Input): Result {
   const stepSec = tfSec > 0 ? tfSec : 60
   const windowSpanSec = (popupWindowBars + WARMUP_BARS) * stepSec
 
+  /**
+   * 统一落窗：防回归——meta.from / rangeRef.from 同步为实际取回首根时间，
+   * 保证跨断档后时间锚点与 pageId 准确。
+   */
+  const applyWindow = useCallback(
+    (from: number, to: number, bars: Bar[], reachedStartOverride?: boolean) => {
+      const actualFrom = bars.length > 0 ? bars[0].time : from
+      rangeRef.current = { from: actualFrom, to }
+      const reachedStart =
+        reachedStartOverride ??
+        (firstTime > 0
+          ? Math.max(0, actualFrom) <= firstTime
+          : bars.length > 0 && bars[0].time > from + stepSec * 2)
+      const hasOlder = !reachedStart
+      hasOlderRef.current = hasOlder
+      if (!hasOlder && !atStartRef.current) {
+        atStartRef.current = true
+        onDataStartRef.current?.()
+      } else if (hasOlder && atStartRef.current) {
+        atStartRef.current = false
+      }
+      // P1-1：hasNewer 用「目标右界（秒级时间戳）」判定，与 bars 下标彻底解耦
+      const targetRight = Math.min(
+        barsLast > 0 ? barsLast : revealTime + popupLookaheadBars * stepSec,
+        revealTime + popupLookaheadBars * stepSec
+      )
+      const hasNewer = to < targetRight
+      const pageId = `${datasetId}:${Math.round(actualFrom / stepSec)}:${timeframe}`
+      setWindowRawBars(bars)
+      setMeta({
+        pageId,
+        identity: `${datasetId}:${timeframe}`,
+        from: actualFrom,
+        to,
+        hasOlder,
+        hasNewer,
+        windowBars: popupWindowBars
+      })
+    },
+    [datasetId, timeframe, firstTime, stepSec, popupWindowBars, popupLookaheadBars, barsLast, revealTime]
+  )
+
   const fetchWindow = useCallback(
     (from: number, to: number) => {
       if (!datasetId || to <= 0 || from >= to) return
       const seq = ++reqSeqRef.current
-      rangeRef.current = { from, to }
       loadingRef.current = true
-      const pageId = `${datasetId}:${Math.round(from / stepSec)}:${timeframe}`
       void window.api
         .getCandlesRange(datasetId, Math.max(0, Math.floor(from)), Math.floor(to))
         .then((range: any) => {
@@ -118,22 +162,7 @@ export function usePopupDataWindow(input: Input): Result {
           const bars: Bar[] = range?.buffer
             ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
             : []
-          // 复核 2.1：有准确 firstTime 时只用它判断；否则才用首根时间兜底。
-          // 避免落入周末/长假缺口时 bars[0].time 远大于 from 而误报「已到起点」。
-          const reachedStart =
-            firstTime > 0
-              ? Math.max(0, from) <= firstTime
-              : bars.length > 0 && bars[0].time > from + stepSec * 2
-          const hasOlder = !reachedStart
-          hasOlderRef.current = hasOlder
-          if (!hasOlder && !atStartRef.current) {
-            atStartRef.current = true
-            onDataStartRef.current?.()
-          } else if (hasOlder && atStartRef.current) {
-            atStartRef.current = false
-          }
-          setWindowRawBars(bars)
-          setMeta({ pageId, identity: `${datasetId}:${timeframe}`, from, to, hasOlder, windowBars: popupWindowBars })
+          applyWindow(from, to, bars)
         })
         .catch(() => {
           if (seq !== reqSeqRef.current) return
@@ -145,7 +174,7 @@ export function usePopupDataWindow(input: Input): Result {
           if (seq === reqSeqRef.current) loadingRef.current = false
         })
     },
-    [datasetId, timeframe, firstTime, stepSec, popupWindowBars]
+    [datasetId, applyWindow]
   )
 
   /**
@@ -166,10 +195,13 @@ export function usePopupDataWindow(input: Input): Result {
     [datasetId, barsLast, popupWindowBars, stepSec, fetchWindow]
   )
 
-  /** 向左补一页更早数据（回看用）；保持窗口长度有界，右界跟着裁剪 */
+  /**
+   * 向左补一页更早数据（回看用）：按真实 K 线根数用 getCandlesBefore 倒序取页，
+   * 跨任意长度停盘/断档均一次命中；meta.from 同步为实际取回首根时间。
+   */
   const loadOlder = useCallback(() => {
     const cur = rangeRef.current
-    if (!cur.from || loadingRef.current) return
+    if (!datasetId || !cur.from || loadingRef.current) return
     if (!hasOlderRef.current) {
       // 已到数据集起点：若之前没提示过就弹一次（atStartRef 防重复），
       // 避免用户拖到左界时静默卡住、不知道原因。
@@ -179,14 +211,61 @@ export function usePopupDataWindow(input: Input): Result {
       }
       return
     }
-    const from = Math.max(0, cur.from - PAGE_STEP * stepSec)
-    if (from >= cur.from) return
-    // perf（窗口恒定）：右界跟着左移，避免一路左拖把整个数据集塞进内存/LWC。
-    // 保留一页余量，视野连续；跨度上限 = 渲染窗口 + 预热 + 一页。
+    const seq = ++reqSeqRef.current
+    loadingRef.current = true
+    void window.api
+      .getCandlesBefore(datasetId, cur.from, popupWindowBars + WARMUP_BARS)
+      .then((range: any) => {
+        if (seq !== reqSeqRef.current) return
+        const older: Bar[] = range?.buffer
+          ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
+          : []
+        if (older.length === 0) {
+          // 真正无更早 K 线：以空结果作为到头依据，替代原来的猜测判断
+          applyWindow(cur.from, cur.to, [], true)
+          return
+        }
+        const actualFrom = older[0].time
+        // perf（窗口恒定）：右界跟着左移，避免一路左拖把整个数据集塞进内存/LWC
+        const maxSpanSec = (popupWindowBars + WARMUP_BARS + PAGE_STEP) * stepSec
+        const to = cur.to - actualFrom > maxSpanSec ? actualFrom + maxSpanSec : cur.to
+        applyWindow(
+          actualFrom,
+          to,
+          older,
+          firstTime > 0 ? actualFrom <= firstTime : false
+        )
+      })
+      .catch(() => {
+        if (seq !== reqSeqRef.current) return
+        setWindowRawBars([])
+        setMeta(null)
+      })
+      .finally(() => {
+        if (seq === reqSeqRef.current) loadingRef.current = false
+      })
+  }, [datasetId, firstTime, popupWindowBars, stepSec, applyWindow])
+
+  /**
+   * P0-2：向右补一页更新数据（右补左删）。
+   * 仅当 cur.to < targetRight（左翻或 jumpToTime 裁剪过右界）时生效；
+   * 追上 revealTime 前瞻右界后 hasNewer=false，atLiveEdge 上报 true 自动解除跟随锁。
+   */
+  const loadNewer = useCallback(() => {
+    const cur = rangeRef.current
+    if (!cur.to || loadingRef.current) return
+    const targetRight = Math.min(
+      barsLast > 0 ? barsLast : revealTime + popupLookaheadBars * stepSec,
+      revealTime + popupLookaheadBars * stepSec
+    )
+    if (cur.to >= targetRight) return
+    const to = Math.min(targetRight, cur.to + PAGE_STEP * stepSec)
     const maxSpanSec = (popupWindowBars + WARMUP_BARS + PAGE_STEP) * stepSec
-    const to = cur.to - from > maxSpanSec ? from + maxSpanSec : cur.to
+    // 十二轮 P2-1：右补左删时左界只右移不倒退，避免接近 targetRight 的半页回扩
+    const from = Math.max(cur.from, to - maxSpanSec)
+    if (from >= cur.to && to <= cur.to) return
     fetchWindow(from, to)
-  }, [popupWindowBars, stepSec, fetchWindow])
+  }, [barsLast, revealTime, popupLookaheadBars, popupWindowBars, stepSec, fetchWindow])
 
   // 首次加载 / 换数据集 / 换周期：按 revealTime 落一个带前瞻余量的初始窗口
   const initKeyRef = useRef('')
@@ -240,5 +319,5 @@ export function usePopupDataWindow(input: Input): Result {
     fetchWindow(from, to)
   }, [sessionId, datasetId, timeframe, revealTime, barsLast, windowSpanSec, stepSec, popupWindowBars, popupLookaheadBars, fetchWindow])
 
-  return { windowRawBars, meta, loadOlder, jumpToTime }
+  return { windowRawBars, meta, loadOlder, loadNewer, jumpToTime }
 }

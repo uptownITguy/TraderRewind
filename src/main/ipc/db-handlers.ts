@@ -597,5 +597,45 @@ export function registerDbHandlers(): void {
     })
   })
 
+  /**
+   * 按真实 K 线根数向前倒序取页：利用 idx_candles_dataset_time(dataset_id, time)
+   * 反向索引扫描，跨任意长度停盘/断档均一次命中，不受自然秒数窗口限制。
+   * 防回归：缓存键必须使用独立 `before:` 前缀，避免与 DB_GET_CANDLES_RANGE 串缓存。
+   */
+  ipcMain.handle(
+    IPC.DB_GET_CANDLES_BEFORE,
+    (_e, datasetId: number, beforeTime: number, limit?: number) => {
+      const max = Math.max(1, Math.min(600000, Math.floor(Number(limit) || 50000)))
+      const key = `before:${datasetId}:${beforeTime}:${max}`
+      return cachedCandles(key, () => {
+        const rows = m()
+          .prepare(
+            `SELECT time, open, high, low, close, volume
+               FROM candles
+              WHERE dataset_id = ? AND time < ?
+              ORDER BY time DESC
+              LIMIT ?`
+          )
+          .raw(true)
+          .all(datasetId, beforeTime, max) as unknown as number[][]
+
+        const buffer = new ArrayBuffer(rows.length * 48) // 6 个 float64，与 DB_GET_CANDLES_RANGE 同格式
+        const view = new Float64Array(buffer)
+        // 倒序直写，免额外数组反转拷贝即可保证时间升序
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[rows.length - 1 - i]
+          const base = i * 6
+          view[base] = row[0]
+          view[base + 1] = row[1]
+          view[base + 2] = row[2]
+          view[base + 3] = row[3]
+          view[base + 4] = row[4]
+          view[base + 5] = row[5]
+        }
+        return { buffer, count: rows.length }
+      })
+    }
+  )
+
   console.log('[IPC] Database handlers registered')
 }

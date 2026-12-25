@@ -66,6 +66,8 @@ const api = {
   // ----- 数据库: K线 -----
   getCandlesRange: (datasetId: number, fromTime: number, toTime: number) =>
     ipcRenderer.invoke(IPC.DB_GET_CANDLES_RANGE, datasetId, fromTime, toTime),
+  getCandlesBefore: (datasetId: number, beforeTime: number, limit?: number) =>
+    ipcRenderer.invoke(IPC.DB_GET_CANDLES_BEFORE, datasetId, beforeTime, limit),
   fetchBars: (datasetId: number, limit?: number) =>
     ipcRenderer.invoke(IPC.DB_FETCH_BARS, datasetId, limit),
 

@@ -19,6 +19,11 @@ import {
   timeframeSeconds,
   type Bar
 } from '@shared/utils/timeframe'
+import {
+  compactAggregate,
+  compactFromBuffer,
+  createLazyBarView
+} from '@shared/utils/compact-bars'
 import type { DatasetRow } from './download-store'
 import type { Drawing } from '@shared/types/drawing'
 import { seedPrivateMeta, type DrawingMetaMap } from '@shared/utils/drawing-scope'
@@ -77,6 +82,13 @@ function diagReplay(scope: string, msg: string): void {
 }
 /** perf：reloadHistory 请求序号，防止快速改设置时旧请求后返回覆盖新数据 */
 let reloadHistorySeq = 0
+/** BUG-1：紧凑 M1 底座引用（惰性视图的底层数据），供前置补载零对象拼接 */
+let rawCompactRef: Float64Array | null = null
+let prependHistorySeq = 0
+/** 十一轮 P2-1：在途锁，避免连续左拖重复发起相同区间的 SQLite 查询 */
+let isPrepending = false
+/** 单次向 SQLite 补载的 M1 根数（约 35 天，48B/根 ≈ 2.4MB） */
+const HISTORY_PAGE_M1 = 50000
 /** perf：openSession 请求序号，防止快速连点两个会话时旧会话的慢请求后返回覆盖新会话 */
 let openSessionSeq = 0
 export type { TradeWindow }
@@ -479,6 +491,12 @@ interface TrainingState {
   setTimeframe: (tf: string) => void
   /** 按当前的「训练前历史」设置重读 K 线，回放进度原地不动 */
   reloadHistory: () => Promise<void>
+  /** BUG-1：向左回看触及已加载最左端时，从 SQLite 前置补载更早一页历史，游标同步右移 */
+  prependHistory: () => Promise<boolean>
+  /** 数据集最早时间戳（秒）；>0 表示数据库仍有更早数据可补载 */
+  historyFirstTime: number
+  /** 是否真正补到数据集起始日（getCandlesBefore 返回空）；换会话/重读时重置 */
+  reachedHistoryStart: boolean
 
   setPlaying: (playing: boolean) => void
   togglePlay: () => void
@@ -1061,6 +1079,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   digits: 5,
   rawBars: [],
   bars: [],
+  historyFirstTime: 0,
+  reachedHistoryStart: false,
   partialBar: null,
   cursor: 0,
   cursorTime: 0,
@@ -1161,6 +1181,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     const opened = get().activeSession
     if (opened?.id === sessionId && get().bars.length > 0) return
     // 竞态守卫：快速连点会话时，序号只认最后一次点击；旧的慢请求即使后返回也直接丢弃
+    prependHistorySeq++ // 换会话时让在途历史补载失效
     const seq = ++openSessionSeq
     // 切到另一个会话前，先把当前会话的进度落库
     const prev = get().activeSession
@@ -1221,11 +1242,15 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         loadCrossRate(datasetsForRate, dataset.symbol ?? '', warmFrom, to)
       ])
       if (seq !== openSessionSeq) return // 主品种 K 线 / 汇率拉取期间又切了会话
-      const rawBars = range?.buffer
-        ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
-        : []
+      // 阶段 2：紧凑底座承接 IPC ArrayBuffer（零拷贝），不再常驻 72 万个 JS Bar 对象；
+      // 惰性视图让同步回放引擎零改动读取 rawBars。
+      const rawCompact = range?.buffer
+        ? compactFromBuffer(range.buffer as ArrayBuffer, Number(range.count) || 0)
+        : null
+      rawCompactRef = rawCompact
+      const rawBars = rawCompact ? createLazyBarView(rawCompact) : []
 
-      const bars = aggregateBars(rawBars, tf)
+      const bars = rawCompact ? compactAggregate(rawCompact, tf) : []
       /** 会话真正开始的那一根在数组里的下标（前面是预热 K 线，所以通常不是 0） */
       const startIndex = firstIndexAtOrAfter(bars, from)
       /**
@@ -1302,6 +1327,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         digits: getDigits(dataset.symbol ?? ''),
         rawBars,
         bars,
+        historyFirstTime: dataset.first_time ?? 0,
+        reachedHistoryStart: false,
         cursor,
         cursorTime,
         // 当前这根可能还没走完（在大周期上只算到 cursorTime），图表和价格都用它
@@ -1449,6 +1476,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
    * 只换数据窗口，持仓、画线、已平仓记录全按时间存，一概不动。
    */
   reloadHistory: async () => {
+    prependHistorySeq++ // 重读历史时让在途补载失效
     const seq = ++reloadHistorySeq
     const st = get()
     const session = st.activeSession
@@ -1463,11 +1491,13 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       const warmFrom = Math.max(dataset.first_time || from, from - warmupSeconds(tf))
       const range: any = await window.api.getCandlesRange(dataset.id, warmFrom, to)
       if (seq !== reloadHistorySeq) return // 被更新的请求取代
-      const nextRaw = range?.buffer
-        ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
-        : []
+      const nextCompact = range?.buffer
+        ? compactFromBuffer(range.buffer as ArrayBuffer, Number(range.count) || 0)
+        : null
+      rawCompactRef = nextCompact
+      const nextRaw = nextCompact ? createLazyBarView(nextCompact) : []
       if (nextRaw.length === 0) return
-      const nextBars = aggregateBars(nextRaw, tf)
+      const nextBars = nextCompact ? compactAggregate(nextCompact, tf) : []
       // 锚点用「精确回放时间」：数组前缀长度变了，下标必然跟着错位
       const now = get()
       const anchor = now.cursorTime || now.bars[now.cursor]?.time || 0
@@ -1477,6 +1507,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       set({
         rawBars: nextRaw,
         bars: nextBars,
+        historyFirstTime: dataset.first_time ?? 0,
+        reachedHistoryStart: false,
         cursor: nextCursor,
         initialCursor: nextInitial,
         initialTime: nextBars[nextInitial]?.time ?? 0,
@@ -1486,6 +1518,63 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       // 复核 2.3：过期请求失败时不覆盖全局 error
       if (seq !== reloadHistorySeq) return
       set({ error: e?.message ?? String(e) })
+    }
+  },
+
+  /**
+   * BUG-1：向左回看触及已加载最左端时，从 SQLite 前置补载更早一页 M1。
+   * 紧凑数组拼接 + 游标/初始游标同步右移，保证回放位置与光标时间一字不差；
+   * 返回是否真的补进了更早数据（false = 已到数据集起点）。
+   */
+  prependHistory: async () => {
+    if (isPrepending) return false
+    isPrepending = true
+    try {
+      const { activeSession, rawBars, bars, cursor, initialCursor, timeframe, historyFirstTime } = get()
+      if (!activeSession || rawBars.length === 0 || bars.length === 0 || !rawCompactRef) return false
+      const firstLoaded = rawBars[0]?.time ?? 0
+      if (firstLoaded <= 0) return false
+      if (historyFirstTime > 0 && firstLoaded <= historyFirstTime) {
+        set({ reachedHistoryStart: true })
+        return false
+      }
+
+      const seq = ++prependHistorySeq
+      // 防回归：桶边界严格 < cut（cut = bucketStart(firstLoaded, timeframe)），
+      // 不用 cut - 1，前置段与旧 bars[0] 绝不重复 1 根聚合 K 线
+      const cut = bucketStart(firstLoaded, timeframe)
+      const range = (await window.api.getCandlesBefore(
+        activeSession.dataset_id,
+        cut,
+        HISTORY_PAGE_M1
+      )) as any
+      if (seq !== prependHistorySeq) return false
+      const prepCompact = range?.buffer
+        ? compactFromBuffer(range.buffer as ArrayBuffer, Number(range.count) || 0)
+        : null
+      if (!prepCompact || prepCompact.length === 0) {
+        // 真正无更早 K 线：标记触底，避免 hasDbOlder 持续发起无效查询
+        set({ reachedHistoryStart: true })
+        return false
+      }
+
+      const oldCompact = rawCompactRef
+      const merged = new Float64Array(prepCompact.length + oldCompact.length)
+      merged.set(prepCompact, 0)
+      merged.set(oldCompact, prepCompact.length)
+      const prepBars = compactAggregate(prepCompact, timeframe)
+      if (prepBars.length === 0) return false
+      rawCompactRef = merged
+      const shift = prepBars.length
+      set({
+        rawBars: createLazyBarView(merged),
+        bars: prepBars.concat(bars),
+        cursor: cursor + shift,
+        initialCursor: initialCursor + shift
+      })
+      return true
+    } finally {
+      isPrepending = false
     }
   },
 
@@ -2407,3 +2496,5 @@ export function tradeWindowBlock(): string | null {
 if (import.meta.env.DEV) {
   ;(window as any).__rw_store = useTrainingStore
 }
+
+

@@ -13,6 +13,8 @@
 // ============================================================
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { usePaneDataWindow } from '../../hooks/use-pane-data-window'
+import { useTrainingStore } from '../../stores/training-store'
 import {
   createChart,
   CandlestickSeries,
@@ -259,13 +261,19 @@ interface Props {
   windowMeta?: {
     /** 数据集/会话身份：翻页不变、换数据变；用于区分"翻页保持视野"与"换数据归位" */
     identity?: string
+    /** 当前页标识（含窗口左界），翻页变化；用于防连环锚点随翻页重置 */
+    pageId?: string
     from: number
     to: number
     hasOlder: boolean
+    /** 右侧是否还有更新的已揭示数据（布尔，避免时间戳/下标单位混用，P1-1） */
+    hasNewer?: boolean
     windowBars: number
   } | null
   /** 视野接近窗口左界（距左界 < 20%）时回调，宿主据此 loadOlder 补更早数据 */
   onWindowNearLeft?: (() => void) | null
+  /** 视野接近当前窗口右界时回调，宿主据此 loadNewer 右补左删（P0-2） */
+  onWindowNearRight?: (() => void) | null
   /** 视野是否贴最新端（R5：false=用户回看中，宿主暂停窗口跟随右滑） */
   onWindowLiveEdge?: ((atLive: boolean) => void) | null
   /**
@@ -273,6 +281,12 @@ interface Props {
    * 仅浮窗窗口化模式传；分屏不传（全量数据无需补）。
    */
   onFocusOutOfWindow?: ((time: number) => void) | null
+  /** 阶段 3：主窗内分屏格子接入与浮窗同构的恒定窗口（浮窗外层已窗口化，不传） */
+  gridWindow?: boolean
+  /** BUG-1：数据库里是否还有早于已加载最左端的历史 */
+  hasDbOlder?: boolean
+  /** BUG-1：触及内存最左端时向 SQLite 补载更早历史 */
+  onNeedOlderHistory?: () => void
 }
 
 type Range = { from: number; to: number }
@@ -437,8 +451,12 @@ export function SecondaryChart({
   headerInsetLeft = 0,
   windowMeta = null,
   onWindowNearLeft = null,
+  onWindowNearRight = null,
   onWindowLiveEdge = null,
-  onFocusOutOfWindow = null
+  onFocusOutOfWindow = null,
+  gridWindow = false,
+  hasDbOlder = false,
+  onNeedOlderHistory
 }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const theme = useChartThemeStore((s) => s.theme ?? DEFAULT_CHART_THEME)
@@ -446,15 +464,14 @@ export function SecondaryChart({
 
   const hostRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  // A 方案：窗口边界检测用 ref 读最新 props，避免 tick effect 因 props 变化反复重建
+  /** 十二轮 P2-2：拖拽中延后翻页，与主图 pointerDownRef 对称 */
+  const pointerDownRef = useRef(false)
+  // A 方案：窗口边界检测用 ref 读最新有效窗口（见下方 effectiveWindowMeta 赋值）
   const windowMetaRef = useRef(windowMeta)
-  windowMetaRef.current = windowMeta
   /** 上次的数据集/会话身份：窗口化翻页时 rawBars 引用变但 identity 不变，不归位 */
   const prevIdentityRef = useRef<string | null>(null)
   const onWindowNearLeftRef = useRef(onWindowNearLeft)
-  onWindowNearLeftRef.current = onWindowNearLeft
   const onWindowLiveEdgeRef = useRef(onWindowLiveEdge)
-  onWindowLiveEdgeRef.current = onWindowLiveEdge
   const lastLiveEdgeRef = useRef(true)
   const chartRef = useRef<IChartApi | null>(null)
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -579,6 +596,14 @@ export function SecondaryChart({
   /** 上一批数据的第一根时间 / 根数：用来判断「只是最后一根在走」还是「换了一批」 */
   const firstTimeRef = useRef(0)
   const lenRef = useRef(0)
+  /**
+   * 四大问题·问题4：上一批灌给 LWC 的 bars（setData 之前保存）。
+   * 窗口化翻页到跨度上限后，左补1000根同时右裁1000根，bars.length 不再增长，
+   * 旧「按 bars.length 增量平移」失效，原样钉回旧索引会让画面每 600ms 瞬移 1000 根。
+   * 用时间锚点二分映射：取旧视野中心 K 线的时间，在新 bars 里查新下标，delta = newIdx - oldIdx，
+   * 无论左右裁剪多少都严格锁死用户正在看的那段行情。
+   */
+  const prevBarsRef = useRef<Bar[]>([])
   /**
    * 上一份 1 分钟源数据的引用。
    * 播放推进时 rawBars 是同一个数组；只有换会话 / 重新载入才会换引用 ——
@@ -723,7 +748,7 @@ export function SecondaryChart({
   const indPrevLenRef = useRef(0)
   const indStructureRef = useRef('')
 
-  const bars = useMemo(() => {
+  const fullBars = useMemo(() => {
     // 默认本次非追加：生成新快照对象（消费者读快照，不做清零）。
     const mark = (appended: boolean): void => {
       const prev = appendSnapRef.current
@@ -780,6 +805,53 @@ export function SecondaryChart({
     aggCacheRef.current = { raw: rawBars, tf: timeframe, end, bars: result }
     return result
   }, [rawBars, timeframe, revealTime, stepTf])
+
+  /**
+   * 阶段 3：主窗分屏格子与浮窗统一使用 usePaneDataWindow 恒定窗口。
+   * 在聚合后的显示周期上切片，窗口下游（时间锚点、nearLeft 左翻、指标灌数）
+   * 直接复用浮窗已验证的同一套逻辑；浮窗外层已是窗口切片，不重复切片。
+   */
+  const fullBarsRef = useRef(fullBars)
+  fullBarsRef.current = fullBars
+  // 十一轮 P0-1：identity 含 sessionId:datasetId 但不含 fullBars[0].time，
+  // 避免前置补载触发换会话重置/视野甩回最新
+  const sessionIdentity = useTrainingStore((s) => {
+    const a = s.activeSession
+    return a ? `${a.id}:${a.dataset_id}` : 'none'
+  })
+  const gridIdentity = `${sessionIdentity}:${paneId}:${timeframe}`
+  const gridWindowState = usePaneDataWindow({
+    bars: fullBars,
+    fullCount: fullBars.length,
+    identity: gridIdentity,
+    hasDbOlder,
+    onNeedOlderHistory
+  })
+  const bars = gridWindow && gridWindowState.win
+    ? fullBars.slice(gridWindowState.win.from, gridWindowState.win.to)
+    : fullBars
+  const effectiveWindowMeta = gridWindow && gridWindowState.win
+    ? {
+        identity: gridIdentity,
+        pageId: gridWindowState.win.pageId,
+        from: gridWindowState.win.from,
+        to: gridWindowState.win.to,
+        hasOlder: gridWindowState.win.hasOlder,
+        hasNewer: gridWindowState.win.hasNewer,
+        windowBars: gridWindowState.win.windowBars
+      }
+    : windowMeta
+  const effectiveNearLeft = gridWindow ? gridWindowState.loadOlder : onWindowNearLeft
+  // P0-2：分屏格子与独立浮窗统一支持右补左删
+  const effectiveNearRight = gridWindow ? gridWindowState.loadNewer : onWindowNearRight
+  const effectiveLiveEdge = gridWindow ? gridWindowState.setFollowLive : onWindowLiveEdge
+  const effectiveFocusOut = gridWindow ? gridWindowState.jumpToTime : onFocusOutOfWindow
+  windowMetaRef.current = effectiveWindowMeta
+  onWindowNearLeftRef.current = effectiveNearLeft
+  onWindowLiveEdgeRef.current = effectiveLiveEdge
+  const onWindowNearRightRef = useRef(effectiveNearRight)
+  onWindowNearRightRef.current = effectiveNearRight
+
   barsRef.current = bars
 
   // ---------- 建图 ----------
@@ -1590,6 +1662,27 @@ export function SecondaryChart({
   }, [redraw])
 
   /**
+   * 十二轮 P2-2：捕获拖拽起止，供 tick 的翻页守卫读取。
+   * capture 阶段先于画线库 stopPropagation；blur 兜底防松手事件丢失。
+   */
+  useEffect(() => {
+    const el = hostRef.current
+    const down = () => { pointerDownRef.current = true }
+    const up = () => { pointerDownRef.current = false }
+    el?.addEventListener('pointerdown', down, true)
+    window.addEventListener('pointerup', up, true)
+    window.addEventListener('pointercancel', up, true)
+    window.addEventListener('blur', up)
+    return () => {
+      el?.removeEventListener('pointerdown', down, true)
+      window.removeEventListener('pointerup', up, true)
+      window.removeEventListener('pointercancel', up, true)
+      window.removeEventListener('blur', up)
+      pointerDownRef.current = false
+    }
+  }, [])
+
+  /**
    * 什么时候重画 —— 与主图同一口径。
    *
    * lightweight-charts 不会为「价格轴自动缩放」发事件，而成交连线的 y 全靠价格轴换算 ——
@@ -1602,6 +1695,12 @@ export function SecondaryChart({
     let raf = 0
     let lastSig = ''
     let lastNearLeftAt = 0
+    let lastNearRightAt = 0
+    /** 问题4防连环：上次触发 loadOlder 时的视野左沿；只有视野确实继续向左才允许下一次补页 */
+    let lastTriggerFrom = Number.POSITIVE_INFINITY
+    /** BUG-2 防连环：上次触发 loadNewer 时的视野右沿 */
+    let lastTriggerTo = Number.NEGATIVE_INFINITY
+    let lastTriggerPageId = ''
     const tick = (): void => {
       const chart = chartRef.current
       const series = seriesRef.current
@@ -1631,21 +1730,67 @@ export function SecondaryChart({
         // A 方案：视野接近已加载窗口左界（<20%）时通知宿主补更早数据。
         // 用逻辑索引判断（lr.from 相对窗口根数），与周期/时间单位无关。
         const liveCb = onWindowLiveEdgeRef.current
+        const wm = windowMetaRef.current
         const totalBars = barsRef.current.length
-        const nowLive = !lr || !Number.isFinite(lr.to) || (totalBars > 0 && lr.to >= totalBars - 3)
+        const rawLive = !lr || !Number.isFinite(lr.to) || (totalBars > 0 && lr.to >= totalBars - 3)
+        // P1-1：用布尔 hasNewer 判定，彻底消除 wm.to（浮窗为秒级时间戳 / 分屏为下标）单位混用
+        const nowLive = rawLive && (!wm || wm.hasNewer === false)
         if (liveCb && nowLive !== lastLiveEdgeRef.current) {
           lastLiveEdgeRef.current = nowLive
           liveCb(nowLive)
         }
-        const wm = windowMetaRef.current
         const cb = onWindowNearLeftRef.current
         if (wm && cb && lr && Number.isFinite(lr.from)) {
+          // 换会话/换窗口/翻页后重置防连环锚点，否则新窗口的 lr.from 可能永远不小于旧值，
+          // 或左翻补进 1000 根后视野右移（100→1100），下次左拖到 350 时仍被旧锚点 100 卡住
+          const pageKey = `${wm.identity ?? ''}:${wm.pageId ?? ''}`
+          if (pageKey !== lastTriggerPageId) {
+            lastTriggerPageId = pageKey
+            lastTriggerFrom = Number.POSITIVE_INFINITY
+            lastTriggerTo = Number.NEGATIVE_INFINITY
+          }
+          if (lr.to < lastTriggerTo - 100) lastTriggerTo = Number.NEGATIVE_INFINITY
+          // 同页内向右拉回（刚完成翻页右移或用户向右平移）也顺手解除旧锚点，
+          // 让下一次左拖贴近左界能正常补页；不会导致无人操作连环补页（仍受 600ms + 左界阈值约束）
+          if (lr.from > lastTriggerFrom + 100) {
+            lastTriggerFrom = Number.POSITIVE_INFINITY
+          }
           const now = performance.now()
-          // 600ms 节流：用户持续贴左界时以 ~1.6 页/秒连续补（能一路回看），又不至于风暴。
-          // 不再过滤 hasOlder：到头时也要通知宿主（hook 据此弹"已到数据起点"提示）。
-          if (now - lastNearLeftAt > 600 && lr.from <= wm.windowBars * 0.2) {
+          /**
+           * 四大问题·问题4：主动缩小看全局时禁止自动左翻。
+           * 旧逻辑只看 lr.from <= wm.windowBars*0.2，用户缩小看全局时 lr.from 变小也会触发，
+           * 叠加「到跨度上限后左补右裁、平移失效」形成每 600ms 瞬移一页的失控。
+           * 可见跨度已达当前窗口 80% 以上时停止自动补页（再补只会裁剪右端、看不到更多历史）。
+           */
+          const visibleSpan = lr.to - lr.from
+          const isZoomedOutFull = totalBars > 0 && visibleSpan >= totalBars * 0.8
+          // 防连环：只有视野确实比上次触发时更靠左才允许下一次补页，杜绝无人操作时自己滑走
+          const movedLeft = lr.from < lastTriggerFrom - 1
+          // 十二轮 P2-2：拖拽中跳过翻页，松手后下一帧再补，避免与视野还原抢写
+          if (
+            !pointerDownRef.current &&
+            !isZoomedOutFull &&
+            movedLeft &&
+            now - lastNearLeftAt > 600 &&
+            lr.from <= wm.windowBars * 0.2
+          ) {
             lastNearLeftAt = now
+            lastTriggerFrom = lr.from
             cb()
+          } else if (
+            !pointerDownRef.current &&
+            !isZoomedOutFull &&
+            lr.to > lastTriggerTo + 1 &&
+            now - lastNearRightAt > 600 &&
+            lr.to >= totalBars - wm.windowBars * 0.2
+          ) {
+            // BUG-2：分屏格子在历史区间内向右平滑补载（右补左删）
+            const rightCb = onWindowNearRightRef.current
+            if (rightCb && wm.hasNewer) {
+              lastNearRightAt = now
+              lastTriggerTo = lr.to
+              rightCb()
+            }
           }
         }
       }
@@ -2294,10 +2439,10 @@ export function SecondaryChart({
 
     // A 方案窗口化：目标交易不在当前数据窗口时，indexAtTime 会钳位到窗口边缘，
     // 直接定位会落到错误位置。先请宿主把窗口平移到目标时间（替换式取数，窗口恒定）。
-    if (onFocusOutOfWindow && windowMetaRef.current) {
+    if (effectiveFocusOut && windowMetaRef.current) {
       const t = trade.entryTime
       if (t < list[0].time || t > list[list.length - 1].time) {
-        onFocusOutOfWindow(t)
+        effectiveFocusOut(t)
         return // 不标记 done，等补数据后 bars 更新重跑本 effect
       }
     }
@@ -2328,7 +2473,7 @@ export function SecondaryChart({
       redrawRef.current()
       requestAnimationFrame(() => redrawRef.current())
     })
-  }, [focusedTrade?.id, focusSeq, bars, onFocusOutOfWindow])
+  }, [focusedTrade?.id, focusSeq, bars, effectiveFocusOut])
 
   /**
    * 手动「归位」：只有收到 recenterSeq 的那个窗口把视野拉回最新一根。
@@ -2615,6 +2760,8 @@ export function SecondaryChart({
     const prev = ts.getVisibleLogicalRange()
     // 更新前的根数：判断「本窗视野是否还贴着最新」要用旧口径比，别用刚写进去的新长度
     const prevLen = lenRef.current
+    // 问题4：setData 前保存旧 bars，供窗口化翻页做时间锚点映射
+    const prevBars = prevBarsRef.current
     // bug16③：切周期（timeframe 变化）也算换数据——rawBars 是同一份 M1 源，引用不变，
     // 旧判定会漏掉切周期，导致旧逻辑范围套在新周期数据上（K 线挤最左、右侧大片空白）
     const tfChanged = prevTfRef.current !== timeframe
@@ -2640,6 +2787,7 @@ export function SecondaryChart({
     // 灌数据本身也会触发一次 range 回调，先静音，别把它当成用户操作推给主图
     muteRef.current.self = performance.now() + SYNC_MUTE_MS
     series.setData(bars.map((b) => toCandle(b)))
+    prevBarsRef.current = bars
 
     if (!prev || freshChart || datasetChanged) {
       /**
@@ -2699,18 +2847,29 @@ export function SecondaryChart({
       return
     }
     /**
-     * A 方案窗口化：浮窗回看翻页（loadOlder 在左侧补进 PAGE_STEP 根）后，
-     * 新 bars 比旧的长，逻辑索引整体右移。若视野仍钉在旧索引，用户看到的行情会
-     * 跳到更早那段（或表现为"卡住拖不动"）。这里按新增根数 delta 右移视野——
-     * 与回放推进同款平移，保持用户正在看的行情段不变，从而能无缝继续往历史拖。
-     * 判定：窗口化(wm) + 非换会话(已排除 datasetChanged) + 左侧确实补进了根数。
+     * 四大问题·问题4（时间锚点二分平移）：
+     * 浮窗回看翻页（loadOlder）后，旧做法按 bars.length 增量平移，只在「左侧补进且右侧不裁」
+     * 时成立；一旦缩到窗口跨度上限，loadOlder 左补 1000 根同时右裁约 1000 根，
+     * bars.length 不再增长，平移失效 → 原样钉回旧逻辑索引，而索引 0 已前移 1000 根，
+     * 画面每 600ms 向历史瞬移一页直到撞上数据起点。
+     *
+     * 改为时间锚点：取 setData 前视野中心那根 K 线的时间戳，在新 bars 中二分查新下标，
+     * delta = newIdx - oldIdx，按 delta 平移视野。无论左侧补多少、右侧裁多少、
+     * bars.length 变长/变短/不变，视野都严格锁死在同一段行情上。
      */
-    if (wm && !datasetChanged && bars.length > prevLen && !justFocused) {
-      const delta = bars.length - prevLen
-      const target = { from: prev.from + delta, to: prev.to + delta }
-      pinLogicalRange(target)
-      requestAnimationFrame(() => pinLogicalRange(target))
-      return
+    if (wm && !datasetChanged && !justFocused && prevBars.length > 0 && bars.length > 0) {
+      const oldIdx = Math.max(0, Math.min(prevBars.length - 1, Math.round((prev.from + prev.to) / 2)))
+      const anchorTime = prevBars[oldIdx]?.time
+      if (anchorTime != null) {
+        const newIdx = indexAtTime(bars, anchorTime)
+        const delta = newIdx - oldIdx
+        if (delta !== 0) {
+          const target = { from: prev.from + delta, to: prev.to + delta }
+          pinLogicalRange(target)
+          requestAnimationFrame(() => pinLogicalRange(target))
+          return
+        }
+      }
     }
     /**
      * 刚点过订单定位（含窗口外的 jumpToTime 换窗）时，定位 effect 已经把视野摆到

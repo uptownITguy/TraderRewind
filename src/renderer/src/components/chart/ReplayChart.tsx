@@ -25,6 +25,9 @@ import {
   type WhitespaceData
 } from 'lightweight-charts'
 import { usePriceAxisZoom, followPriceOnReveal } from '../../hooks/usePriceAxisZoom'
+import { usePaneDataWindow } from '../../hooks/use-pane-data-window'
+import { useTrainingStore } from '../../stores/training-store'
+import { useMarketIndicatorsWorker } from '../../hooks/use-market-indicators-worker'
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
   overlayLines as calcOverlayLines,
@@ -60,7 +63,7 @@ import {
   nextCrosshairSource
 } from './chart-crosshair'
 import type { ToolKind } from './drawing-toolbar-groups'
-import { timeframeSeconds } from '@shared/utils/timeframe'
+import { indexAtTime, timeframeSeconds } from '@shared/utils/timeframe'
 import type { MouseEventParams } from 'lightweight-charts'
 import { AutoScaleButton } from './AutoScaleButton'
 import { useDrawingProperties } from './drawing-properties/useDrawingProperties'
@@ -624,7 +627,7 @@ const FUTURE_GROW_STEP = 2000
  * 不设上限就等于把「无限」交给用户的手指 —— M1 上一分钟一根，拖久了数组会把内存吃干。
  * 50000 根在 M1 上是约 35 天的连续分钟，实际操作中撞不到。
  */
-const FUTURE_AHEAD_MAX = 50000
+const FUTURE_AHEAD_MAX = 5000
 
 /**
  * 方案A（降频全量）：常规回放推进时，未来占位序列最多每 100ms 全量重铺一次。
@@ -726,6 +729,75 @@ export function ReplayChart({
   const pointerDownAtRef = useRef(0)
   /** 上一次主图是不是选中窗口；从副窗切回主图时要做一次全量 setData */
   const activeRef = useRef(true)
+
+  /**
+   * 阶段 1：主窗恒定窗口喂数。
+   * store 仍持有全量 bars（指标按全量精确计算后切片，误差严格 0），
+   * 但喂给 LWC 的 K 线/指标线始终限制在 [win.from, win.to) 内，缩放/拖拽 O(窗口)。
+   */
+  const fullCount = Math.min(bars.length, cursor + 1)
+  // BUG-6：身份含 sessionId / datasetId，避免同数据集同周期不同会话串用旧 override
+  const sessionIdentity = useTrainingStore((s) => {
+    const a = s.activeSession
+    return a ? `${a.id}:${a.dataset_id}` : 'none'
+  })
+  // 十一轮 P0-1：identity 绝不能含 bars[0].time —— 前置补载会让首根时间变早，
+  // 若混入身份会被误判为换会话而重置 override、弹回最新（平移分支成死代码）
+  const paneIdentity = `${sessionIdentity}:${timeframe}`
+  // BUG-1：数据库里是否还有早于已加载最左端的历史 K 线
+  const hasDbOlder = useTrainingStore((s) =>
+    !s.reachedHistoryStart &&
+    s.historyFirstTime > 0 &&
+    s.rawBars.length > 0 &&
+    (s.rawBars[0]?.time ?? 0) > s.historyFirstTime
+  )
+  const prependHistory = useTrainingStore((s) => s.prependHistory)
+  const { win: paneWin, loadOlder, loadNewer, jumpToTime, setFollowLive } = usePaneDataWindow({
+    bars,
+    fullCount,
+    identity: paneIdentity,
+    hasDbOlder,
+    onNeedOlderHistory: () => { void prependHistory() }
+  })
+  const fullCountRef = useRef(fullCount)
+  fullCountRef.current = fullCount
+  const winFrom = paneWin?.from ?? 0
+  const winTo = paneWin?.to ?? fullCount
+  const winCount = Math.max(0, winTo - winFrom)
+  /** 喂给 LWC 的窗口切片（视图，不复制 Bar 对象） */
+  const viewBars = useMemo(() => bars.slice(winFrom, winTo), [bars, winFrom, winTo])
+  const viewBarsRef = useRef(viewBars)
+  viewBarsRef.current = viewBars
+  const winFromRef = useRef(winFrom)
+  winFromRef.current = winFrom
+  const winToRef = useRef(winTo)
+  winToRef.current = winTo
+  const paneWinRef = useRef(paneWin)
+  paneWinRef.current = paneWin
+
+  // 阶段 2：全量指标递推在 Web Worker，主线程只消费窗口切片
+  const partialKeyForWorker = partialBar
+    ? `${partialBar.time}:${partialBar.close}:${partialBar.high}:${partialBar.low}`
+    : ''
+  const workerSliceSignature = `${winFrom}:${winTo}:${fullCount}:${partialKeyForWorker}`
+  // 阶段 2：theme 必须稳定引用，否则每次渲染都会触发 Worker setIndicators 重算
+  const workerTheme = useMemo(
+    () => ({ upColor: theme.upColor, downColor: theme.downColor }),
+    [theme.upColor, theme.downColor]
+  )
+  const workerSlices = useMarketIndicatorsWorker({
+    bars,
+    overlays,
+    subPanes,
+    theme: workerTheme,
+    winFrom,
+    winTo,
+    visibleCount: fullCount,
+    partialBar: partialBar ?? null
+  })
+  // signature 末尾含 configVersion，用前缀比对窗口/游标/partialBar 是否匹配
+  const workerReady =
+    workerSlices != null && workerSlices.signature.startsWith(`${workerSliceSignature}:v`)
 
   const containerRef = useRef<HTMLDivElement>(null)
   /** 最外层容器：用来量「主图指标图例占了多高」（提示条要排在它下面） */
@@ -836,6 +908,9 @@ export function ReplayChart({
 
   const prevLenRef = useRef(0)
   const prevBarsRef = useRef<Bar[] | null>(null)
+  /** 阶段 1：上次灌给 LWC 的窗口左下标与窗口切片，供时间锚点二分平移 */
+  const prevWinFromRef = useRef(0)
+  const prevViewBarsRef = useRef<Bar[]>([])
   const dragRef = useRef<'sl' | 'tp' | 'risk' | null>(null)
   /** V25：拖线锁死恢复函数（每个图表实例一份），供 blur / 切周期兜底调用 */
   const restoreInteractionRef = useRef<(() => void) | null>(null)
@@ -953,14 +1028,17 @@ export function ReplayChart({
     step: 0,
     lastIndex: 0
   })
-  const barsRef = useRef<Bar[]>(bars)
+  /** 窗口切片引用：坐标映射 / 画线桥 / 未来占位都按当前喂给 LWC 的窗口算 */
+  const barsRef = useRef<Bar[]>(viewBars)
+  barsRef.current = viewBars
   useEffect(() => {
-    barsRef.current = bars
-    if (bars.length === 0) {
+    if (viewBars.length === 0) {
       rangeRef.current = { first: 0, last: 0, step: 0, lastIndex: 0 }
       return
     }
-    const lastIndex = Math.min(cursor, bars.length - 1)
+    // 阶段 1：rangeRef 改用窗口切片口径（逻辑下标 0 = winFrom），
+    // 供双击复位、未来占位外推、画线锚点夹取统一使用。
+    const lastIndex = viewBars.length - 1
     /**
      * 「一根 K 线多长」按最近两根算。
      *
@@ -968,14 +1046,14 @@ export function ReplayChart({
      * 会被开头的午休 / 隔夜缺口带偏，越往右画偏得越多。
      */
     const prevIndex = Math.max(0, lastIndex - 1)
-    const recentStep = bars[lastIndex].time - bars[prevIndex].time
+    const recentStep = viewBars[lastIndex].time - viewBars[prevIndex].time
     rangeRef.current = {
-      first: bars[0].time,
-      last: bars[lastIndex].time,
-      step: recentStep > 0 ? recentStep : bars.length > 1 ? bars[1].time - bars[0].time : 0,
+      first: viewBars[0].time,
+      last: viewBars[lastIndex].time,
+      step: recentStep > 0 ? recentStep : viewBars.length > 1 ? viewBars[1].time - viewBars[0].time : 0,
       lastIndex
     }
-  }, [bars, cursor])
+  }, [viewBars])
 
   // 重绘函数存 ref，供各处调用而不引起依赖变化
   const redrawRef = useRef<() => void>(() => undefined)
@@ -1176,6 +1254,14 @@ export function ReplayChart({
 
   const overlayData = useMemo(() => {
     const out: { key: string; uid: string; slot: string; color: string; values: Series }[] = []
+    if (workerReady && workerSlices) {
+      // Worker 返回的是窗口局部切片（长度 = winCount），与全量计算结果逐点相等
+      for (const [key, line] of Object.entries(workerSlices.overlay)) {
+        const uid = key.split(':')[0]
+        out.push({ key, uid, slot: '', color: line.color ?? '#ffffff', values: line.values })
+      }
+      return out
+    }
     for (const inst of overlays) {
       // 点了小眼睛就不画线（也不建 series），参数还留着
       if (inst.hidden) continue
@@ -1212,10 +1298,32 @@ export function ReplayChart({
       }
     }
     return out
-  }, [calcBars, overlays])
+  }, [workerReady, workerSlices, calcBars, overlays])
 
   const subPaneData = useMemo(
     () => {
+      if (workerReady && workerSlices) {
+        return workerSlices.subPaneMeta.map((meta) => ({
+          uid: meta.uid,
+          view: {
+            id: meta.id,
+            title: meta.title,
+            format: meta.format,
+            guides: meta.guides as SubPaneView['guides'],
+            series: meta.series.map((s) => {
+              const key = `${meta.uid}:${s.key}`
+              const line = workerSlices.subPane[key]
+              return {
+                key: s.key,
+                type: s.type,
+                color: s.color,
+                values: line?.values ?? [],
+                colors: line?.colorList
+              }
+            })
+          } as SubPaneView
+        }))
+      }
       // 复核新发现P0：主图副图指标此前每根 K 线都全量重算，这里接入尾部增量
       // （与 SecondaryChart 同方案），仅纯追加且签名一致时走 tail，否则全量。
       const themeSig = `${theme.upColor}|${theme.downColor}`
@@ -1283,7 +1391,7 @@ export function ReplayChart({
           return { uid: inst.uid, view }
         })
     },
-    [calcBars, subPanes, theme.upColor, theme.downColor]
+    [workerReady, workerSlices, calcBars, subPanes, theme.upColor, theme.downColor]
   )
 
   /**
@@ -2115,21 +2223,25 @@ export function ReplayChart({
     const chart = chartRef.current
     if (!series || !chart) return
 
-    const visibleCount = Math.min(bars.length, cursor + 1)
+    // 阶段 1：LWC 只持有当前窗口切片；指标计算仍走全量 bars（误差严格 0）
+    const visibleCount = winCount
     if (visibleCount <= 0) {
       series.setData([])
       futureSeriesRef.current?.setData([])
       prevLenRef.current = 0
+      prevWinFromRef.current = 0
+      prevViewBarsRef.current = []
       prevBarsRef.current = bars
       return
     }
 
     const sameDataset = prevBarsRef.current === bars
+    const winShifted = winFrom !== prevWinFromRef.current
     // 从副窗切回主图：增量 update 可能留下一段没重画的空洞，强制做一次全量 setData
     const becameActive = active && !activeRef.current
     activeRef.current = active
     const appendedOne =
-      !becameActive && sameDataset && visibleCount === prevLenRef.current + 1
+      !becameActive && sameDataset && !winShifted && visibleCount === prevLenRef.current + 1
 
     /**
      * 默认视图右侧留多少根空白。
@@ -2187,7 +2299,7 @@ export function ReplayChart({
        */
       const prevIdx = visibleCount - 2
       if (prevIdx >= 0) {
-        const prev = bars[prevIdx]
+        const prev = viewBars[prevIdx]
         series.update({
           time: prev.time as UTCTimestamp,
           open: prev.open,
@@ -2196,7 +2308,7 @@ export function ReplayChart({
           close: prev.close
         })
       }
-      const bar = partialBar ?? bars[cursor]
+      const bar = (winTo === fullCount && partialBar) || viewBars[visibleCount - 1]
       series.update({
         time: bar.time as UTCTimestamp,
         open: bar.open,
@@ -2208,7 +2320,7 @@ export function ReplayChart({
       const data: CandlestickData[] = []
       for (let i = 0; i < visibleCount; i++) {
         // 最后一根可能只走到一半（大周期上切过来时）：画截断版，别把未来的收盘价露出来
-        const b = i === visibleCount - 1 && partialBar ? partialBar : bars[i]
+        const b = i === visibleCount - 1 && winTo === fullCount && partialBar ? partialBar : viewBars[i]
         data.push({
           time: b.time as UTCTimestamp,
           open: b.open,
@@ -2241,8 +2353,8 @@ export function ReplayChart({
         let to: number
 
         if (prevWindow) {
-          from = logicalOfTime(bars, visibleCount, prevWindow.from)
-          to = logicalOfTime(bars, visibleCount, prevWindow.to)
+          from = logicalOfTime(viewBars, visibleCount, prevWindow.from)
+          to = logicalOfTime(viewBars, visibleCount, prevWindow.to)
           // 这段窗口在新周期上超出了已有数据（比如往右拖过一点）就贴住末尾，整体左移
           if (to > maxTo) {
             const shift = to - maxTo
@@ -2278,17 +2390,36 @@ export function ReplayChart({
       }
     }
 
+    /**
+     * 窗口平移（左补右删 / 跟随右滑）时，用时间锚点二分把视野锁死在同一段行情：
+     * 取旧窗口视野中心那根 K 线的时间，在新窗口里查新下标，delta = newIdx - oldIdx。
+     * 即使左补 1000、右裁 1000 导致窗口长度不变，视野也不会瞬移一页。
+     */
+    const prevViewBars = prevViewBarsRef.current
+    let anchorDelta = 0
+    if (
+      sameDataset && !tfChanged && winShifted && prevLogical &&
+      prevViewBars.length > 0 && viewBars.length > 0
+    ) {
+      const oldIdx = Math.max(0, Math.min(prevViewBars.length - 1,
+        Math.round((prevLogical.from + prevLogical.to) / 2)))
+      const anchorTime = prevViewBars[oldIdx].time
+      const newIdx = indexAtTime(viewBars, anchorTime)
+      anchorDelta = newIdx - oldIdx
+    }
+
     prevLenRef.current = visibleCount
+    prevWinFromRef.current = winFrom
+    prevViewBarsRef.current = viewBars
     prevBarsRef.current = bars
     /**
      * 主图推进后重铺未来时间点：占位的时间要接着最后一根往后排。
      *
      * 注意：重铺会让时间轴末端跟着最后一根后移，即使 rightOffset 不变，
      * 画面也会整体右移一格 —— 所以下面紧接着要把视野钉回原位。
-     * 换数据 / 换周期时重置回设置值：上一份数据上拖出来的几十万根未来
-     * 跟这份数据无关，留着只会让占位点到很远的过去或未来去。
+     * 换数据 / 换周期 / 窗口平移时重置回设置值，避免未来占位接到旧窗口末端。
      */
-    refreshFuture(tfChanged || !sameDataset)
+    refreshFuture(tfChanged || !sameDataset || winShifted)
 
     /**
      * 同一次回放里的数据推进：把视野按“是否贴边”摆回去。
@@ -2311,16 +2442,17 @@ export function ReplayChart({
 
     if (sameDataset && !tfChanged && prevLogical && !pointerDownRef.current) {
       const delta = Math.max(0, visibleCount - prevLen)
-      const shift = wasAtLiveEdge ? delta : 0
+      // 窗口平移优先用时间锚点 delta；否则按原逻辑贴边跟随新增根数
+      const shift = winShifted ? anchorDelta : (wasAtLiveEdge ? delta : 0)
       const target = { from: prevLogical.from + shift, to: prevLogical.to + shift }
       /**
        * 贴边时至少给最新一根留一段未来空白。
        *
        * 以前这里只是原样平移：如果主图之前被副窗的“右端=最后一根”同步过，
        * 平移后仍然贴着右边框，最新一根没有呼吸空间。这里按视窗宽度补 6%
-       * （夹在 5~30 根），只在贴边时做；用户翻到历史区不会被动。
+       * （夹在 5~30 根），只在贴边且未回看时做；用户翻到历史区不会被动。
        */
-      if (wasAtLiveEdge) {
+      if (wasAtLiveEdge && !(winShifted && paneWin && !paneWin.following)) {
         const span = target.to - target.from
         const minPad = Math.max(5, Math.min(30, Math.round(span * 0.06)))
         const minTo = visibleCount - 1 + minPad
@@ -2347,6 +2479,79 @@ export function ReplayChart({
     redrawRef.current()
   }, [bars, cursor, partialBar, active])
 
+  /**
+   * 阶段 1：主窗窗口跟随 / 左翻补载（V2 §3.3 规则 3~5）。
+   * 与浮窗 SecondaryChart 同口径：贴右端恢复跟随；贴左界 20% 且非缩小看全局时
+   * 触发 loadOlder（左补右删 + 时间锚点锁视野）；缩小 ≥80% 拦截自动左翻防跑飞。
+   */
+  useEffect(() => {
+    let raf = 0
+    let lastNearLeftAt = 0
+    let lastNearRightAt = 0
+    let lastTriggerFrom = Number.POSITIVE_INFINITY
+    let lastTriggerTo = Number.NEGATIVE_INFINITY
+    let lastTriggerPageId = ''
+    let lastLiveEdge = true
+    const tick = () => {
+      const chart = chartRef.current
+      const wm = paneWinRef.current
+      if (chart && wm) {
+        const lr = chart.timeScale().getVisibleLogicalRange()
+        const totalBars = viewBarsRef.current.length
+        // BUG-4：边沿判断 + 窗口真含最新一根才解除回看锁，避免过渡帧误弹回右端
+        const nowLive = !lr || !Number.isFinite(lr.to) || (totalBars > 0 && lr.to >= totalBars - 3)
+        if (nowLive !== lastLiveEdge) {
+          lastLiveEdge = nowLive
+          if (nowLive && wm.to >= fullCountRef.current) setFollowLive(true)
+        }
+        if (lr && Number.isFinite(lr.from) && Number.isFinite(lr.to)) {
+          // 翻页或用户向右/向左拉回时重置防连环锚点（问题 4 边界修复 + BUG-2 对称）
+          if (wm.pageId !== lastTriggerPageId) {
+            lastTriggerPageId = wm.pageId
+            lastTriggerFrom = Number.POSITIVE_INFINITY
+            lastTriggerTo = Number.NEGATIVE_INFINITY
+          }
+          if (lr.from > lastTriggerFrom + 100) lastTriggerFrom = Number.POSITIVE_INFINITY
+          if (lr.to < lastTriggerTo - 100) lastTriggerTo = Number.NEGATIVE_INFINITY
+          const visibleSpan = lr.to - lr.from
+          const isZoomedOutFull = totalBars > 0 && visibleSpan >= totalBars * 0.8
+          const movedLeft = lr.from < lastTriggerFrom - 1
+          const movedRight = lr.to > lastTriggerTo + 1
+          const now = performance.now()
+          // P1-2：拖拽中跳过翻页（setData 会立刻执行但视野还原会被 pointerDownRef 跳过 → 跳格），
+          // 松手后下一帧再补页
+          if (
+            !pointerDownRef.current &&
+            !isZoomedOutFull &&
+            movedLeft &&
+            now - lastNearLeftAt > 600 &&
+            lr.from <= wm.windowBars * 0.2 &&
+            wm.hasOlder
+          ) {
+            lastNearLeftAt = now
+            lastTriggerFrom = lr.from
+            loadOlder()
+          } else if (
+            !pointerDownRef.current &&
+            !isZoomedOutFull &&
+            movedRight &&
+            now - lastNearRightAt > 600 &&
+            lr.to >= totalBars - wm.windowBars * 0.2 &&
+            wm.hasNewer
+          ) {
+            // BUG-2：历史区间内向右平滑补载（右补左删），不再直接弹回最新
+            lastNearRightAt = now
+            lastTriggerTo = lr.to
+            loadNewer()
+          }
+        }
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [loadOlder, loadNewer, setFollowLive])
+
   // ---------- 设置里改了「未来」根数：只重铺占位点，不重建图表 ----------
   const prevFutureBarsRef = useRef(theme.futureBars)
   useEffect(() => {
@@ -2361,6 +2566,7 @@ export function ReplayChart({
   // （perf 修复：原先此 ref 声明在灌数 effect 前，重建 effect 依赖误带 overlayData/subPaneData，
   //   每推进一根 K 线就重建全部 series，紧接着灌数又误判 appended 只 update 尾部 → 指标闪烁/丢线）
   const indPrevLenRef = useRef(0)
+  const indPrevWinFromRef = useRef(0)
   const indStructureRef = useRef('')
   useEffect(() => {
     const chart = chartRef.current
@@ -2485,21 +2691,29 @@ export function ReplayChart({
   // ---------- 指标 series：只灌数据 ----------
   // 增量灌数状态：纯末尾追加时只 update 尾部，不再对每条线整表 setData。
   useEffect(() => {
-    const visibleCount = Math.min(bars.length, cursor + 1)
-    const timeAt = (i: number): UTCTimestamp => bars[i].time as UTCTimestamp
+    // 阶段 1：指标值来自全量精确序列（严格与全量一致），只把窗口段切给 LWC
+    const visibleCount = winCount
+    const timeAt = (w: number): UTCTimestamp => viewBars[w].time as UTCTimestamp
+    // Worker 切片是窗口局部（长度 = winCount），主线程兜底路径是全量（按 winFrom 偏移）
+    const valAt = (values: Series, w: number): number | null =>
+      values.length === visibleCount ? values[w] : values[winFrom + w]
+    const colorAt = (colors: (string | undefined)[] | undefined, w: number): string | undefined => {
+      if (!colors) return undefined
+      return colors.length === visibleCount ? colors[w] : colors[winFrom + w]
+    }
 
     const toLineData = (values: Series): (LineData | WhitespaceData)[] => {
       const out: (LineData | WhitespaceData)[] = []
-      for (let i = 0; i < visibleCount; i++) {
-        const v = values[i]
-        out.push(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
+      for (let w = 0; w < visibleCount; w++) {
+        const v = valAt(values, w)
+        out.push(v == null ? { time: timeAt(w) } : { time: timeAt(w), value: v })
       }
       return out
     }
 
-    // 纯追加判定：calcBars 确认末尾加一根 + 结构签名不变 + 上次长度有效。
-    // 追加时更新 [prevLen-1, visibleCount)：上一根 partialBar 变成完整值 + 新增一根。
+    // 纯追加判定：窗口左界未变 + 末尾加一根 + 结构签名不变 + 上次长度有效。
     const appended =
+      winFrom === indPrevWinFromRef.current &&
       calcAppendSnapRef.current.appended &&
       indPrevLenRef.current > 1 &&
       visibleCount > indPrevLenRef.current &&
@@ -2510,9 +2724,9 @@ export function ReplayChart({
       const s = indicatorRefs.current.get(line.key) as ISeriesApi<'Line'> | undefined
       if (!s) continue
       if (appended) {
-        for (let i = tailFrom; i < visibleCount; i++) {
-          const v = line.values[i]
-          s.update(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
+        for (let w = tailFrom; w < visibleCount; w++) {
+          const v = valAt(line.values, w)
+          s.update(v == null ? { time: timeAt(w) } : { time: timeAt(w), value: v })
         }
       } else {
         s.setData(toLineData(line.values))
@@ -2525,33 +2739,33 @@ export function ReplayChart({
         if (!api) continue
         if (ser.type === 'hist') {
           if (appended) {
-            for (let i = tailFrom; i < visibleCount; i++) {
-              const v = ser.values[i]
-              const color = ser.colors?.[i]
+            for (let w = tailFrom; w < visibleCount; w++) {
+              const v = valAt(ser.values, w)
+              const color = colorAt(ser.colors, w)
               const pt =
                 v == null
-                  ? { time: timeAt(i) }
+                  ? { time: timeAt(w) }
                   : color
-                    ? { time: timeAt(i), value: v, color }
-                    : { time: timeAt(i), value: v }
+                    ? { time: timeAt(w), value: v, color }
+                    : { time: timeAt(w), value: v }
               ;(api as ISeriesApi<'Histogram'>).update(pt)
             }
           } else {
             const data: HistogramData[] = []
-            for (let i = 0; i < visibleCount; i++) {
-              const v = ser.values[i]
+            for (let w = 0; w < visibleCount; w++) {
+              const v = valAt(ser.values, w)
               if (v == null) continue
-              const color = ser.colors?.[i]
-              data.push(color ? { time: timeAt(i), value: v, color } : { time: timeAt(i), value: v })
+              const color = colorAt(ser.colors, w)
+              data.push(color ? { time: timeAt(w), value: v, color } : { time: timeAt(w), value: v })
             }
             ;(api as ISeriesApi<'Histogram'>).setData(data)
           }
         } else {
           const ls = api as ISeriesApi<'Line'>
           if (appended) {
-            for (let i = tailFrom; i < visibleCount; i++) {
-              const v = ser.values[i]
-              ls.update(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
+            for (let w = tailFrom; w < visibleCount; w++) {
+              const v = valAt(ser.values, w)
+              ls.update(v == null ? { time: timeAt(w) } : { time: timeAt(w), value: v })
             }
           } else {
             ls.setData(toLineData(ser.values))
@@ -2561,9 +2775,10 @@ export function ReplayChart({
     }
 
     indPrevLenRef.current = visibleCount
+    indPrevWinFromRef.current = winFrom
     indStructureRef.current = indicatorStructure
     redrawRef.current()
-  }, [indicatorStructure, overlayData, subPaneData, bars, cursor])
+  }, [indicatorStructure, overlayData, subPaneData, winFrom, winTo, viewBars])
 
   // ---------- 入场 / SL / TP 价格线（每一笔持仓一组） ----------
   useEffect(() => {
@@ -2825,10 +3040,19 @@ export function ReplayChart({
      * 双周期分屏时每个窗口都做同一件事：各自按自己的 150 根把成交框住，
      * 纵向各自 autoscale；不再只由「选中的那个窗口」跳过去、别的窗口等同步。
      */
+    // 阶段 1：目标交易不在当前窗口时先原子换窗，再在下一帧按窗口内坐标定位
+    if (
+      viewBars.length > 0 &&
+      (focusedTrade.entryTime < viewBars[0].time ||
+        focusedTrade.entryTime > viewBars[viewBars.length - 1].time)
+    ) {
+      jumpToTime(focusedTrade.entryTime)
+      return
+    }
     const range = focusLogicalRange({
-      total: bars.length,
-      // 可见上限：回放没走完时就是游标那根，不许把未来露出来
-      lastRevealed: revealIndex ?? bars.length - 1,
+      total: winCount,
+      // 可见上限：窗口内最后一根（回放没走完时不许把未来露出来）
+      lastRevealed: winCount - 1,
       idxIn: timeToLogical(focusedTrade.entryTime),
       idxOut: timeToLogical(focusedTrade.exitTime)
     })
@@ -2839,7 +3063,7 @@ export function ReplayChart({
       chart.timeScale().setVisibleLogicalRange(range)
     }
     redrawRef.current()
-  }, [focusedTrade?.id, focusSeq, bars.length, revealIndex, timeToLogical, t])
+  }, [focusedTrade?.id, focusSeq, winCount, viewBars, jumpToTime, timeToLogical, t])
 
   // ---------- 交互：画线 + SL/TP 拖拽 ----------
   useEffect(() => {
