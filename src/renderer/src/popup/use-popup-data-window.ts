@@ -217,8 +217,10 @@ export function usePopupDataWindow(input: Input): Result {
     }
     const seq = ++reqSeqRef.current
     loadingRef.current = true
+    // 与 loadNewer 的 PAGE_STEP 步长对称：单次仅取 1000 根（IPC 体积降约 56%），
+    // getCandlesBefore 按真实根数倒序扫描，跨任意长度断档仍一次命中
     void window.api
-      .getCandlesBefore(datasetId, cur.from, popupWindowBars + WARMUP_BARS)
+      .getCandlesBefore(datasetId, cur.from, PAGE_STEP)
       .then((range: any) => {
         if (seq !== reqSeqRef.current) return
         const older: Bar[] = range?.buffer
