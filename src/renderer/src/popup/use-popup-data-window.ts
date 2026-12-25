@@ -85,6 +85,8 @@ export function usePopupDataWindow(input: Input): Result {
   const popupLookaheadBars = useChartThemeStore((s) => s.theme?.popupLookaheadBars ?? DEFAULT_CHART_THEME.popupLookaheadBars)
 
   const [windowRawBars, setWindowRawBars] = useState<Bar[]>([])
+  /** 十四轮 P0-1：与 windowRawBars 同步的 ref，供 loadOlder 拼接旧窗口段 */
+  const windowRawBarsRef = useRef<Bar[]>([])
   const [meta, setMeta] = useState<DataWindowMeta | null>(null)
 
   const rangeRef = useRef<{ from: number; to: number }>({ from: 0, to: 0 })
@@ -136,6 +138,7 @@ export function usePopupDataWindow(input: Input): Result {
       )
       const hasNewer = to < targetRight
       const pageId = `${datasetId}:${Math.round(actualFrom / stepSec)}:${timeframe}`
+      windowRawBarsRef.current = bars
       setWindowRawBars(bars)
       setMeta({
         pageId,
@@ -166,6 +169,7 @@ export function usePopupDataWindow(input: Input): Result {
         })
         .catch(() => {
           if (seq !== reqSeqRef.current) return
+          windowRawBarsRef.current = []
           setWindowRawBars([])
           setMeta(null)
         })
@@ -221,23 +225,34 @@ export function usePopupDataWindow(input: Input): Result {
           ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
           : []
         if (older.length === 0) {
-          // 真正无更早 K 线：以空结果作为到头依据，替代原来的猜测判断
-          applyWindow(cur.from, cur.to, [], true)
+          // 十四轮 P0-2：真正无更早 K 线时保留当前画面不清空，仅标记到头并提示一次
+          hasOlderRef.current = false
+          if (!atStartRef.current) {
+            atStartRef.current = true
+            onDataStartRef.current?.()
+          }
+          setMeta((prev) => (prev ? { ...prev, hasOlder: false } : prev))
           return
         }
-        const actualFrom = older[0].time
-        // perf（窗口恒定）：右界跟着左移，避免一路左拖把整个数据集塞进内存/LWC
-        const maxSpanSec = (popupWindowBars + WARMUP_BARS + PAGE_STEP) * stepSec
-        const to = cur.to - actualFrom > maxSpanSec ? actualFrom + maxSpanSec : cur.to
+        // 十四轮 P0-1：older 全部严格早于 cur.from，必须与旧窗口拼接保留重叠段，
+        // 否则时间锚点二分会找不到原视野中心 K 线而硬跳一整页
+        const prevBars = windowRawBarsRef.current
+        const maxBars = popupWindowBars + WARMUP_BARS + PAGE_STEP
+        const merged = older.concat(prevBars)
+        const trimmed = merged.length > maxBars ? merged.slice(0, maxBars) : merged
+        const actualFrom = trimmed[0].time
+        const actualTo = trimmed[trimmed.length - 1].time
+        // meta.to 与实际末根严格一致；窗口恒定有界，不累积内存
         applyWindow(
           actualFrom,
-          to,
-          older,
+          actualTo,
+          trimmed,
           firstTime > 0 ? actualFrom <= firstTime : false
         )
       })
       .catch(() => {
         if (seq !== reqSeqRef.current) return
+        windowRawBarsRef.current = []
         setWindowRawBars([])
         setMeta(null)
       })
