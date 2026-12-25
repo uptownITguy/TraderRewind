@@ -167,13 +167,13 @@ export function focusLogicalRange({
   // 这笔单在游标之后（或压根不属于这一段），宁可不定位也不许把未来露出来
   if (Math.round(idxIn) > last) return null
 
-  // 以「开→平」的中点为锚点，让成交连线落在屏幕水平中央。
-  // 旧逻辑只在订单跨度 <= 130 根时才用中点，跨度更大的单子退回以开仓为锚，
-  // 结果平仓端被挤出屏幕、连线只露出一半甚至完全看不到（浮窗窗口化时更明显）。
-  // 现在无论订单多长都以中点为锚：跨度超过一屏时至少保证连线中心在屏幕中央，
-  // 两端各露出一部分，而不是只盯着开仓那一头。
+  // 锚点选择（问题二方案A）：
+  // - 短单（跨度 <= 一屏 FOCUS_VISIBLE_BARS 根）：用开仓 idxIn 为锚，让开仓 K 线
+  //   落在屏幕中央——用户点订单时最关心的是"开仓那一根在哪"。
+  // - 长单（跨度 > 一屏）：用开→平中点为锚，否则平仓端会被挤出屏幕、连线只露一半。
+  //   跨度超过一屏时无法两端都居中，至少保证连线中心在屏幕中央、两端各露一部分。
   let anchor = idxIn
-  if (idxOut != null && idxOut > idxIn) {
+  if (idxOut != null && idxOut > idxIn && idxOut - idxIn > FOCUS_VISIBLE_BARS) {
     anchor = (idxIn + idxOut) / 2
   }
 

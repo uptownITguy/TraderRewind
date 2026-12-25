@@ -85,10 +85,13 @@ export function PopupApp(): React.JSX.Element {
   /** R5：视野是否贴最新端；false=用户回看中，hook 暂停窗口跟随右滑 */
   const [atLiveEdge, setAtLiveEdge] = useState(true)
   const { windowRawBars: rawBars, meta: dataWindowMeta, loadOlder, jumpToTime } = usePopupDataWindow({
+    sessionId: snapshot?.sessionId ?? null,
     datasetId: snapshot?.datasetId ?? null,
     timeframe: tf,
     revealTime: snapshot?.revealTime ?? 0,
     barsLast: snapshot?.barsLast ?? 0,
+    // 数据集起点：跨周末/节假日缺口时用它判"到头"，不靠 bars[0].time > from+2 推测（会误报）
+    firstTime: snapshot?.barsFirst ?? 0,
     atLiveEdge,
     onDataStart: () => showToastRef.current(t('popup.dataStartReached'))
   })
@@ -956,6 +959,15 @@ export function PopupApp(): React.JSX.Element {
         headerInsetLeft={toolbarW}
         headerExtra={
           <div className="flex items-center gap-1.5">
+            {/* 定版调整：「指标」按钮挪到「播放」按钮之前，样式/功能/其他布局不变 */}
+            <IndicatorMenuButton
+              targetLabel={t('training.popupPane')}
+              overlays={overlays}
+              subPanes={subPanes}
+              onAdd={onAddLocalIndicator}
+              paneId={PANE_ID}
+              windowId={PANE_ID}
+            />
             {/* 回放控件（与主窗同款）：浮窗此前只有快捷键，这里补上按钮 */}
             <div className="flex items-center gap-1">
               <button
@@ -991,7 +1003,7 @@ export function PopupApp(): React.JSX.Element {
             </div>
             {/* 倍速：全局真源在主窗，点选经 ReplayCommand.setSpeed 同步所有窗 */}
             <div className="flex shrink-0 items-center gap-0.5 rounded bg-[var(--surface-2)] p-0.5">
-              {[1, 2, 5, 10].map((sp) => (
+              {[1, 2, 5, 10, 20, 50].map((sp) => (
                 <button
                   key={sp}
                   type="button"
@@ -1007,14 +1019,6 @@ export function PopupApp(): React.JSX.Element {
                 </button>
               ))}
             </div>
-            <IndicatorMenuButton
-              targetLabel={t('training.popupPane')}
-              overlays={overlays}
-              subPanes={subPanes}
-              onAdd={onAddLocalIndicator}
-              paneId={PANE_ID}
-              windowId={PANE_ID}
-            />
           </div>
         }
         headerFavoriteBar={

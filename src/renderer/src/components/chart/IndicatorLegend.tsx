@@ -157,13 +157,12 @@ export function IndicatorLegend({
       pending = null
       if (!param) return
       if (param.time === undefined || !param.point || !param.seriesData) {
-        setValues(null)
+        setValues((prev) => (prev === null ? prev : null))
         return
       }
 
-      // 顺手校正一次 pane 顶边距（窗口缩放后不用等 ResizeObserver）
-      const nextTops = measureTops()
-      if (nextTops) setTops((prev) => (prev.join(',') === nextTops.join(',') ? prev : nextTops))
+      // 二轮复核 A：measureTops() 已从鼠标热路径移出——pane 顶边距由上方
+      // useEffect + ResizeObserver 负责（结构/尺寸变化时算），这里不再每帧读 panes().getHeight()。
 
       const next: Record<string, number | null> = {}
       for (const row of rows) {
@@ -173,7 +172,17 @@ export function IndicatorLegend({
           next[seg.key] = typeof item?.value === 'number' ? item.value : null
         }
       }
-      setValues(next)
+      // 浅对比：同一根 K 线内垂直移动鼠标时各线数值不变，跳过 React 重渲染
+      setValues((prev) => {
+        if (!prev) return next
+        const pk = Object.keys(prev)
+        const nk = Object.keys(next)
+        if (pk.length !== nk.length) return next
+        for (const k of nk) {
+          if (prev[k] !== next[k]) return next
+        }
+        return prev
+      })
     }
 
     const onMove = (param: MouseEventParams): void => {
@@ -187,7 +196,7 @@ export function IndicatorLegend({
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current)
       rafRef.current = null
     }
-  }, [chart, rows, getSeries, measureTops])
+  }, [chart, rows, getSeries])
 
   if (rows.length === 0) return null
 

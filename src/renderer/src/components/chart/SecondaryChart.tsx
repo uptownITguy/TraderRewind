@@ -48,10 +48,8 @@ import {
 } from '@shared/utils/timeframe'
 import {
   indicatorTitle,
-  macd as calcMacd,
   overlayLines as calcOverlayLines,
   overlayLinesTail as calcOverlayLinesTail,
-  rsi as calcRsi,
   subPaneView as calcSubPaneView,
   subPaneViewTail as calcSubPaneViewTail,
   type IndicatorInstance,
@@ -298,6 +296,13 @@ const FOCUS_SYNC_MUTE_MS = 400
 /** 第一次落图 / 换回测集时，默认给多少根 K 线的视野 */
 const DEFAULT_VISIBLE_BARS = 80
 /**
+ * 问题①：视野右端允许越过数据末位的最多根数（= pinLogicalRange 钳位放行的留白）。
+ * 与 BR-EDGE / 方案C 的 minPad 上限（Math.min(30, ...)）保持一致——回放贴边推进时
+ * target.to = 数据末位 + minPad，钳位必须放行这段留白，否则最新 K 线会被拉回贴死价格轴。
+ * 换窗竞态的旧大索引超出量远大于 30，仍会被钳位砍掉，不会复发「只剩 2 根」。
+ */
+const PLAYBACK_RIGHT_PAD = 30
+/**
  * 「最新一根」右侧预留大约多少**时间**。
  *
  * 两个作用：
@@ -504,6 +509,16 @@ export function SecondaryChart({
   const crosshairRemoteRef = useRef<{ time: number; source: string; span: number } | null>(null)
   const crosshairIdRef = useRef(nextCrosshairSource())
   const crosshairRafRef = useRef(0)
+  /**
+   * 二轮复核后实测修复：收到别人的广播 → 程序化 setCrosshairPosition 会触发本窗
+   * crosshairMove，若不再挡一道，onSync 会把这次「回声」再广播出去，形成循环——
+   * 表现是所有图（含鼠标所在格）都亮起竖带且跳动。收到广播时设静默窗，
+   * onSync 在静默窗内跳过广播，从根上断掉回声链。
+   */
+  const crosshairEchoMuteRef = useRef(0)
+  /** 三轮复核 2.1：广播 effect 闭包不含 timeframe，用随渲染同步的 ref 取最新周期 */
+  const timeframeRef = useRef(timeframe)
+  timeframeRef.current = timeframe
   const onDrawingsChangeRef = useRef(onDrawingsChange)
   onDrawingsChangeRef.current = onDrawingsChange
   const onToolChangeRef = useRef(onToolChange)
@@ -698,15 +713,25 @@ export function SecondaryChart({
    * 不再每次对数万根 M1 全量切片+聚合。后退（end 变小）/换数据/换周期走全量。
    */
   const aggCacheRef = useRef<{ raw: Bar[]; tf: string; end: number; bars: Bar[] } | null>(null)
-  const barsAppendedRef = useRef(false)
+  // P2-3：纯追加由「递增代号 + 只读快照」标记，取代一次性布尔标志。
+  // 每次 bars 计算生成一个新快照 { gen, appended }：纯追加时 gen++、appended=true；
+  // 非追加（后退/换数据/换周期）gen 不变、appended=false。
+  // 消费者一律读快照（纯读），不再靠某个 effect 事后把共享布尔清成 false
+  // ——消除跨 effect 的时序耦合，StrictMode 双跑/顺序调整都不会误判。
+  const appendSnapRef = useRef<{ gen: number; appended: boolean }>({ gen: 0, appended: false })
   /** bug15②：指标 series 增量 update 用——上一次灌数据的 bars 长度与结构签名 */
   const indPrevLenRef = useRef(0)
   const indStructureRef = useRef('')
 
   const bars = useMemo(() => {
-    barsAppendedRef.current = false
+    // 默认本次非追加：生成新快照对象（消费者读快照，不做清零）。
+    const mark = (appended: boolean): void => {
+      const prev = appendSnapRef.current
+      appendSnapRef.current = { gen: appended ? prev.gen + 1 : prev.gen, appended }
+    }
     if (rawBars.length === 0) {
       aggCacheRef.current = null
+      mark(false)
       return []
     }
     let end: number
@@ -717,6 +742,7 @@ export function SecondaryChart({
       end = rawBars[cut] && rawBars[cut].time <= revealTime ? cut + 1 : 0
       if (end <= 0) {
         aggCacheRef.current = null
+        mark(false)
         return []
       }
     } else {
@@ -726,7 +752,8 @@ export function SecondaryChart({
 
     const cache = aggCacheRef.current
     if (cache && cache.raw === rawBars && cache.tf === timeframe && cache.end === end) {
-      return cache.bars // 同桶内推进：结果与上次完全相同，零重算复用
+      mark(false) // 同桶内推进：bars 引用不变，结果与上次完全相同
+      return cache.bars
     }
     if (
       cache &&
@@ -744,11 +771,12 @@ export function SecondaryChart({
       const head = tailFrom === 0 ? [] : cache.bars.slice(0, -1)
       const tailAgg = aggregateBars(rawBars.slice(tailFrom, end), timeframe)
       const result = head.concat(tailAgg)
-      barsAppendedRef.current = true
+      mark(true)
       aggCacheRef.current = { raw: rawBars, tf: timeframe, end, bars: result }
       return result
     }
     const result = aggregateBars(rawBars.slice(0, end), timeframe)
+    mark(false)
     aggCacheRef.current = { raw: rawBars, tf: timeframe, end, bars: result }
     return result
   }, [rawBars, timeframe, revealTime, stepTf])
@@ -794,13 +822,13 @@ export function SecondaryChart({
          * 交给库自己推的话，所有窗口都会跟着动 —— 步进一根，别的窗口的视野就被改了。
          */
         shiftVisibleRangeOnNewBar: false,
-        // bug15③：TradingView 式刻度 —— 日界「周一 2026-08-31」（去逗号），时刻 HH:mm
+        // 坐标轴刻度口径与主图 ReplayChart.fmtTickMark 一致：日界只留年月日（去星期，用户拍板），时刻 HH:mm
+        // 星期只留在十字线标签（localization.timeFormatter）里，符合 bug15③ 验收口径
         tickMarkFormatter: (time: Time, type: TickMarkType): string => {
           const parts = tzPartsFromSec(Number(time), useTimezoneStore.getState().effective)
           const p = (n: number): string => String(n).padStart(2, '0')
           if (type === TickMarkType.DayOfMonth) {
-            const wd = t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')
-            return `${wd} ${parts.year}-${p(parts.month)}-${p(parts.day)}`
+            return `${parts.year}-${p(parts.month)}-${p(parts.day)}`
           }
           return `${p(parts.hour)}:${p(parts.minute)}`
         }
@@ -1036,7 +1064,7 @@ export function SecondaryChart({
   // ---------- 指标计算（和主图同一套：只依赖当前窗口已聚合的 bars） ----------
   /**
    * bug15②：指标尾部增量缓存（uid → 上一份输出的 values/colors/递推状态）。
-   * bars 为「前缀一致的追加」（barsAppendedRef 标记）时走尾部重算；其余全量。
+   * bars 为「前缀一致的追加」（appendSnapRef 只读快照标记）时走尾部重算；其余全量。
    * paramsSig/themeSig 防参数与主题变更后误用旧缓存。
    */
   const overlayTailRef = useRef<Map<string, IndicatorTailPrev & { paramsSig: string }>>(new Map())
@@ -1057,7 +1085,7 @@ export function SecondaryChart({
           bars,
           inst.params,
           inst.colors,
-          barsAppendedRef.current && cache && cache.paramsSig === paramsSig ? cache : null
+          appendSnapRef.current.appended && cache && cache.paramsSig === paramsSig ? cache : null
         ) ?? calcOverlayLines(inst.id as OverlayId, bars, inst.params, inst.colors)
       overlayTailRef.current.set(inst.uid, {
         barsLen: bars.length,
@@ -1091,7 +1119,10 @@ export function SecondaryChart({
             inst.params,
             { upColor: theme.upColor, downColor: theme.downColor },
             inst.colors,
-            barsAppendedRef.current && cache && cache.paramsSig === paramsSig && cache.themeSig === themeSig
+            appendSnapRef.current.appended &&
+            cache &&
+            cache.paramsSig === paramsSig &&
+            cache.themeSig === themeSig
               ? cache
               : null
           )
@@ -1105,36 +1136,27 @@ export function SecondaryChart({
             rsiState = tail.rsiState
             macdState = tail.macdState
           } else {
+            // perf（P1-1）：一次 calcSubPaneView 同时产出 view 与 rsi/macd 递推状态。
+            // 旧代码在这里先算一遍 view，再为拿 state 把 calcRsi/calcMacd 各算一遍（重复计算）。
+            // 复核新发现：必须预置子对象——stateOut?.macdState 若为 undefined，
+            // macd/rsi 内部不写入，种子恒为空、增量永远不命中（此前一直全量重算）。
+            const seedState: {
+              rsiState: { avgGain: number; avgLoss: number }
+              macdState: { emaFast: number; emaSlow: number; dea: number; seen: number }
+            } = {
+              rsiState: { avgGain: 0, avgLoss: 0 },
+              macdState: { emaFast: 0, emaSlow: 0, dea: 0, seen: 0 }
+            }
             view = calcSubPaneView(
               inst.id as SubPaneId,
               bars,
               inst.params,
               { upColor: theme.upColor, downColor: theme.downColor },
-              inst.colors
+              inst.colors,
+              seedState
             )
-            // 全量路径顺手种下 rsi/macd 的递推状态，下一次推进就能走增量
-            if (view.id === 'rsi') {
-              const period = Math.max(1, Math.round(Number(inst.params?.period ?? 14)))
-              const st: { avgGain: number; avgLoss: number } = { avgGain: 0, avgLoss: 0 }
-              calcRsi(bars, period, st)
-              rsiState = st
-            }
-            if (view.id === 'macd') {
-              const st: { emaFast: number; emaSlow: number; dea: number; seen: number } = {
-                emaFast: 0,
-                emaSlow: 0,
-                dea: 0,
-                seen: 0
-              }
-              calcMacd(
-                bars,
-                Math.max(1, Math.round(Number(inst.params?.fast ?? 12))),
-                Math.max(2, Math.round(Number(inst.params?.slow ?? 26))),
-                Math.max(1, Math.round(Number(inst.params?.signal ?? 9))),
-                st
-              )
-              macdState = st
-            }
+            rsiState = seedState.rsiState ?? null
+            macdState = seedState.macdState ?? null
           }
           subTailRef.current.set(inst.uid, {
             barsLen: bars.length,
@@ -1356,12 +1378,12 @@ export function SecondaryChart({
     }
 
     /**
-     * bug15②：增量追加（bars 前缀一致，barsAppendedRef 由聚合缓存标记）——
+     * bug15②：增量追加（bars 前缀一致，由 appendSnapRef 只读快照标记）——
      * 只 update [prevLen-1, len)（上一根已完成桶的值变了 + 新桶），不再对每条
      * 指标线整表 setData。结构变化/后退/换数据仍走全量 setData。
      */
     const appended =
-      barsAppendedRef.current &&
+      appendSnapRef.current.appended &&
       indPrevLenRef.current > 1 &&
       bars.length > indPrevLenRef.current &&
       indStructureRef.current === indicatorStructure
@@ -1505,6 +1527,9 @@ export function SecondaryChart({
     )
     ctx.restore()
   }, [])
+  // 问题②：定位落位后用 ref 触发强制重绘（避免 effect 闭包拿到旧 redraw）。
+  const redrawRef = useRef(redraw)
+  redrawRef.current = redraw
 
   /**
    * bug15③：跨图十字线联动 —— 十字线模式下广播悬停时刻（rAF 节流），
@@ -1512,19 +1537,29 @@ export function SecondaryChart({
    */
   useEffect(() => {
     if (!chartApi) return
+    // 二轮复核 C：用 pending 保留「最新一帧」的时刻——原写法在 rAF 预约中直接
+    // return，会丢掉后来的鼠标事件、广播出本帧最早那根 K 线，导致快速扫动骤停时
+    // 其他窗高亮带停在上一根。改为随时更新 pending，rAF 只消费最新值。
+    let pendingCrossTime: number | null = null
     const onSync = (param: MouseEventParams): void => {
       if (!crosshairModeRef.current) return
+      // 修复：清除广播（鼠标离开，time=null）无条件放行，否则其他窗竖条清不掉。
+      // 静默窗只挡「有时刻的回声」。
+      const clearing = param.time == null
+      if (!clearing && performance.now() < crosshairEchoMuteRef.current) return
+      pendingCrossTime = clearing ? null : Number(param.time)
       if (crosshairRafRef.current) return
       crosshairRafRef.current = requestAnimationFrame(() => {
         crosshairRafRef.current = 0
-        const t = param.time != null ? Number(param.time) : null
         // bug15③：广播「悬停时刻 + 本窗周期宽度」，接收方圈出整段对应 K 线
-        publishCrosshair(t, crosshairIdRef.current, timeframeSeconds(timeframe))
+        publishCrosshair(pendingCrossTime, crosshairIdRef.current, timeframeSeconds(timeframeRef.current))
       })
     }
     chartApi.subscribeCrosshairMove(onSync)
     const offRemote = subscribeCrosshair((time, source, span) => {
       if (source === crosshairIdRef.current) return
+      // 收到别人的广播：将触发本窗程序化设十字线，先设静默窗挡住随之而来的回声广播
+      crosshairEchoMuteRef.current = performance.now() + 50
       crosshairRemoteRef.current = time == null ? null : { time, source, span }
       redraw()
     })
@@ -1655,6 +1690,15 @@ export function SecondaryChart({
     /** 谁被我程序化设过十字线：短时间里它报上来的 crosshairMove 都是回声 */
     const mute = { self: 0, main: 0 }
     const GUARD_MS = 50
+    /**
+     * 二轮复核 B：双向十字线同步加 rAF 合并——高回报率鼠标一帧内会来多次
+     * crosshairMove，同步做 coordinateToPrice + setCrosshairPosition 会拖影卡顿。
+     * 事件回调里立即设 mute（回声保护时序不变）+ 存最新 param，每帧只处理一次。
+     */
+    let selfRaf = 0
+    let mainRaf = 0
+    let pendingSelf: MouseEventParams | null = null
+    let pendingMain: MouseEventParams | null = null
 
     /** 鼠标位置 → 该传给对方的「时间」。优先用图表算好的 time，取不到再从 x 反推。 */
     const timeAt = (
@@ -1669,29 +1713,52 @@ export function SecondaryChart({
 
     const onSelf = (param: MouseEventParams): void => {
       if (performance.now() < mute.self) return
-      const ts = chart.timeScale()
-      const t2 = timeAt(param, ts)
-      const price = param.point ? series.coordinateToPrice(param.point.y) : null
-      mute.main = performance.now() + GUARD_MS
-      if (t2 == null || price == null) {
-        // 鼠标离开 / 停在空白处：另一边的十字线也要一起消失
-        mainChart.clearCrosshairPosition()
-        return
-      }
-      mainChart.setCrosshairPosition(Number(price), t2, mainSeries)
+      mute.main = performance.now() + GUARD_MS // 回声保护立即生效，不等 rAF
+      pendingSelf = param
+      if (selfRaf) return
+      selfRaf = requestAnimationFrame(() => {
+        selfRaf = 0
+        const p = pendingSelf
+        pendingSelf = null
+        if (!p) return
+        // 三轮复核 2.2：真正设十字线前再续一次 mute，抗掉帧（事件回调那次可能已过期）
+        mute.main = performance.now() + GUARD_MS
+        // 注意：这里不设 crosshairEchoMuteRef——onSelf 是「用户在本窗移动」触发的，
+        // 若在这里设 echo mute 会把本窗 onSync 的正常广播吞掉，导致其他格子竖带迟钝（实测回归）。
+        const ts = chart.timeScale()
+        const t2 = timeAt(p, ts)
+        const price = p.point ? series.coordinateToPrice(p.point.y) : null
+        if (t2 == null || price == null) {
+          // 鼠标离开 / 停在空白处：另一边的十字线也要一起消失
+          mainChart.clearCrosshairPosition()
+          return
+        }
+        mainChart.setCrosshairPosition(Number(price), t2, mainSeries)
+      })
     }
 
     const onMain = (param: MouseEventParams): void => {
       if (performance.now() < mute.main) return
-      const ts = mainChart.timeScale()
-      const t2 = timeAt(param, ts)
-      const price = param.point ? mainSeries.coordinateToPrice(param.point.y) : null
       mute.self = performance.now() + GUARD_MS
-      if (t2 == null || price == null) {
-        chart.clearCrosshairPosition()
-        return
-      }
-      chart.setCrosshairPosition(Number(price), t2, series)
+      pendingMain = param
+      if (mainRaf) return
+      mainRaf = requestAnimationFrame(() => {
+        mainRaf = 0
+        const p = pendingMain
+        pendingMain = null
+        if (!p) return
+        // 三轮复核 2.2：真正设十字线前续期 mute，抗掉帧
+        mute.self = performance.now() + GUARD_MS
+        // 注意：不设 crosshairEchoMuteRef（同 onSelf，避免吞掉本窗正常广播导致竖带迟钝）
+        const ts = mainChart.timeScale()
+        const t2 = timeAt(p, ts)
+        const price = p.point ? mainSeries.coordinateToPrice(p.point.y) : null
+        if (t2 == null || price == null) {
+          chart.clearCrosshairPosition()
+          return
+        }
+        chart.setCrosshairPosition(Number(price), t2, series)
+      })
     }
 
     chart.subscribeCrosshairMove(onSelf)
@@ -1700,6 +1767,8 @@ export function SecondaryChart({
     return () => {
       chart.unsubscribeCrosshairMove(onSelf)
       mainChart.unsubscribeCrosshairMove(onMain)
+      if (selfRaf) cancelAnimationFrame(selfRaf)
+      if (mainRaf) cancelAnimationFrame(mainRaf)
       // 拆掉的时候把留在对方身上的十字线擦干净，否则关掉副窗会留一根线挂在那儿
       mute.main = performance.now() + GUARD_MS
       try {
@@ -2247,6 +2316,18 @@ export function SecondaryChart({
     focusAtRef.current = performance.now()
     // V28/D3：归位只挪时间轴，不碰价格轴缩放模式（Auto/Manual 由 A 按钮与用户操作决定）
     chart.timeScale().setVisibleLogicalRange(range)
+    /**
+     * 问题②：窗口外换窗定位后强制重绘成交连线。
+     * 根因：换窗会先灌入新 bars（barsRef.current 更新），定位 effect 再设视野；
+     * 但每帧指纹循环里 redraw 可能在「bars 还是旧的 / 视野还没落定」时先跑了一次，
+     * 用旧 bars 算出错误的 trade mapping；之后视野与 focused.id 都不再变，指纹稳定，
+     * redraw 不再触发 → 连线一直不显示（实测第一次点订单无连线、第二次才出现）。
+     * 这里在视野设好后连续两帧强制 redraw，确保用新 bars + 新视野重画一次。
+     */
+    requestAnimationFrame(() => {
+      redrawRef.current()
+      requestAnimationFrame(() => redrawRef.current())
+    })
   }, [focusedTrade?.id, focusSeq, bars, onFocusOutOfWindow])
 
   /**
@@ -2408,7 +2489,13 @@ export function SecondaryChart({
      * 换窗/换数据竞态时，旧的大索引（如 2175）会被钉到只有 1239 根的新数据上，
      * 画面只剩边缘 2 根、右侧全空。这里统一按数据末端钳位，保证任何调用方
      * （主图同步 / delta 平移 / 原样钉死 / 定位）都不会把视野摆到数据之外。
-     * 允许右侧留白以维持"最新一根贴边"的观感（沿用调用方已算好的 pad）。
+     *
+     * 问题①修复：右侧允许保留一段留白（PLAYBACK_RIGHT_PAD），因为回放贴边推进
+     * 时 BR-EDGE / 方案C 会把 target.to 算成「数据末位 + minPad(5~30)」。旧实现
+     * 只要 to > maxIdx 就砍到 maxIdx，把这段留白吃掉，导致最新 K 线永远贴死
+     * 右侧价格轴（实测：补到 1721 后下一帧 prev.to 又回到数据末位 1702）。
+     * 现在只砍「超过末位 + 允许留白」的真正越界，例如换窗旧索引 2175 落到
+     * 1239 根数据（超 930+ 根）仍会被砍回，不会复发「只剩 2 根」。
      */
     const series = seriesRef.current
     const dataLen = series ? series.data().length : 0
@@ -2417,9 +2504,11 @@ export function SecondaryChart({
       const maxIdx = dataLen - 1 // 最后一根的逻辑索引
       const span = to - from
       if (span > 0) {
-        // 右端越过数据末端：整体左移，跨度不变（与 focusLogicalRange 同口径）
-        if (to > maxIdx) {
-          to = maxIdx
+        // 右端越过「数据末位 + 允许留白」：整体左移，跨度不变（与 focusLogicalRange 同口径）
+        // 留白上限取 30（= BR-EDGE/方案C 的 minPad 上限），确保合法留白不被砍
+        const allowedMaxTo = maxIdx + PLAYBACK_RIGHT_PAD
+        if (to > allowedMaxTo) {
+          to = allowedMaxTo
           from = to - span
           if (from < 0) { to -= from; from = 0 }
         }
@@ -2475,11 +2564,11 @@ export function SecondaryChart({
       sameHead &&
       prevLenFast > 0 &&
       prevLenFast < bars.length &&
-      barsAppendedRef.current &&
+      appendSnapRef.current.appended &&
       prevRawBarsRef.current === rawBars
     ) {
       for (let i = prevLenFast - 1; i < bars.length; i++) series.update(toCandle(bars[i]))
-      barsAppendedRef.current = false
+      // P2-3：不再清零共享标志——快照由 bars 计算时生成、只读，天然无时序耦合
       probePriceRef.current = tail.close
       firstTimeRef.current = head
       lenRef.current = bars.length
@@ -2559,7 +2648,9 @@ export function SecondaryChart({
        * 落到末尾，就会把刚摆好的视野覆盖掉（实测连线偏 892 根、第二次点才出现）。
        * 400ms 内只灌数据、不动视野，让定位结果保留。
        */
-      if (performance.now() < focusAtRef.current + FOCUS_SYNC_MUTE_MS) return
+      if (performance.now() < focusAtRef.current + FOCUS_SYNC_MUTE_MS) {
+        return
+      }
       // 新数据：落回最新一根，保留用户原来的根数（第一次就给默认根数）
       const span = prev ? prev.to - prev.from : DEFAULT_VISIBLE_BARS
       const next = latestLogicalRange(bars.length - 1, span, latestRightPad(timeframe))
@@ -2574,12 +2665,19 @@ export function SecondaryChart({
     const selfDriving = playingRef.current && activeRef.current
     const followMainLive = followRef.current && mainAtLiveEdge()
     /**
+     * 问题②：定位静默窗。刚点过订单（含窗口外 jumpToTime 换窗）时，定位 effect 已把
+     * 视野摆到开仓K线；换窗回填那一帧 prev 还是旧视野（贴着最新端），若此时走贴边推进
+     * 分支会把视野平移到数据末端、覆盖定位（实测第一次点订单定位失败、第二次才成功）。
+     * 提前计算，供下面所有分支共用（原仅在 delta/兜底分支用到，BR-EDGE 漏了）。
+     */
+    const justFocused = performance.now() < focusAtRef.current + FOCUS_SYNC_MUTE_MS
+    /**
      * 浮窗专用：没有主图实例可跟，就用「本窗视野是否贴着最新一根」当开关。
      * prev 是 setData 之前读到的可视逻辑范围和旧根数，正好用来判断推进前用户在不在右端。
      */
     const wasAtLiveEdge = prev != null && prevLen > 0 && prev.to >= prevLen - 3
     const autoAnchorLive = autoAnchorRef.current && wasAtLiveEdge
-    if ((followMainLive || selfDriving || autoAnchorLive) && wasAtLiveEdge) {
+    if ((followMainLive || selfDriving || autoAnchorLive) && wasAtLiveEdge && !justFocused) {
       /**
        * Q4：不再每次重新落位到最新——那会让后退/前进都"重新定位一下"。
        * 与主窗完全一致：贴边时只按新增根数平移，宽度与右留白不变；
@@ -2607,10 +2705,6 @@ export function SecondaryChart({
      * 与回放推进同款平移，保持用户正在看的行情段不变，从而能无缝继续往历史拖。
      * 判定：窗口化(wm) + 非换会话(已排除 datasetChanged) + 左侧确实补进了根数。
      */
-    // 刚点过订单定位（jumpToTime 补窗口数据）时，定位 effect 先于本 effect 跑，
-    // 若这里再做 delta 平移会把刚摆好的视野冲掉（实测"定位偏了几根"）。
-    // 与「主图→本窗同步」同款静音：400ms 内跳过 delta，只灌数据不动视野。
-    const justFocused = performance.now() < focusAtRef.current + FOCUS_SYNC_MUTE_MS
     if (wm && !datasetChanged && bars.length > prevLen && !justFocused) {
       const delta = bars.length - prevLen
       const target = { from: prev.from + delta, to: prev.to + delta }
@@ -2624,7 +2718,24 @@ export function SecondaryChart({
      * prev（可能是旧窗口的大索引，如 2175）原样钉回去，就会把刚摆好的视野冲掉，
      * 画面只剩边缘 2 根。与上面的 delta 分支同款 400ms 门控：只灌数据，不动视野。
      */
-    if (justFocused) return
+    // 问题一方案C：播放态兜底——本窗在播放、且视野右端已贴到数据末端时，
+    // 强制补一段右侧留白，避免最新K线顶死右边界。
+    // 判定用「右端贴末端」而非 wasAtLiveEdge：用户回看历史时 to 远小于 bars.length-1，
+    // 不会触发；定位后 400ms 内也不动视野。
+    const playingHere = playingRef.current && activeRef.current
+    if (playingHere && !justFocused && prev && prev.to >= bars.length - 1) {
+      const span = Math.max(1, prev.to - prev.from)
+      const minPad = Math.max(5, Math.min(30, Math.round(span * 0.06)))
+      const targetTo = bars.length - 1 + minPad
+      const add = targetTo - prev.to
+      const target = { from: prev.from + add, to: prev.to + add }
+      pinLogicalRange(target)
+      requestAnimationFrame(() => pinLogicalRange(target))
+      return
+    }
+    if (justFocused) {
+      return
+    }
     // 历史区 / 独立窗口 / 后退：逻辑范围原样钉死，一步都不动
     const target = { from: prev.from, to: prev.to }
     pinLogicalRange(target)

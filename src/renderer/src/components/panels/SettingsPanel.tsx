@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   FolderOpen,
   FolderCog,
@@ -136,6 +136,43 @@ export function SettingsPanel(): React.JSX.Element {
   const chartTheme = useChartThemeStore((s) => s.theme)
   const patchTheme = useChartThemeStore((s) => s.patch)
   const resetTheme = useChartThemeStore((s) => s.reset)
+
+  /**
+   * perf：改「训练前历史」等数值时会连续触发 onChange（输入 30 = 3 次），
+   * 每次都 reloadHistory 会连读 3 次 SQLite。这里防抖 300ms，只重载最后一次。
+   * patchTheme 不防抖，保持输入即时反馈。
+   */
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const scheduleReloadHistory = useCallback(() => {
+    if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current)
+    reloadTimerRef.current = setTimeout(() => {
+      reloadTimerRef.current = null
+      void useTrainingStore.getState().reloadHistory()
+    }, 300)
+  }, [])
+
+  /**
+   * 复核 2.2：浮窗窗口/前瞻参数是受控输入框，若每次 onChange 都 patchTheme，
+   * 手敲数字（1000→2500）会连发多次浮窗重取数/重绘。用本地 draft 保持输入即时反馈，
+   * 300ms 防抖后再写入 store。外部变化（reset/预设）时同步 draft。
+   */
+  const [popupBarsDraft, setPopupBarsDraft] = useState(chartTheme.popupWindowBars)
+  const [popupLookaheadDraft, setPopupLookaheadDraft] = useState(chartTheme.popupLookaheadBars)
+  const popupPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const popupPatchPendingRef = useRef<Record<string, number> | null>(null)
+  const commitPopupPatch = useCallback(() => {
+    if (popupPatchTimerRef.current) clearTimeout(popupPatchTimerRef.current)
+    popupPatchTimerRef.current = setTimeout(() => {
+      popupPatchTimerRef.current = null
+      const patch = popupPatchPendingRef.current
+      popupPatchPendingRef.current = null
+      if (patch) patchTheme(patch as any)
+    }, 300)
+  }, [patchTheme])
+  useEffect(() => {
+    setPopupBarsDraft(chartTheme.popupWindowBars)
+    setPopupLookaheadDraft(chartTheme.popupLookaheadBars)
+  }, [chartTheme.popupWindowBars, chartTheme.popupLookaheadBars])
 
   /** 当前 Tab：记住上次停在哪一页，下次进来直接定位 */
   const [tab, setTab] = useState<TabId>(() => {
@@ -886,8 +923,8 @@ export function SettingsPanel(): React.JSX.Element {
                         Math.max(HISTORY_DAYS_MIN, Math.round(v))
                       )
                     })
-                    // 会话正开着就立刻按新窗口重读一遍，否则要关掉会话再打开才生效
-                    void useTrainingStore.getState().reloadHistory()
+                    // 会话正开着就按新窗口重读一遍（防抖：连续输入只重载最后一次）
+                    scheduleReloadHistory()
                   }}
                   className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
                 />
@@ -907,19 +944,22 @@ export function SettingsPanel(): React.JSX.Element {
               <div className="flex items-center gap-1.5">
                 <input
                   type="number"
-                  value={chartTheme.popupWindowBars}
+                  value={popupBarsDraft}
                   min={POPUP_WINDOW_BARS_MIN}
                   max={POPUP_WINDOW_BARS_MAX}
                   step={100}
                   onChange={(e) => {
                     const v = Number(e.target.value)
                     if (!Number.isFinite(v)) return
-                    patchTheme({
+                    setPopupBarsDraft(v)
+                    popupPatchPendingRef.current = {
+                      ...(popupPatchPendingRef.current ?? {}),
                       popupWindowBars: Math.min(
                         POPUP_WINDOW_BARS_MAX,
                         Math.max(POPUP_WINDOW_BARS_MIN, Math.round(v))
                       )
-                    })
+                    }
+                    commitPopupPatch()
                   }}
                   className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
                 />
@@ -938,19 +978,22 @@ export function SettingsPanel(): React.JSX.Element {
               <div className="flex items-center gap-1.5">
                 <input
                   type="number"
-                  value={chartTheme.popupLookaheadBars}
+                  value={popupLookaheadDraft}
                   min={POPUP_LOOKAHEAD_BARS_MIN}
                   max={POPUP_LOOKAHEAD_BARS_MAX}
                   step={100}
                   onChange={(e) => {
                     const v = Number(e.target.value)
                     if (!Number.isFinite(v)) return
-                    patchTheme({
+                    setPopupLookaheadDraft(v)
+                    popupPatchPendingRef.current = {
+                      ...(popupPatchPendingRef.current ?? {}),
                       popupLookaheadBars: Math.min(
                         POPUP_LOOKAHEAD_BARS_MAX,
                         Math.max(POPUP_LOOKAHEAD_BARS_MIN, Math.round(v))
                       )
-                    })
+                    }
+                    commitPopupPatch()
                   }}
                   className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
                 />

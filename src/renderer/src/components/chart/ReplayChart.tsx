@@ -30,13 +30,15 @@ import {
   overlayLines as calcOverlayLines,
   overlayLinesTail as calcOverlayLinesTail,
   subPaneView as calcSubPaneView,
+  subPaneViewTail as calcSubPaneViewTail,
   indicatorTitle,
   type IndicatorInstance,
   type IndicatorKind,
   type IndicatorTailPrev,
   type OverlayId,
   type Series,
-  type SubPaneId
+  type SubPaneId,
+  type SubPaneView
 } from '@shared/utils/indicators'
 import { IndicatorLegend, type IndicatorRow } from './IndicatorLegend'
 import {
@@ -225,6 +227,11 @@ interface ReplayChartProps {
 
 /** 待确认单在命中判定里用的伪 id：和真实持仓 id（`pos_…`）不会撞 */
 const PENDING_ID = '__pending_order__'
+/**
+ * 问题③：主图回声判定的时间窗。副窗程序化设十字线触发的回声经 LWC+rAF 双重延迟
+ * 约120ms才广播回来，主图在这段时间内若收到"≈自己刚广播时刻"的广播，判为回声忽略。
+ */
+const CROSSHAIR_ECHO_WINDOW_MS = 300
 
 // 细线更好看，但抓取判定要放宽一点，否则很难「抓住」
 const HIT_TOLERANCE = 10
@@ -619,6 +626,17 @@ const FUTURE_GROW_STEP = 2000
  */
 const FUTURE_AHEAD_MAX = 50000
 
+/**
+ * 方案A（降频全量）：常规回放推进时，未来占位序列最多每 100ms 全量重铺一次。
+ *
+ * 未来占位不绘制、不参与缩放，只是给时间轴外推带时间点；拉长到几万根后，
+ * 每根 K 线都全量重建是隐藏掉帧源。节流只降低重铺频率，不改序列数据结构
+ * （仍全量 setData，不变量 points=[last+step..last+count*step] 恒成立），
+ * 所以不会有 O(1) 增量方案那种"首点残留/序列错位"问题。
+ * 换数据 / 切周期 / 改设置（reset=true）不受节流，立即同步。
+ */
+const FUTURE_REFRESH_MIN_MS = 100
+
 export function ReplayChart({
   bars,
   cursor,
@@ -682,6 +700,11 @@ export function ReplayChart({
    * （见 FUTURE_GROW_STEP），所以横向时间实际上是滑不到头的。
    */
   const futureAheadRef = useRef(0)
+  /**
+   * 方案A：上次常规推进重铺未来占位的时刻（ms）。用于 100ms 节流，
+   * reset=true（换数据/切周期）时忽略它，立即同步。
+   */
+  const futureRefreshAtRef = useRef(0)
   /**
    * 上次续长的时刻。
    *
@@ -870,6 +893,19 @@ export function ReplayChart({
   const crosshairRemoteRef = useRef<{ time: number; source: string; span: number } | null>(null)
   const crosshairIdRef = useRef(nextCrosshairSource())
   const crosshairRafRef = useRef(0)
+  /** 收到别人广播后程序化设十字线会触发回声 crosshairMove，静默窗内不再广播（防回声循环） */
+  const crosshairEchoMuteRef = useRef(0)
+  /**
+   * 问题③：主图侧回声兜底——记录本图最近广播过的时刻（环形缓冲）。
+   * 播放中鼠标移到主图，主图广播 → 副窗程序化设十字线 → 副窗 crosshairMove 回声
+   * （经 LWC+rAF 双重延迟约120ms，晚于副窗50ms静默窗）→ 广播回主图 → 主图画竖带。
+   * 主图收到广播时若时刻≈自己刚广播过的（ECHO_WINDOW_MS 内、一个周期宽度内），
+   * 判定为回声，忽略不画。保留最近8条以覆盖延迟期间的多次鼠标广播。
+   */
+  const selfCrossPubRef = useRef<Array<{ t: number; at: number }>>([])
+  /** 三轮复核 2.1：广播 effect 闭包不含 timeframe，用随渲染同步的 ref 取最新周期 */
+  const timeframeRef = useRef(timeframe)
+  timeframeRef.current = timeframe
   const bridgeRef = useRef<DrawingBridge | null>(null)
   // 建桥 effect 不依赖 locale（加依赖会重建整张图）；用 ref 让闭包读到当前语言
   const localeRef = useRef(locale)
@@ -979,6 +1015,14 @@ export function ReplayChart({
     (reset = false) => {
       const base = Math.max(0, Math.floor(futureBarsRef.current))
       futureAheadRef.current = reset ? base : Math.max(futureAheadRef.current, base)
+      /**
+       * 方案A（降频全量）：常规推进（reset=false）最多每 FUTURE_REFRESH_MIN_MS 全量重铺一次。
+       * 未来占位不绘制、不缩放，100ms 内少铺几帧只让时间轴末端短暂滞后，视觉无感。
+       * reset=true（换数据/切周期/改设置）必须立即同步，否则时间轴末端会跟着滞后。
+       * 注意节流跳过时 futureAheadRef 已按"只补不吞"更新，下次重铺用最新值，不丢状态。
+       */
+      if (!reset && performance.now() - futureRefreshAtRef.current < FUTURE_REFRESH_MIN_MS) return
+      futureRefreshAtRef.current = performance.now()
       applyFuture(futureAheadRef.current)
     },
     [applyFuture]
@@ -1057,6 +1101,21 @@ export function ReplayChart({
   useEffect(() => {
     const off = subscribeCrosshair((time, source, span) => {
       if (source === crosshairIdRef.current) return
+      /**
+       * 问题③：回声兜底。若收到的广播时刻 ≈ 本图最近广播过的某个时刻，说明是
+       * 自己广播经副窗绕一圈回来的回声（主图自己悬停不该画竖带），忽略。
+       * 用环形缓冲 selfCrossPubRef 覆盖回声延迟期间的多次鼠标广播。
+       */
+      if (time != null) {
+        const now = performance.now()
+        const tol = Math.max(span, 1)
+        const isEcho = selfCrossPubRef.current.some(
+          (p) => now - p.at < CROSSHAIR_ECHO_WINDOW_MS && Math.abs(time - p.t) <= tol
+        )
+        if (isEcho) return
+      }
+      // 收到别人的广播将触发程序化设十字线，设静默窗挡住随之而来的回声广播
+      crosshairEchoMuteRef.current = performance.now() + 50
       crosshairRemoteRef.current = time == null ? null : { time, source, span }
       redrawRef.current()
     })
@@ -1089,14 +1148,17 @@ export function ReplayChart({
    *  · cursor 不变、只有 partialBar 变（同一根数值更新）→ 回落全量，保证正确。
    */
   const calcPrevRef = useRef<{ src: Bar[]; len: number; cursor: number }>({ src: bars, len: 0, cursor: -1 })
-  const calcAppendedRef = useRef(false)
+  // P2-3：纯追加由只读快照标记，取代一次性布尔标志（与副窗 appendSnapRef 同方案）。
+  // 每次 calcBars 计算生成新快照；消费者只读，无清零、无跨 effect 时序依赖。
+  const calcAppendSnapRef = useRef<{ gen: number; appended: boolean }>({ gen: 0, appended: false })
   const calcBars = useMemo(() => {
     const visibleCount = Math.min(bars.length, cursor + 1)
     const prev = calcPrevRef.current
     // 纯末尾追加：数据源不变、只多一根（cursor 前进 1）
     const appended =
       prev.src === bars && visibleCount === prev.len + 1 && cursor === prev.cursor + 1
-    calcAppendedRef.current = appended
+    const snap = calcAppendSnapRef.current
+    calcAppendSnapRef.current = { gen: appended ? snap.gen + 1 : snap.gen, appended }
     const out = bars.slice(0, visibleCount)
     if (partialBar && visibleCount > 0 && cursor === visibleCount - 1) {
       out[visibleCount - 1] = partialBar
@@ -1107,6 +1169,10 @@ export function ReplayChart({
 
   /** ema/boll 尾部增量缓存（uid → 上一份 values + 参数签名） */
   const overlayTailRef = useRef<Map<string, IndicatorTailPrev & { paramsSig: string }>>(new Map())
+  /** 复核新发现P0：主图副图指标尾部增量缓存（uid → 上一份 view/state + 签名） */
+  const subTailRef = useRef<
+    Map<string, IndicatorTailPrev & { paramsSig: string; themeSig: string }>
+  >(new Map())
 
   const overlayData = useMemo(() => {
     const out: { key: string; uid: string; slot: string; color: string; values: Series }[] = []
@@ -1124,7 +1190,7 @@ export function ReplayChart({
               calcBars,
               inst.params,
               inst.colors,
-              calcAppendedRef.current && cache && cache.paramsSig === paramsSig ? cache : null
+              calcAppendSnapRef.current.appended && cache && cache.paramsSig === paramsSig ? cache : null
             )
           : null) ?? calcOverlayLines(inst.id as OverlayId, calcBars, inst.params, inst.colors)
       if (isTail) {
@@ -1149,23 +1215,74 @@ export function ReplayChart({
   }, [calcBars, overlays])
 
   const subPaneData = useMemo(
-    () =>
+    () => {
+      // 复核新发现P0：主图副图指标此前每根 K 线都全量重算，这里接入尾部增量
+      // （与 SecondaryChart 同方案），仅纯追加且签名一致时走 tail，否则全量。
+      const themeSig = `${theme.upColor}|${theme.downColor}`
       // 隐藏的副图不建 pane：整块图直接让位给别的副图，而不是留一片空白的坐标轴
-      subPanes
+      return subPanes
         .filter((inst) => !inst.hidden)
-        .map((inst) => ({
-          uid: inst.uid,
-          view: calcSubPaneView(
+        .map((inst) => {
+          const paramsSig = `${inst.id}|${JSON.stringify(inst.params ?? null)}`
+          const cache = subTailRef.current.get(inst.uid)
+          const tail = calcSubPaneViewTail(
             inst.id as SubPaneId,
             calcBars,
             inst.params,
-            {
-              upColor: theme.upColor,
-              downColor: theme.downColor
-            },
-            inst.colors
+            { upColor: theme.upColor, downColor: theme.downColor },
+            inst.colors,
+            calcAppendSnapRef.current.appended &&
+              cache &&
+              cache.paramsSig === paramsSig &&
+              cache.themeSig === themeSig
+              ? cache
+              : null
           )
-        })),
+          let view: SubPaneView
+          let rsiState: { avgGain: number; avgLoss: number } | null = null
+          let macdState:
+            | { emaFast: number; emaSlow: number; dea: number; seen: number }
+            | null = null
+          if (tail) {
+            view = tail
+            rsiState = tail.rsiState
+            macdState = tail.macdState
+          } else {
+            // 全量路径：一次 calcSubPaneView 同时产出 view 与 rsi/macd 递推状态。
+            // 注意：必须预置子对象——stateOut?.macdState 若为 undefined，macd/rsi
+            // 内部就不会写入，导致增量种子恒为空、MACD/RSI 永远走不了尾部增量。
+            const seedState: {
+              rsiState: { avgGain: number; avgLoss: number }
+              macdState: { emaFast: number; emaSlow: number; dea: number; seen: number }
+            } = {
+              rsiState: { avgGain: 0, avgLoss: 0 },
+              macdState: { emaFast: 0, emaSlow: 0, dea: 0, seen: 0 }
+            }
+            view = calcSubPaneView(
+              inst.id as SubPaneId,
+              calcBars,
+              inst.params,
+              { upColor: theme.upColor, downColor: theme.downColor },
+              inst.colors,
+              seedState
+            )
+            rsiState = seedState.rsiState ?? null
+            macdState = seedState.macdState ?? null
+          }
+          subTailRef.current.set(inst.uid, {
+            barsLen: calcBars.length,
+            paramsSig,
+            themeSig,
+            valuesByKey: Object.fromEntries(view.series.map((s) => [s.key, s.values])),
+            colorsByKey: Object.fromEntries(
+              view.series.filter((s) => s.colors).map((s) => [s.key, s.colors as string[]])
+            ),
+            rsiState,
+            macdState
+          })
+          return { uid: inst.uid, view }
+        })
+    },
     [calcBars, subPanes, theme.upColor, theme.downColor]
   )
 
@@ -1807,13 +1924,25 @@ export function ReplayChart({
 
     // bug15③：十字线模式下把「悬停时刻 + 本窗周期宽度」广播给其他图（rAF 节流）。
     // 周期宽度让接收方圈出整段对应 K 线：大周期悬停 → 小周期标出整段，反之单根。
+    // 二轮复核 C：pending 保留最新帧时刻，避免快速扫动时广播旧时间导致光标滞后
+    let pendingCrossTime: number | null = null
     const onCrosshairSync = (param: MouseEventParams): void => {
       if (toolRef.current !== 'crosshair') return
+      // 修复：清除广播（鼠标离开，time=null）必须无条件放行，否则其他窗的竖条永远清不掉。
+      // 静默窗只挡「有时刻的回声」，不挡清除。
+      const clearing = param.time == null
+      if (!clearing && performance.now() < crosshairEchoMuteRef.current) return
+      pendingCrossTime = clearing ? null : Number(param.time)
       if (crosshairRafRef.current) return
       crosshairRafRef.current = requestAnimationFrame(() => {
         crosshairRafRef.current = 0
-        const t = param.time != null ? Number(param.time) : null
-        publishCrosshair(t, crosshairIdRef.current, timeframeSeconds(timeframe ?? 'M1'))
+        const pubTime = pendingCrossTime
+        // 问题③：记录自己广播的时刻，供接收侧识别绕回来的回声
+        if (pubTime != null) {
+          selfCrossPubRef.current.push({ t: pubTime, at: performance.now() })
+          if (selfCrossPubRef.current.length > 8) selfCrossPubRef.current.shift()
+        }
+        publishCrosshair(pubTime, crosshairIdRef.current, timeframeSeconds(timeframeRef.current ?? 'M1'))
       })
     }
     chart.subscribeCrosshairMove(onCrosshairSync)
@@ -2228,6 +2357,11 @@ export function ReplayChart({
   }, [theme.futureBars, refreshFuture])
 
   // ---------- 指标 series：结构变化时整体重建 ----------
+  // 增量灌数状态：声明在重建 effect 之前，重建后由 effect 重置，强制下一次走全量 setData。
+  // （perf 修复：原先此 ref 声明在灌数 effect 前，重建 effect 依赖误带 overlayData/subPaneData，
+  //   每推进一根 K 线就重建全部 series，紧接着灌数又误判 appended 只 update 尾部 → 指标闪烁/丢线）
+  const indPrevLenRef = useRef(0)
+  const indStructureRef = useRef('')
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
@@ -2341,12 +2475,15 @@ export function ReplayChart({
     }
     // 主图被副图挤过之后高度变了，缓存的主图分界线位置得重新量
     metricsDirtyRef.current = true
-  }, [indicatorStructure, overlayData, subPaneData])
+    // series/pane 刚整体重建，灌数 effect 必须走全量 setData（不能对空 series 只 update 尾部）
+    indPrevLenRef.current = 0
+    indStructureRef.current = ''
+    // 只需结构签名变化才重建：overlayData/subPaneData 每根 K 线都变（依赖 calcBars），
+    // 它们的「结构信息」已完整包含在 indicatorStructure 里，不能再直接进依赖。
+  }, [indicatorStructure])
 
   // ---------- 指标 series：只灌数据 ----------
   // 增量灌数状态：纯末尾追加时只 update 尾部，不再对每条线整表 setData。
-  const indPrevLenRef = useRef(0)
-  const indStructureRef = useRef('')
   useEffect(() => {
     const visibleCount = Math.min(bars.length, cursor + 1)
     const timeAt = (i: number): UTCTimestamp => bars[i].time as UTCTimestamp
@@ -2363,7 +2500,7 @@ export function ReplayChart({
     // 纯追加判定：calcBars 确认末尾加一根 + 结构签名不变 + 上次长度有效。
     // 追加时更新 [prevLen-1, visibleCount)：上一根 partialBar 变成完整值 + 新增一根。
     const appended =
-      calcAppendedRef.current &&
+      calcAppendSnapRef.current.appended &&
       indPrevLenRef.current > 1 &&
       visibleCount > indPrevLenRef.current &&
       indStructureRef.current === indicatorStructure

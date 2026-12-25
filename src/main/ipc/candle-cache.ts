@@ -17,29 +17,38 @@ interface CacheEntry {
   at: number
 }
 
-const cache = new Map<string, CacheEntry>()
-/** 约 3 个会话区间；多了 LRU 淘汰最久未用的 */
-const MAX_ENTRIES = 3
+/**
+ * 二轮复核：主窗整段会话的大块缓存与浮窗分页的小块查询分池，避免浮窗翻页 3 次
+ * 就把主窗大缓存挤掉。按查询结果 count 自动分池（>=5000 为大池），调用方无需改。
+ */
+const mainCache = new Map<string, CacheEntry>()
+const popupCache = new Map<string, CacheEntry>()
+/** 大查询（主窗会话区间）：3 项；小查询（浮窗滑窗分页）：6 项 */
+const MAIN_MAX = 3
+const POPUP_MAX = 6
+const BIG_QUERY_BARS = 5000
 
-/** 命中直接返回缓存；未命中才 load()，写入后按 LRU 淘汰 */
+/** 命中直接返回缓存（两池都查）；未命中才 load()，写入时按 count 分池 + LRU 淘汰 */
 export function cachedCandles(key: string, load: () => CandleBlob): CandleBlob {
-  const hit = cache.get(key)
+  const hit = mainCache.get(key) ?? popupCache.get(key)
   if (hit) {
     hit.at = Date.now()
     return hit.data
   }
   const data = load()
-  cache.set(key, { data, at: Date.now() })
-  if (cache.size > MAX_ENTRIES) {
+  const pool = data.count >= BIG_QUERY_BARS ? mainCache : popupCache
+  const cap = data.count >= BIG_QUERY_BARS ? MAIN_MAX : POPUP_MAX
+  pool.set(key, { data, at: Date.now() })
+  if (pool.size > cap) {
     let oldestKey: string | null = null
     let oldestAt = Infinity
-    for (const [k, v] of cache) {
+    for (const [k, v] of pool) {
       if (v.at < oldestAt) {
         oldestAt = v.at
         oldestKey = k
       }
     }
-    if (oldestKey !== null) cache.delete(oldestKey)
+    if (oldestKey !== null) pool.delete(oldestKey)
   }
   return data
 }
@@ -47,12 +56,15 @@ export function cachedCandles(key: string, load: () => CandleBlob): CandleBlob {
 /** 按 datasetId 清该项下的所有区间缓存（key 前缀为 `${datasetId}:`） */
 export function invalidateDataset(datasetId: number): void {
   const prefix = `${datasetId}:`
-  for (const key of cache.keys()) {
-    if (key.startsWith(prefix)) cache.delete(key)
+  for (const pool of [mainCache, popupCache]) {
+    for (const key of pool.keys()) {
+      if (key.startsWith(prefix)) pool.delete(key)
+    }
   }
 }
 
-/** 数据集导入 / 删除后无法逐一指认被改的 id，缓存只有 3 项，全清代价极小 */
+/** 数据集导入 / 删除后无法逐一指认被改的 id，两个池全清代价极小 */
 export function invalidateAllCandles(): void {
-  cache.clear()
+  mainCache.clear()
+  popupCache.clear()
 }

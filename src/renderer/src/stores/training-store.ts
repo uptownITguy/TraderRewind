@@ -71,10 +71,14 @@ import { enqueueAutoTradeShots } from '../components/chart/auto-trade-shot'
 
 export { MAX_TRADE_TAGS, MAX_TRADE_TAG_LEN }
 
-/** 临时诊断（定位后退 K 线无法回放，定位后移除）：经 IPC 落盘，失败不影响主流程 */
+/** 临时诊断（定位后退 K 线无法回放）：经 IPC 落盘，失败不影响主流程；主进程侧由 TR_DIAG=1 控制是否真的写盘 */
 function diagReplay(scope: string, msg: string): void {
   try { void window.api.diagReplay(scope, msg) } catch { /* ignore */ }
 }
+/** perf：reloadHistory 请求序号，防止快速改设置时旧请求后返回覆盖新数据 */
+let reloadHistorySeq = 0
+/** perf：openSession 请求序号，防止快速连点两个会话时旧会话的慢请求后返回覆盖新会话 */
+let openSessionSeq = 0
 export type { TradeWindow }
 
 export type { Bar }
@@ -688,6 +692,13 @@ function findUsdDirectDataset(
  * 都不用查外部数据。本机没下载对应美元直盘时返回 null，
  * 调用方会退回内置参考汇率（界面里会标注来源，不假装精确）。
  */
+/**
+ * 七轮方案：渲染层汇率序列轻量缓存（最多 5 条）。
+ * 同一交叉盘会话切来切去时，warmFrom/to 常相同，直接命中免掉 IPC + 解包 + 抽稀。
+ * 收益最大的是"切回刚看过的会话"；8GB 基线下 5 条抽稀序列（≤2万点）内存可控。
+ */
+const crossRateCache = new Map<string, CrossRateSeries>()
+
 async function loadCrossRate(
   datasets: DatasetRow[],
   symbol: string,
@@ -702,6 +713,15 @@ async function loadCrossRate(
   const lo = Math.max(from, picked.row.first_time || 0)
   const hi = Math.min(to, picked.row.last_time || to)
   if (!(hi >= lo)) return null
+
+  const cacheKey = `${picked.row.id}:${lo}:${hi}`
+  const cached = crossRateCache.get(cacheKey)
+  if (cached) {
+    // 八轮修复：命中时移到末尾，保持真 LRU（否则退化为 FIFO，热点条目会被早淘汰）
+    crossRateCache.delete(cacheKey)
+    crossRateCache.set(cacheKey, cached)
+    return cached
+  }
 
   try {
     const range: any = await window.api.getCandlesRange(picked.row.id, lo, hi)
@@ -726,7 +746,15 @@ async function loadCrossRate(
       closes.push(tail.close)
     }
     if (times.length === 0) return null
-    return { symbol: picked.row.symbol, times, closes, direct: picked.direct }
+    const series: CrossRateSeries = { symbol: picked.row.symbol, times, closes, direct: picked.direct }
+    // LRU：写缓存并把条目移到末尾；超过 5 条淘汰最旧的
+    crossRateCache.delete(cacheKey)
+    crossRateCache.set(cacheKey, series)
+    if (crossRateCache.size > 5) {
+      const oldest = crossRateCache.keys().next().value
+      if (oldest !== undefined) crossRateCache.delete(oldest)
+    }
+    return series
   } catch {
     return null
   }
@@ -1132,19 +1160,35 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      */
     const opened = get().activeSession
     if (opened?.id === sessionId && get().bars.length > 0) return
-    // 指标偏好是用户级配置，还没读就先读，否则会先闪一下空指标
-    if (!get().prefsLoaded) await get().loadIndicatorPrefs()
+    // 竞态守卫：快速连点会话时，序号只认最后一次点击；旧的慢请求即使后返回也直接丢弃
+    const seq = ++openSessionSeq
     // 切到另一个会话前，先把当前会话的进度落库
     const prev = get().activeSession
     if (prev && prev.id !== sessionId) get().flushPersist()
     set({ loading: true, playing: false, error: null, positions: [], activePositionId: null })
     try {
-      const session = (await window.api.getSession(sessionId)) as TrainingSession | null
+      /**
+       * 七轮方案：第一批无依赖 IPC 并发（原来是一个等一个的串行瀑布）。
+       * 指标偏好 / 会话 / 成交记录 / 数据集列表四者互不依赖，一起发。
+       * 注意 loadIndicatorPrefs 内部会 set(prefsLoaded)，并发不影响——它只写自己的字段。
+       */
+      const needPrefs = !get().prefsLoaded
+      const needDatasets = get().datasets.length === 0
+      // 八轮修复：第3项是 prefs（void 占位），第4项才是数据集列表——解构必须留一个空位，
+      // 否则 fetchedDatasets 会拿到 void、真实数据集列表被丢弃（冷启动交叉盘会话退回参考汇率）。
+      const [session, closedRows, , fetchedDatasets] = await Promise.all([
+        window.api.getSession(sessionId) as Promise<TrainingSession | null>,
+        window.api.listClosedTrades(sessionId) as Promise<any[]>,
+        needPrefs ? get().loadIndicatorPrefs() : Promise.resolve(),
+        needDatasets ? (window.api.listDownloadedDatasets() as Promise<DatasetRow[]>) : Promise.resolve(null)
+      ])
+      if (seq !== openSessionSeq) return // 已被更新的会话请求取代
       if (!session) {
         set({ loading: false, error: '会话不存在' })
         return
       }
       const dataset = await window.api.getDataset(session.dataset_id)
+      if (seq !== openSessionSeq) return
       if (!dataset) {
         set({ loading: false, error: '会话对应的行情数据集已被删除' })
         return
@@ -1169,7 +1213,14 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         dataset.first_time || from,
         from - warmupSeconds(tf)
       )
-      const range: any = await window.api.getCandlesRange(dataset.id, warmFrom, to)
+      // 七轮方案：主品种 K 线与交叉盘汇率是两个最慢的 IPC，彼此无依赖，并发发起。
+      // 汇率只依赖 dataset.symbol / warmFrom / to / 第一批的数据集列表，都不依赖主品种 K 线结果。
+      const datasetsForRate = fetchedDatasets ?? get().datasets
+      const [range, crossRate] = await Promise.all([
+        window.api.getCandlesRange(dataset.id, warmFrom, to) as Promise<any>,
+        loadCrossRate(datasetsForRate, dataset.symbol ?? '', warmFrom, to)
+      ])
+      if (seq !== openSessionSeq) return // 主品种 K 线 / 汇率拉取期间又切了会话
       const rawBars = range?.buffer
         ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
         : []
@@ -1237,21 +1288,10 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         ? { overlays: prefs.overlays, subPanes: prefs.subPanes }
         : parseIndicators((session as any).indicators_json)
 
-      /**
-       * 交叉盘的汇率序列：本机若下载了对应美元直盘，就用真实收盘价换算盈亏，
-       * 否则退回内置参考汇率。数据集列表可能还没加载（直接打开某个会话），
-       * 先补一次再找，避免「明明下载了 GBPUSD 却按参考汇率算」。
-       */
-      let datasets = get().datasets
-      if (datasets.length === 0) {
-        try {
-          datasets = ((await window.api.listDownloadedDatasets()) as DatasetRow[]) ?? []
-          set({ datasets })
-        } catch {
-          datasets = []
-        }
-      }
-      const crossRate = await loadCrossRate(datasets, dataset.symbol ?? '', warmFrom, to)
+      // 数据集列表写入 store（第一批并发取到；crossRate 已在上面与主品种 K 线并发算好）
+      if (needDatasets && fetchedDatasets) set({ datasets: fetchedDatasets })
+      // 成交记录来自第一批并发，这里只做行转换，不再发 IPC
+      const closedTrades = (closedRows ?? []).map(rowToTrade)
       const restoredDrawings = parseDrawings(session.drawings_json)
 
       set({
@@ -1277,7 +1317,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         initialTime: bars[openingIndex]?.time ?? 0,
         playing: false,
         barsPerSec:
-          session.speed && session.speed >= 1 && session.speed <= 20 ? Math.round(session.speed) : 2,
+          session.speed && session.speed >= 1 && session.speed <= 50 ? Math.round(session.speed) : 2,
         initialBalance: session.initial_balance,
         balance: session.balance,
         // 老会话没有该字段（或为 0）时按初始资金 1% 兜底
@@ -1288,7 +1328,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         lot: session.lot_size || 0.1,
         positions: [],
         activePositionId: null,
-        closedTrades: ((await window.api.listClosedTrades(sessionId)) as any[]).map(rowToTrade),
+        closedTrades,
         drawings: restoredDrawings,
         // 跨会话恢复的线一律私有（B3 待定点 B），不因曾经开过同步就突然共享
         drawingMeta: seedPrivateMeta(restoredDrawings, 'main'),
@@ -1409,17 +1449,20 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
    * 只换数据窗口，持仓、画线、已平仓记录全按时间存，一概不动。
    */
   reloadHistory: async () => {
+    const seq = ++reloadHistorySeq
     const st = get()
     const session = st.activeSession
     if (!session || st.bars.length === 0) return
     try {
       const dataset = await window.api.getDataset(session.dataset_id)
+      if (seq !== reloadHistorySeq) return // 被更新的请求取代
       if (!dataset) return
       const tf = get().timeframe
       const from = session.start_time ?? dataset.first_time
       const to = session.end_time ?? dataset.last_time
       const warmFrom = Math.max(dataset.first_time || from, from - warmupSeconds(tf))
       const range: any = await window.api.getCandlesRange(dataset.id, warmFrom, to)
+      if (seq !== reloadHistorySeq) return // 被更新的请求取代
       const nextRaw = range?.buffer
         ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
         : []
@@ -1440,6 +1483,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         partialBar: partialAt(nextRaw, tf, nextBars[nextCursor], now.cursorTime)
       })
     } catch (e: any) {
+      // 复核 2.3：过期请求失败时不覆盖全局 error
+      if (seq !== reloadHistorySeq) return
       set({ error: e?.message ?? String(e) })
     }
   },
@@ -1471,7 +1516,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   },
 
   setBarsPerSec: (n) => {
-    set({ barsPerSec: Math.max(1, Math.min(20, n)) })
+    set({ barsPerSec: Math.max(1, Math.min(50, n)) })
     get().persistState()
   },
 
@@ -1497,9 +1542,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      * 日历周期没有固定秒数，也走这个分支。
      */
     const step = stepSeconds && stepSeconds > 0 ? stepSeconds : 0
-    // V4：记下本次步进周期，供各图按自身周期 T 与 S 比较决定进行中/收盘形态。
-    // 主图整根调用（无 tf）写 null，消费方回退为主图周期。
-    set({ replayStepTf: tf ?? null })
+    // perf（六轮复核3.2）：replayStepTf 原在这里单独 set 一次，与下方 cursor 的 set 合并，
+    // 每次推进少一次全量订阅通知。to 的计算只用局部 tf，不读 store.replayStepTf，合并安全。
     let to: number
     if (tf) {
       // V4：跟随步进周期 + 缺口安全。正常场景落"下一根开盘"（既有行为）；
@@ -1520,6 +1564,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     const next = Math.max(cursor, indexAtTime(bars, to))
     const bar = bars[next]
     set({
+      // V4：本次步进周期，供各图按自身周期 T 与 S 比较决定进行中/收盘形态；
+      // 主图整根调用（无 tf）写 null，消费方回退为主图周期。
+      replayStepTf: tf ?? null,
       cursor: next,
       cursorTime: to,
       partialBar: partialAt(rawBars, timeframe, bar, to)
@@ -1538,13 +1585,16 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      * 触发结果与旧整段判断等价（整段满足 ⇔ 逐根累计首次满足）；同根内的路径歧义
      * 仍按保守规则：每根都先判止损，止损落在成本价的盈利侧时按「移动止盈」记（trail）。
      */
-    const range = rangeBetween(rawBars, from, to)
+    // perf（六轮复核3.3）：空仓时没有任何单要判 SL/TP，直接跳过整段逐根扫描，
+    // 省掉每 tick 的 rangeBetween + indexAtTime + 数组拷贝（空仓播放是常态）。
+    const openPositions = get().positions
+    const range = openPositions.length > 0 ? rangeBetween(rawBars, from, to) : null
     if (range) {
       let i = indexAtTime(rawBars, from)
       if (rawBars[i] && rawBars[i].time <= from) i += 1
       let accHigh = -Infinity
       let accLow = Infinity
-      const open = [...get().positions]
+      const open = [...openPositions]
       for (; i < rawBars.length && rawBars[i].time <= to && open.length > 0; i++) {
         const b = rawBars[i]
         if (b.high > accHigh) accHigh = b.high

@@ -17,11 +17,17 @@ export type CrosshairListener = (time: number | null, source: string, spanSecond
 const listeners = new Set<CrosshairListener>()
 let ipcInstalled = false
 let seq = 0
+/**
+ * 二轮复核后实测修复：主窗与浮窗是两个独立 renderer 进程，各自 seq 从 0 开始，
+ * 会出现主窗格子1和浮窗格子1都是 'x1' 的冲突——接收方把它误判成自己的回声而过滤，
+ * 导致该显示的竖带不显示、不该显示的却留下。用进程级随机前缀隔离。
+ */
+const PROCESS_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
-/** 每个图表实例一个 source id（防回声） */
+/** 每个图表实例一个全局唯一 source id（防回声、跨进程不冲突） */
 export function nextCrosshairSource(): string {
   seq += 1
-  return `x${seq}`
+  return `${PROCESS_ID}-x${seq}`
 }
 
 function installIpcBridge(): void {
@@ -35,11 +41,19 @@ function installIpcBridge(): void {
   }
 }
 
+/** 二轮复核 D：同一 (time, span, source) 的重复广播去重（同一根K线内垂直移动鼠标） */
+let lastPublishKey: string | null = null
+
 export function publishCrosshair(
   time: number | null,
   source: string,
   spanSeconds: number
 ): void {
+  // 复核建议 key 只用 time|span，但 source 是图表实例 id：两个不同图表悬停在同一根
+  // K 线时，第二个会被误去重吞掉。带上 source 既能去重"同图同根垂直移动"，又不误吞跨图广播。
+  const key = `${time ?? ''}|${spanSeconds}|${source}`
+  if (key === lastPublishKey) return
+  lastPublishKey = key
   listeners.forEach((fn) => fn(time, source, spanSeconds))
   // 同窗听众已直接收到；这里再走 IPC 给别的窗（主进程转发给除发起窗外的所有窗）
   window.api.reportCrosshairTime?.(time, source, spanSeconds)

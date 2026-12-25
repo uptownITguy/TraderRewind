@@ -121,7 +121,7 @@ import {
   type TradeWindow
 } from '@shared/types/trade-window'
 
-const SPEED_OPTIONS = [1, 2, 5, 10]
+const SPEED_OPTIONS = [1, 2, 5, 10, 20, 50]
 /** 新建会话弹窗里的交易时段预设 */
 const SESSION_WINDOW_PRESETS: ReadonlyArray<{ labelKey: MessageKey; from: string; to: string }> = [
   { labelKey: 'training.new.presetIntraday', from: '07:00', to: '23:00' },
@@ -2012,11 +2012,33 @@ export function TrainingPane(): React.JSX.Element {
     void loadSessions()
   }, [loadDatasets, loadSessions])
 
-  // 回放定时器：每一格走「发起播放那一窗」的周期；主窗自己按 Enter 时是选中格口径
+  // 回放调度：累积时钟 + 自动补帧（七轮方案）。每一格走「发起播放那一窗」的周期；
+  // 主窗自己按 Enter 时是选中格口径。旧 setInterval 不补帧：单帧渲染超过 100ms 就掉速，
+  // 10x/20x/50x 达不到标称。改为 rAF 累积时钟：逐根调 advancePlayback()，
+  // advance 里的 SL/TP 判定、成交时间、完成判定一行不改，只把"何时推进"交给累积时钟。
   useEffect(() => {
     if (!playing) return
-    const interval = window.setInterval(() => advancePlayback(), 1000 / barsPerSec)
-    return () => window.clearInterval(interval)
+    const MAX_STEPS_PER_FRAME = 10 // 单帧补帧上限，防切后台回来暴走
+    let rafId = 0
+    let acc = 0
+    let lastAt = performance.now()
+
+    const tick = (now: number): void => {
+      rafId = requestAnimationFrame(tick)
+      const dt = Math.min(now - lastAt, 200) // 单次间隔封顶 200ms
+      lastAt = now
+      acc += (dt * barsPerSec) / 1000
+      const steps = Math.min(Math.floor(acc), MAX_STEPS_PER_FRAME)
+      if (steps <= 0) return
+      acc -= steps
+      // React 18 在同一 rAF 回调内多次 set 会自动批处理，只渲染 1 帧。
+      for (let k = 0; k < steps; k++) {
+        advancePlayback()
+        if (!useTrainingStore.getState().playing) break
+      }
+    }
+    rafId = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafId)
   }, [playing, barsPerSec, advancePlayback])
 
   useEffect(() => {
@@ -3436,7 +3458,7 @@ export function TrainingPane(): React.JSX.Element {
 
             <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-[var(--surface-2)] p-0.5">
               {barMid ? (
-                // 窄窗口：速度选择器压成一个按钮，点一下循环 1x → 2x → 5x → 10x。
+                // 窄窗口：速度选择器压成一个按钮，点一下循环 1x → 2x → 5x → 10x → 20x → 50x。
                 // 功能不丢，省下 60px 给周期条和右侧按钮。
                 <button
                   onClick={() => {

@@ -93,6 +93,10 @@ export function macd(
   const k = 2 / (signalPeriod + 1)
   let prev: number | null = null
   let seen = 0
+  // perf 修复（MACD 增量 seen 差 1 永不命中）：stateOut 保存「下一轮 from-1」即
+  // bars.length-2 处的状态。末根可能是未收盘桶会被重算；增量校验用
+  // st.seen === from - firstDif，只有保存到 N-2 才正好对齐，否则每步都回退全量。
+  let seedSeen = 0
   for (let i = 0; i < bars.length; i++) {
     const v = dif[i]
     if (v == null) continue
@@ -102,16 +106,17 @@ export function macd(
       dea[i] = prev
       hist[i] = (v - prev) * 2
     }
+    if (i === bars.length - 2) seedSeen = seen
   }
-  if (stateOut && bars.length > 0) {
-    const ef = emaFast[bars.length - 1]
-    const es = emaSlow[bars.length - 1]
-    const lastDea = dea[bars.length - 1]
-    if (ef != null && es != null && lastDea != null) {
+  if (stateOut && bars.length > 1) {
+    const ef = emaFast[bars.length - 2]
+    const es = emaSlow[bars.length - 2]
+    const seedDea = dea[bars.length - 2]
+    if (ef != null && es != null && seedDea != null) {
       stateOut.emaFast = ef
       stateOut.emaSlow = es
-      stateOut.dea = lastDea
-      stateOut.seen = seen
+      stateOut.dea = seedDea
+      stateOut.seen = seedSeen
     }
   }
   return { dif, dea, hist }
@@ -137,6 +142,15 @@ export function rsi(
   let avgLoss = loss / period
   out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
 
+  // perf 修复（RSI 增量 off-by-one）：stateOut 要保存「下一轮 from-1」处的状态，
+  // 即 bars.length-2。末根 bars.length-1 可能是未收盘桶，下一轮会从 from=prevLen-1
+  // 重算它；若沿用末根状态，该根涨跌会被计入两次 → 数值逐根漂移。
+  let seedGain: number | null = null
+  let seedLoss: number | null = null
+  if (bars.length - 2 === period) {
+    seedGain = avgGain
+    seedLoss = avgLoss
+  }
   for (let i = period + 1; i < bars.length; i++) {
     const diff = bars[i].close - bars[i - 1].close
     const g = diff > 0 ? diff : 0
@@ -144,10 +158,14 @@ export function rsi(
     avgGain = (avgGain * (period - 1) + g) / period
     avgLoss = (avgLoss * (period - 1) + l) / period
     out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
+    if (i === bars.length - 2) {
+      seedGain = avgGain
+      seedLoss = avgLoss
+    }
   }
-  if (stateOut && bars.length > period) {
-    stateOut.avgGain = avgGain
-    stateOut.avgLoss = avgLoss
+  if (stateOut && seedGain != null && seedLoss != null) {
+    stateOut.avgGain = seedGain
+    stateOut.avgLoss = seedLoss
   }
   return out
 }
@@ -637,14 +655,21 @@ export function overlayLines(
   if (id === 'ema') {
     const out: OverlayLine[] = []
     const periods = [p.p1, p.p2, p.p3]
+    // 同一指标内若多个槽位配了相同周期：只保留先出现的那条（p1 优先），
+    // 重复周期不计算、不显示。否则 key 撞车会让两线被当成一条，
+    // 增量阶段还会共用同一数组递推两次导致数值偏移。
+    const seen = new Set<number>()
     periods.forEach((period, i) => {
       if (!period || period < 1) return
+      const rounded = Math.round(period)
+      if (seen.has(rounded)) return
+      seen.add(rounded)
       const slot = `p${i + 1}`
       out.push({
-        key: `ema_${Math.round(period)}`,
+        key: `ema_${rounded}`,
         slot,
         color: c[slot] ?? EMA_COLORS[i % EMA_COLORS.length],
-        values: ema(bars, Math.round(period))
+        values: ema(bars, rounded)
       })
     })
     return out
@@ -706,7 +731,12 @@ export function subPaneView(
   bars: Bar[],
   params: Record<string, number> | null,
   theme: { upColor: string; downColor: string },
-  colors?: Record<string, string> | null
+  colors?: Record<string, string> | null,
+  /** perf：一次计算同时产出增量种子状态，省掉调用方为拿 state 再算一遍 macd/rsi */
+  stateOut?: {
+    rsiState?: { avgGain: number; avgLoss: number }
+    macdState?: { emaFast: number; emaSlow: number; dea: number; seen: number }
+  }
 ): SubPaneView {
   const p = params ?? resolveParams(id)
   const title = indicatorTitle(id, p)
@@ -736,7 +766,7 @@ export function subPaneView(
     const fast = Math.max(1, Math.round(p.fast ?? 12))
     const slow = Math.max(2, Math.round(p.slow ?? 26))
     const sig = Math.max(1, Math.round(p.signal ?? 9))
-    const { dif, dea, hist } = macd(bars, fast, slow, sig)
+    const { dif, dea, hist } = macd(bars, fast, slow, sig, stateOut?.macdState)
     return {
       id,
       title,
@@ -772,7 +802,7 @@ export function subPaneView(
           key: 'rsi',
           slot: 'main',
           type: 'line',
-          values: rsi(bars, Math.round(p.period ?? 14)),
+          values: rsi(bars, Math.round(p.period ?? 14), stateOut?.rsiState),
           color: c.main
         }
       ]
@@ -916,10 +946,15 @@ export function overlayLinesTail(
     const out: OverlayLine[] = []
     let invalid = false
     const periods = [p.p1, p.p2, p.p3]
+    // 与全量 overlayLines 同规则：相同周期只保留先出现的槽位，
+    // 避免两条线共用同一 values 数组被递推两次。
+    const seen = new Set<number>()
     periods.forEach((period0, idx) => {
       if (invalid) return
       if (!period0 || period0 < 1) return
       const period = Math.round(period0)
+      if (seen.has(period)) return
+      seen.add(period)
       const key = `ema_${period}`
       const values = prev.valuesByKey[key]
       const seedIdx = from - 1

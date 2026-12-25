@@ -10,12 +10,14 @@ import { join } from 'node:path'
 import { IPC } from '@shared/constants/ipc'
 
 /**
- * 临时诊断落盘（定位「后退 K 线后无法回放」，定位后移除）。
- * 主进程 DB handler 与渲染层（经 DIAG_REPLAY_LOG IPC）都写同一个文件，
- * 用到达时间戳可判断 completeSession / rollbackSession 的先后顺序。
+ * 诊断落盘（定位「后退 K 线后无法回放」等问题）。
+ * perf 修复：原先无条件同步 appendFileSync 每次都阻塞主进程；改为仅当
+ * 环境变量 TR_DIAG=1 时才写盘——平时零开销，需要排查时设该变量重启即可。
  */
 const REPLAY_DIAG_FILE = 'replay-retreat-diagnostic.log'
+const DIAG_ENABLED = process.env.TR_DIAG === '1'
 function diagLine(scope: string, msg: string): void {
+  if (!DIAG_ENABLED) return
   try {
     const line = `${new Date().toISOString()} [${scope}] ${msg}\n`
     appendFileSync(join(app.getPath('userData'), REPLAY_DIAG_FILE), line, 'utf-8')
@@ -565,7 +567,9 @@ export function registerDbHandlers(): void {
     // 浮窗反复开关 / 多浮窗共用同一区间时命中缓存，免掉重复查库 + 打包
     const key = `${datasetId}:${fromTime}:${toTime}`
     return cachedCandles(key, () => {
-      // 上限 60 万根（约 1 年 1 分钟数据），防止一次拉爆内存
+      // 上限 60 万根（约 1 年 1 分钟数据），防止一次拉爆内存。
+      // perf 复核：raw(true) 让每行返回数值数组而非带 6 个属性名的 JS 对象，
+      // 60 万行时省掉大量对象分配与主进程 GC 抖动；列顺序与 SELECT 一致。
       const rows = m()
         .prepare(
           `SELECT time, open, high, low, close, volume
@@ -574,19 +578,21 @@ export function registerDbHandlers(): void {
             ORDER BY time
             LIMIT 600000`
         )
-        .all(datasetId, fromTime, toTime) as any[]
+        .raw(true)
+        .all(datasetId, fromTime, toTime) as unknown as number[][]
 
       const buffer = new ArrayBuffer(rows.length * 48) // 6 个 float64
       const view = new Float64Array(buffer)
-      rows.forEach((row, i) => {
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]
         const base = i * 6
-        view[base] = row.time
-        view[base + 1] = row.open
-        view[base + 2] = row.high
-        view[base + 3] = row.low
-        view[base + 4] = row.close
-        view[base + 5] = row.volume
-      })
+        view[base] = row[0]
+        view[base + 1] = row[1]
+        view[base + 2] = row[2]
+        view[base + 3] = row[3]
+        view[base + 4] = row[4]
+        view[base + 5] = row[5]
+      }
       return { buffer, count: rows.length }
     })
   })
