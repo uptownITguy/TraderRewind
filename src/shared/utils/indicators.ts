@@ -73,7 +73,9 @@ export function macd(
   bars: Bar[],
   fast = 12,
   slow = 26,
-  signalPeriod = 9
+  signalPeriod = 9,
+  /** bug15②：可选输出末态（emaFast/emaSlow/dea/seen），供增量缓存种子；仅在稳态（dea 非空）时写入 */
+  stateOut?: { emaFast: number; emaSlow: number; dea: number; seen: number }
 ): { dif: Series; dea: Series; hist: Series } {
   const emaFast = ema(bars, fast)
   const emaSlow = ema(bars, slow)
@@ -91,6 +93,10 @@ export function macd(
   const k = 2 / (signalPeriod + 1)
   let prev: number | null = null
   let seen = 0
+  // perf 修复（MACD 增量 seen 差 1 永不命中）：stateOut 保存「下一轮 from-1」即
+  // bars.length-2 处的状态。末根可能是未收盘桶会被重算；增量校验用
+  // st.seen === from - firstDif，只有保存到 N-2 才正好对齐，否则每步都回退全量。
+  let seedSeen = 0
   for (let i = 0; i < bars.length; i++) {
     const v = dif[i]
     if (v == null) continue
@@ -100,11 +106,28 @@ export function macd(
       dea[i] = prev
       hist[i] = (v - prev) * 2
     }
+    if (i === bars.length - 2) seedSeen = seen
+  }
+  if (stateOut && bars.length > 1) {
+    const ef = emaFast[bars.length - 2]
+    const es = emaSlow[bars.length - 2]
+    const seedDea = dea[bars.length - 2]
+    if (ef != null && es != null && seedDea != null) {
+      stateOut.emaFast = ef
+      stateOut.emaSlow = es
+      stateOut.dea = seedDea
+      stateOut.seen = seedSeen
+    }
   }
   return { dif, dea, hist }
 }
 
-export function rsi(bars: Bar[], period = 14): Series {
+export function rsi(
+  bars: Bar[],
+  period = 14,
+  /** bug15②：可选输出末态（Wilder avgGain/avgLoss），供增量缓存种子；仅在 out 末值非空时写入 */
+  stateOut?: { avgGain: number; avgLoss: number }
+): Series {
   const out: Series = new Array(bars.length).fill(null)
   if (bars.length < period + 1) return out
 
@@ -119,6 +142,15 @@ export function rsi(bars: Bar[], period = 14): Series {
   let avgLoss = loss / period
   out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
 
+  // perf 修复（RSI 增量 off-by-one）：stateOut 要保存「下一轮 from-1」处的状态，
+  // 即 bars.length-2。末根 bars.length-1 可能是未收盘桶，下一轮会从 from=prevLen-1
+  // 重算它；若沿用末根状态，该根涨跌会被计入两次 → 数值逐根漂移。
+  let seedGain: number | null = null
+  let seedLoss: number | null = null
+  if (bars.length - 2 === period) {
+    seedGain = avgGain
+    seedLoss = avgLoss
+  }
   for (let i = period + 1; i < bars.length; i++) {
     const diff = bars[i].close - bars[i - 1].close
     const g = diff > 0 ? diff : 0
@@ -126,6 +158,14 @@ export function rsi(bars: Bar[], period = 14): Series {
     avgGain = (avgGain * (period - 1) + g) / period
     avgLoss = (avgLoss * (period - 1) + l) / period
     out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
+    if (i === bars.length - 2) {
+      seedGain = avgGain
+      seedLoss = avgLoss
+    }
+  }
+  if (stateOut && seedGain != null && seedLoss != null) {
+    stateOut.avgGain = seedGain
+    stateOut.avgLoss = seedLoss
   }
   return out
 }
@@ -485,6 +525,76 @@ export function makeInstance(id: IndicatorId, params?: Record<string, number> | 
   return { uid: createInstanceUid(), id, params: params ?? resolveParams(id) }
 }
 
+// ------------------------------------------------------------
+// 指标实例的增删改操作（主图 / 分屏副图 / 浮窗共用）
+//
+// 纯函数：只变换传入的 list，返回新数组；不碰模块级变量、不读 store、
+// 不写 localStorage。各窗传自己的 list，因此天然互不影响。
+// 共享的是「怎么改一条指标」的算法，不是「改哪份数据 / 存到哪里」。
+// ------------------------------------------------------------
+
+export type IndicatorOp =
+  | { op: 'add'; id: IndicatorId }
+  | { op: 'remove'; uid: string }
+  | { op: 'clear' }
+  | { op: 'params'; uid: string; key: string; value: number }
+  | { op: 'color'; uid: string; slot: string; color: string }
+  | { op: 'reset'; uid: string }
+  | { op: 'hidden'; uid: string; hidden: boolean }
+
+/**
+ * 对一份指标 list 施加一次操作，返回新 list 与是否成功。
+ * ok:false 只发生在 sub 类指标已达 MAX_SUB_PANES 上限时（不改动原 list）。
+ */
+export function applyIndicatorOp(
+  list: IndicatorInstance[],
+  cmd: IndicatorOp,
+  kind: IndicatorKind
+): { list: IndicatorInstance[]; ok: boolean } {
+  switch (cmd.op) {
+    case 'add':
+      if (kind === 'sub' && list.length >= MAX_SUB_PANES) return { list, ok: false }
+      return { list: [...list, makeInstance(cmd.id)], ok: true }
+    case 'remove':
+      return { list: list.filter((x) => x.uid !== cmd.uid), ok: true }
+    case 'clear':
+      return { list: [], ok: true }
+    case 'params':
+      return {
+        list: list.map((x) =>
+          x.uid === cmd.uid ? { ...x, params: { ...x.params, [cmd.key]: cmd.value } } : x
+        ),
+        ok: true
+      }
+    case 'color':
+      return {
+        list: list.map((x) =>
+          x.uid === cmd.uid ? { ...x, colors: { ...(x.colors ?? {}), [cmd.slot]: cmd.color } } : x
+        ),
+        ok: true
+      }
+    case 'reset':
+      // 参数按 id 取默认，colors 整体清掉（不是逐 slot 还原）
+      return {
+        list: list.map((x) =>
+          x.uid === cmd.uid ? { ...x, params: resolveParams(x.id), colors: undefined } : x
+        ),
+        ok: true
+      }
+    case 'hidden':
+      return {
+        list: list.map((x) => {
+          if (x.uid !== cmd.uid) return x
+          if (cmd.hidden) return { ...x, hidden: true }
+          const next = { ...x }
+          delete next.hidden // 删除字段而非置 false，隐藏实例仍留在 list 里
+          return next
+        }),
+        ok: true
+      }
+  }
+}
+
 /** 指标在菜单 / 图例里的原始名字（不带参数） */
 export function indicatorLabel(id: IndicatorId): string {
   return findDef(id).label
@@ -545,14 +655,21 @@ export function overlayLines(
   if (id === 'ema') {
     const out: OverlayLine[] = []
     const periods = [p.p1, p.p2, p.p3]
+    // 同一指标内若多个槽位配了相同周期：只保留先出现的那条（p1 优先），
+    // 重复周期不计算、不显示。否则 key 撞车会让两线被当成一条，
+    // 增量阶段还会共用同一数组递推两次导致数值偏移。
+    const seen = new Set<number>()
     periods.forEach((period, i) => {
       if (!period || period < 1) return
+      const rounded = Math.round(period)
+      if (seen.has(rounded)) return
+      seen.add(rounded)
       const slot = `p${i + 1}`
       out.push({
-        key: `ema_${Math.round(period)}`,
+        key: `ema_${rounded}`,
         slot,
         color: c[slot] ?? EMA_COLORS[i % EMA_COLORS.length],
-        values: ema(bars, Math.round(period))
+        values: ema(bars, rounded)
       })
     })
     return out
@@ -614,7 +731,12 @@ export function subPaneView(
   bars: Bar[],
   params: Record<string, number> | null,
   theme: { upColor: string; downColor: string },
-  colors?: Record<string, string> | null
+  colors?: Record<string, string> | null,
+  /** perf：一次计算同时产出增量种子状态，省掉调用方为拿 state 再算一遍 macd/rsi */
+  stateOut?: {
+    rsiState?: { avgGain: number; avgLoss: number }
+    macdState?: { emaFast: number; emaSlow: number; dea: number; seen: number }
+  }
 ): SubPaneView {
   const p = params ?? resolveParams(id)
   const title = indicatorTitle(id, p)
@@ -644,7 +766,7 @@ export function subPaneView(
     const fast = Math.max(1, Math.round(p.fast ?? 12))
     const slow = Math.max(2, Math.round(p.slow ?? 26))
     const sig = Math.max(1, Math.round(p.signal ?? 9))
-    const { dif, dea, hist } = macd(bars, fast, slow, sig)
+    const { dif, dea, hist } = macd(bars, fast, slow, sig, stateOut?.macdState)
     return {
       id,
       title,
@@ -680,7 +802,7 @@ export function subPaneView(
           key: 'rsi',
           slot: 'main',
           type: 'line',
-          values: rsi(bars, Math.round(p.period ?? 14)),
+          values: rsi(bars, Math.round(p.period ?? 14), stateOut?.rsiState),
           color: c.main
         }
       ]
@@ -756,5 +878,405 @@ export function subPaneView(
     format: 'volume',
     guides: [],
     series: [{ key: 'obv', slot: 'main', type: 'line', values: obv(bars), color: c.main }]
+  }
+}
+
+// ------------------------------------------------------------
+// bug15②：指标尾部增量计算（精确，不做数值近似）
+//
+// 所有指标都是因果序列（values[i] 只依赖 bars[0..i]）：bars 前缀不变时，
+// values[0..from-2] 精确不变可原地复用，只需重算 [from, len)。
+// from = prev.barsLen - 1（上一份缓存的最后一根——它当时可能是未收盘桶，
+// 现在已收盘，自身值也要重算）。
+//
+// 状态恢复策略：
+//   · sma/boll/cci/vol：窗口函数，逐下标按窗口重算，无需状态；
+//   · ema/atr/obv/kdj：递推状态可从上一份输出恢复（稳态时 out[i] 即状态）；
+//   · macd/rsi：状态无法仅凭输出恢复（macd 是两条 EMA 链、rsi 是
+//     avgGain/avgLoss 二元状态），由调用方经 prev.macdState / prev.rsiState
+//     携带（全量路径经 macd/rsi 的 stateOut 参数写入缓存）。
+// 任何种子无效（暖机期 / 缓存缺失 / 参数指纹不一致）→ 返回 null，调用方回落全量。
+// ------------------------------------------------------------
+
+export interface IndicatorTailPrev {
+  /** 缓存对应的 bars 长度 */
+  barsLen: number
+  /** 上一份输出的各线 values（本模块会原地补写/追加尾部） */
+  valuesByKey: Record<string, Series>
+  /** hist 类逐根颜色数组（vol / macd），随 values 一起补写 */
+  colorsByKey?: Record<string, string[] | undefined>
+  rsiState?: { avgGain: number; avgLoss: number } | null
+  macdState?: { emaFast: number; emaSlow: number; dea: number; seen: number } | null
+}
+
+export interface IndicatorTailResult {
+  rsiState: { avgGain: number; avgLoss: number } | null
+  macdState: { emaFast: number; emaSlow: number; dea: number; seen: number } | null
+}
+
+function extendSeries(values: Series, len: number): Series {
+  while (values.length < len) values.push(null)
+  return values
+}
+
+/** 窗口函数：单下标的 SMA（O(period)，尾部只有 1~2 个点，代价可忽略） */
+function smaAt(bars: Bar[], i: number, period: number): number | null {
+  if (period <= 0 || i < period - 1) return null
+  let sum = 0
+  for (let x = i - period + 1; x <= i; x++) sum += bars[x].close
+  return sum / period
+}
+
+/** 主图叠加（EMA / BOLL）尾部增量；无法安全增量时返回 null */
+export function overlayLinesTail(
+  id: 'ema' | 'boll',
+  bars: Bar[],
+  params?: Record<string, number> | null,
+  colors?: Record<string, string> | null,
+  prev?: IndicatorTailPrev | null
+): OverlayLine[] | null {
+  if (!prev || prev.barsLen < 1) return null
+  const from = prev.barsLen - 1
+  const len = bars.length
+  if (from < 1 || len <= from) return null
+  const p = params ?? resolveParams(id)
+  const c = resolveColors(id, colors)
+
+  if (id === 'ema') {
+    const out: OverlayLine[] = []
+    let invalid = false
+    const periods = [p.p1, p.p2, p.p3]
+    // 与全量 overlayLines 同规则：相同周期只保留先出现的槽位，
+    // 避免两条线共用同一 values 数组被递推两次。
+    const seen = new Set<number>()
+    periods.forEach((period0, idx) => {
+      if (invalid) return
+      if (!period0 || period0 < 1) return
+      const period = Math.round(period0)
+      if (seen.has(period)) return
+      seen.add(period)
+      const key = `ema_${period}`
+      const values = prev.valuesByKey[key]
+      const seedIdx = from - 1
+      if (!values || values.length < from || seedIdx < period - 1 || values[seedIdx] == null) {
+        invalid = true
+        return
+      }
+      const k = 2 / (period + 1)
+      let prevEma = values[seedIdx] as number
+      extendSeries(values, len)
+      for (let i = from; i < len; i++) {
+        prevEma = bars[i].close * k + prevEma * (1 - k)
+        values[i] = prevEma
+      }
+      const slot = `p${idx + 1}`
+      out.push({
+        key,
+        slot,
+        color: c[slot] ?? EMA_COLORS[idx % EMA_COLORS.length],
+        values
+      })
+    })
+    if (invalid) return null
+    return out
+  }
+
+  // boll：窗口函数逐下标重算（middle = SMA(close)，上下轨 = middle ± mult·σ）
+  const period = Math.round(p.period ?? 20)
+  const mult = p.mult ?? 2
+  const up = prev.valuesByKey['boll_up']
+  const mid = prev.valuesByKey['boll_mid']
+  const low = prev.valuesByKey['boll_low']
+  if (!up || !mid || !low || up.length < from || mid.length < from || low.length < from) return null
+  extendSeries(up, len)
+  extendSeries(mid, len)
+  extendSeries(low, len)
+  for (let i = from; i < len; i++) {
+    const m = smaAt(bars, i, period)
+    if (m == null) {
+      mid[i] = null
+      up[i] = null
+      low[i] = null
+      continue
+    }
+    let sum = 0
+    for (let x = i - period + 1; x <= i; x++) {
+      const d = bars[x].close - m
+      sum += d * d
+    }
+    const sd = Math.sqrt(sum / period)
+    mid[i] = m
+    up[i] = m + mult * sd
+    low[i] = m - mult * sd
+  }
+  return [
+    { key: 'boll_up', slot: 'up', color: c.up, values: up },
+    { key: 'boll_mid', slot: 'mid', color: c.mid, values: mid },
+    { key: 'boll_low', slot: 'low', color: c.low, values: low }
+  ]
+}
+
+/** 副图（vol/macd/rsi/kdj/cci/atr/obv）尾部增量；无法安全增量时返回 null */
+export function subPaneViewTail(
+  id: SubPaneId,
+  bars: Bar[],
+  params: Record<string, number> | null,
+  theme: { upColor: string; downColor: string },
+  colors?: Record<string, string> | null,
+  prev?: IndicatorTailPrev | null
+): (SubPaneView & IndicatorTailResult) | null {
+  if (!prev || prev.barsLen < 1) return null
+  const from = prev.barsLen - 1
+  const len = bars.length
+  if (from < 1 || len <= from) return null
+  const p = params ?? resolveParams(id)
+  const title = indicatorTitle(id, p)
+  const c = resolveColors(id, colors)
+
+  if (id === 'vol') {
+    const values = prev.valuesByKey['vol']
+    const colorsArr = prev.colorsByKey?.['vol']
+    if (!values || !colorsArr || values.length < from) return null
+    extendSeries(values, len)
+    while (colorsArr.length < len) colorsArr.push('')
+    for (let i = from; i < len; i++) {
+      values[i] = bars[i].volume
+      colorsArr[i] = bars[i].close >= bars[i].open ? alpha(theme.upColor, 0.55) : alpha(theme.downColor, 0.55)
+    }
+    return {
+      id,
+      title,
+      guides: [],
+      format: 'volume',
+      series: [{ key: 'vol', slot: 'vol', type: 'hist', values, colors: colorsArr }],
+      rsiState: prev.rsiState ?? null,
+      macdState: prev.macdState ?? null
+    }
+  }
+
+  if (id === 'macd') {
+    const fast = Math.max(1, Math.round(p.fast ?? 12))
+    const slow = Math.max(2, Math.round(p.slow ?? 26))
+    const sig = Math.max(1, Math.round(p.signal ?? 9))
+    const st = prev.macdState
+    const hist = prev.valuesByKey['macd_hist']
+    const dif = prev.valuesByKey['macd_dif']
+    const dea = prev.valuesByKey['macd_dea']
+    const histColors = prev.colorsByKey?.['macd_hist']
+    if (!st || !hist || !dif || !dea || !histColors || dif.length < from) return null
+    const firstDif = Math.max(fast, slow) - 1
+    // 种子一致性：seen 必须正好对应 from-1（参数没变过）；dea 稳态（seen ≥ sig）
+    if (st.seen !== from - firstDif || st.seen < sig) return null
+    extendSeries(dif, len)
+    extendSeries(dea, len)
+    extendSeries(hist, len)
+    while (histColors.length < len) histColors.push('')
+    const kF = 2 / (fast + 1)
+    const kS = 2 / (slow + 1)
+    const kSig = 2 / (sig + 1)
+    let emaF = st.emaFast
+    let emaS = st.emaSlow
+    let prevDea = st.dea
+    let seen = st.seen
+    for (let i = from; i < len; i++) {
+      const close = bars[i].close
+      emaF = close * kF + emaF * (1 - kF)
+      emaS = close * kS + emaS * (1 - kS)
+      const d = emaF - emaS
+      dif[i] = d
+      seen += 1
+      prevDea = d * kSig + prevDea * (1 - kSig)
+      if (seen >= sig) {
+        dea[i] = prevDea
+        hist[i] = (d - prevDea) * 2
+        histColors[i] = d - prevDea >= 0 ? alpha(theme.upColor, 0.65) : alpha(theme.downColor, 0.65)
+      } else {
+        dea[i] = null
+        hist[i] = null
+        histColors[i] = ''
+      }
+    }
+    return {
+      id,
+      title,
+      format: 'plain',
+      guides: [{ value: 0, color: 'rgba(255,255,255,0.18)' }],
+      series: [
+        {
+          key: 'macd_hist',
+          slot: 'hist',
+          type: 'hist',
+          values: hist,
+          colors: histColors
+        },
+        { key: 'macd_dif', slot: 'dif', type: 'line', values: dif, color: c.dif },
+        { key: 'macd_dea', slot: 'dea', type: 'line', values: dea, color: c.dea }
+      ],
+      rsiState: prev.rsiState ?? null,
+      macdState: { emaFast: emaF, emaSlow: emaS, dea: prevDea, seen }
+    }
+  }
+
+  if (id === 'rsi') {
+    const period = Math.max(1, Math.round(p.period ?? 14))
+    const st = prev.rsiState
+    const values = prev.valuesByKey['rsi']
+    if (!st || !values || values.length < from) return null
+    // 种子下标 from-1 必须 ≥ period（首个非空 RSI），否则状态无效
+    if (from - 1 < period) return null
+    extendSeries(values, len)
+    let avgGain = st.avgGain
+    let avgLoss = st.avgLoss
+    for (let i = from; i < len; i++) {
+      const diff = bars[i].close - bars[i - 1].close
+      const g = diff > 0 ? diff : 0
+      const l = diff < 0 ? -diff : 0
+      avgGain = (avgGain * (period - 1) + g) / period
+      avgLoss = (avgLoss * (period - 1) + l) / period
+      values[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
+    }
+    return {
+      id,
+      title,
+      format: 'plain',
+      guides: [
+        { value: 70, color: 'rgba(239,68,68,0.35)' },
+        { value: 30, color: 'rgba(34,197,94,0.35)' }
+      ],
+      series: [{ key: 'rsi', slot: 'main', type: 'line', values, color: c.main }],
+      rsiState: { avgGain, avgLoss },
+      macdState: prev.macdState ?? null
+    }
+  }
+
+  if (id === 'kdj') {
+    const n = Math.max(1, Math.round(p.n ?? 9))
+    const kP = Math.max(1, Math.round(p.kPeriod ?? 3))
+    const dP = Math.max(1, Math.round(p.dPeriod ?? 3))
+    const k = prev.valuesByKey['kdj_k']
+    const d = prev.valuesByKey['kdj_d']
+    const j = prev.valuesByKey['kdj_j']
+    if (!k || !d || !j || k.length < from || d.length < from) return null
+    const seedIdx = from - 1
+    if (k[seedIdx] == null || d[seedIdx] == null) return null
+    let prevK = k[seedIdx] as number
+    let prevD = d[seedIdx] as number
+    extendSeries(k, len)
+    extendSeries(d, len)
+    extendSeries(j, len)
+    for (let i = from; i < len; i++) {
+      let hh = -Infinity
+      let ll = Infinity
+      for (let x = i - n + 1; x <= i; x++) {
+        if (bars[x].high > hh) hh = bars[x].high
+        if (bars[x].low < ll) ll = bars[x].low
+      }
+      const rsv = hh === ll ? 50 : ((bars[i].close - ll) / (hh - ll)) * 100
+      prevK = ((kP - 1) * prevK + rsv) / kP
+      prevD = ((dP - 1) * prevD + prevK) / dP
+      k[i] = prevK
+      d[i] = prevD
+      j[i] = 3 * prevK - 2 * prevD
+    }
+    return {
+      id,
+      title,
+      format: 'plain',
+      guides: [
+        { value: 80, color: 'rgba(239,68,68,0.28)' },
+        { value: 20, color: 'rgba(34,197,94,0.28)' }
+      ],
+      series: [
+        { key: 'kdj_k', slot: 'k', type: 'line', values: k, color: c.k },
+        { key: 'kdj_d', slot: 'd', type: 'line', values: d, color: c.d },
+        { key: 'kdj_j', slot: 'j', type: 'line', values: j, color: c.j }
+      ],
+      rsiState: prev.rsiState ?? null,
+      macdState: prev.macdState ?? null
+    }
+  }
+
+  if (id === 'cci') {
+    const period = Math.max(1, Math.round(p.period ?? 14))
+    const values = prev.valuesByKey['cci']
+    if (!values || values.length < from) return null
+    extendSeries(values, len)
+    for (let i = from; i < len; i++) {
+      if (i < period - 1) {
+        values[i] = null
+        continue
+      }
+      let sum = 0
+      for (let x = i - period + 1; x <= i; x++) sum += tp(bars[x])
+      const ma = sum / period
+      let dev = 0
+      for (let x = i - period + 1; x <= i; x++) dev += Math.abs(tp(bars[x]) - ma)
+      const md = dev / period
+      values[i] = md === 0 ? 0 : (tp(bars[i]) - ma) / (0.015 * md)
+    }
+    return {
+      id,
+      title,
+      format: 'plain',
+      guides: [
+        { value: 100, color: 'rgba(239,68,68,0.32)' },
+        { value: -100, color: 'rgba(34,197,94,0.32)' },
+        { value: 0, color: 'rgba(255,255,255,0.14)' }
+      ],
+      series: [{ key: 'cci', slot: 'main', type: 'line', values, color: c.main }],
+      rsiState: prev.rsiState ?? null,
+      macdState: prev.macdState ?? null
+    }
+  }
+
+  if (id === 'atr') {
+    const period = Math.max(1, Math.round(p.period ?? 14))
+    const values = prev.valuesByKey['atr']
+    if (!values || values.length < from) return null
+    const seedIdx = from - 1
+    if (seedIdx < period - 1 || values[seedIdx] == null) return null
+    extendSeries(values, len)
+    let prevAtr = values[seedIdx] as number
+    for (let i = from; i < len; i++) {
+      const pc = bars[i - 1].close
+      const tr = Math.max(
+        bars[i].high - bars[i].low,
+        Math.abs(bars[i].high - pc),
+        Math.abs(bars[i].low - pc)
+      )
+      prevAtr = (prevAtr * (period - 1) + tr) / period
+      values[i] = prevAtr
+    }
+    return {
+      id,
+      title,
+      format: 'price',
+      guides: [],
+      series: [{ key: 'atr', slot: 'main', type: 'line', values, color: c.main }],
+      rsiState: prev.rsiState ?? null,
+      macdState: prev.macdState ?? null
+    }
+  }
+
+  // obv
+  const values = prev.valuesByKey['obv']
+  if (!values || values.length < from) return null
+  const seedIdx = from - 1
+  if (values[seedIdx] == null) return null
+  extendSeries(values, len)
+  let acc = values[seedIdx] as number
+  for (let i = from; i < len; i++) {
+    if (bars[i].close > bars[i - 1].close) acc += bars[i].volume
+    else if (bars[i].close < bars[i - 1].close) acc -= bars[i].volume
+    values[i] = acc
+  }
+  return {
+    id: 'obv',
+    title,
+    format: 'volume',
+    guides: [],
+    series: [{ key: 'obv', slot: 'main', type: 'line', values, color: c.main }],
+    rsiState: prev.rsiState ?? null,
+    macdState: prev.macdState ?? null
   }
 }

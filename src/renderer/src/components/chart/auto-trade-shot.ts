@@ -10,13 +10,9 @@
 
 import {
   CandlestickSeries,
-  LineSeries,
   LineStyle,
   TickMarkType,
   createChart,
-  createSeriesMarkers,
-  type ISeriesMarkersPluginApi,
-  type SeriesMarker,
   type Time,
   type UTCTimestamp
 } from 'lightweight-charts'
@@ -32,6 +28,8 @@ import {
   TRADE_SHOT_CSS_HEIGHT,
   TRADE_SHOT_CSS_WIDTH
 } from './trade-shot'
+// bug16：标记风格与主图统一（尖锚定三角 + 尖到尖连线），复用同一套绘制函数与配色
+import { drawTriangle, TRADE_WIN_COLOR, TRADE_LOSS_COLOR } from './trade-lines'
 import type { ClosedTrade } from '../../stores/training-store'
 
 export interface AutoTradeShotOptions {
@@ -182,16 +180,11 @@ async function captureOne(
     lastValueVisible: false,
     priceFormat: { type: 'price', precision: trade.digits, minMove: Math.pow(10, -trade.digits) }
   })
-  const connector = chart.addSeries(LineSeries, {
-    color: '#38bdf8',
-    lineWidth: 1,
-    lineStyle: LineStyle.Dotted,
-    priceLineVisible: false,
-    lastValueVisible: false,
-    crosshairMarkerVisible: false,
-    autoscaleInfoProvider: () => null
-  })
-  const markers: ISeriesMarkersPluginApi<Time> = createSeriesMarkers(series, [])
+  // bug16：开/平标记与连线改为自绘 overlay（与主图同一套尖锚定三角风格），
+  // LWC 原生 marker 挂在 K 线上下方、落不到成交价上，风格也对不齐
+  const overlay = document.createElement('canvas')
+  overlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;'
+  host.appendChild(overlay)
 
   try {
     series.setData(
@@ -206,11 +199,12 @@ async function captureOne(
 
     const entryT = snapBarTime(bars, trade.entryTime)
     const exitT = snapBarTime(bars, Math.max(trade.exitTime, trade.entryTime))
-    const entryColor = trade.side === 'buy' ? '#38bdf8' : '#f97316'
+    // bug16：参考线颜色与连线/三角统一为盈亏色（涨红跌绿）
+    const lineColor = trade.pnl >= 0 ? TRADE_WIN_COLOR : TRADE_LOSS_COLOR
 
     series.createPriceLine({
       price: trade.entryPrice,
-      color: entryColor,
+      color: lineColor,
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: true,
@@ -218,49 +212,60 @@ async function captureOne(
     })
     series.createPriceLine({
       price: trade.exitPrice,
-      color: '#eab308',
+      color: lineColor,
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: true,
       title: t('tradeShot.exit')
     })
-    const markerList: SeriesMarker<Time>[] = []
-    if (entryT != null) {
-      markerList.push({
-        time: entryT as UTCTimestamp,
-        position: trade.side === 'buy' ? 'belowBar' : 'aboveBar',
-        color: entryColor,
-        shape: trade.side === 'buy' ? 'arrowUp' : 'arrowDown',
-        text: t('tradeShot.entry')
-      })
-    }
-    if (exitT != null && exitT !== entryT) {
-      markerList.push({
-        time: exitT as UTCTimestamp,
-        position: trade.side === 'buy' ? 'aboveBar' : 'belowBar',
-        color: '#eab308',
-        shape: 'circle',
-        text: t('tradeShot.exit')
-      })
-    }
-    markers.setMarkers([...markerList].sort((a, b) => Number(a.time) - Number(b.time)))
-
-    if (entryT != null && exitT != null && exitT > entryT) {
-      connector.applyOptions({ color: entryColor })
-      connector.setData([
-        { time: entryT as UTCTimestamp, value: trade.entryPrice },
-        { time: exitT as UTCTimestamp, value: trade.exitPrice }
-      ])
-    } else {
-      connector.setData([])
-    }
 
     chart.timeScale().fitContent()
     await waitForPaint()
 
+    // bug16：自绘标记层 —— 尖锚定三角 + 尖到尖连线（配色/虚线与主图成交连线一致，
+    // 描边跟随主题文字色）；深浅主题通用
+    const dpr = window.devicePixelRatio || 1
+    const cssW = host.clientWidth || TRADE_SHOT_CSS_WIDTH
+    const cssH = host.clientHeight || TRADE_SHOT_CSS_HEIGHT
+    overlay.width = Math.round(cssW * dpr)
+    overlay.height = Math.round(cssH * dpr)
+    const octx = overlay.getContext('2d')
+    if (octx) {
+      octx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      octx.clearRect(0, 0, cssW, cssH)
+      const ex = entryT != null ? chart.timeScale().timeToCoordinate(entryT as UTCTimestamp) : null
+      const xx = exitT != null ? chart.timeScale().timeToCoordinate(exitT as UTCTimestamp) : null
+      const ey = series.priceToCoordinate(trade.entryPrice)
+      const xy = series.priceToCoordinate(trade.exitPrice)
+      if (ex != null && ey != null && xx != null && xy != null) {
+        const lineColor = trade.pnl >= 0 ? TRADE_WIN_COLOR : TRADE_LOSS_COLOR
+        const stroke = theme.textColor || '#8b8b8b'
+        octx.strokeStyle = lineColor
+        octx.fillStyle = lineColor
+        octx.lineWidth = 1
+        octx.setLineDash([4, 3])
+        octx.beginPath()
+        octx.moveTo(ex as number, ey as number)
+        octx.lineTo(xx as number, xy as number)
+        octx.stroke()
+        octx.setLineDash([])
+        const entryUp = trade.side === 'buy'
+        drawTriangle(octx, ex as number, ey as number, entryUp ? -1 : 1, false, stroke)
+        drawTriangle(octx, xx as number, xy as number, entryUp ? 1 : -1, false, stroke)
+      }
+    }
+
     const shot = chart.takeScreenshot()
     if (!shot || shot.width === 0 || shot.height === 0) return
-    const image = composeTradeShot(shot, {
+    // bug16：takeScreenshot 只含 LWC 画布，把自绘标记层合成进输出图
+    const merged = document.createElement('canvas')
+    merged.width = shot.width
+    merged.height = shot.height
+    const mctx = merged.getContext('2d')
+    if (!mctx) return
+    mctx.drawImage(shot, 0, 0)
+    mctx.drawImage(overlay, 0, 0, shot.width, shot.height)
+    const image = composeTradeShot(merged, {
       trade,
       timeframe: tf,
       tz: opts.tz,
@@ -271,11 +276,6 @@ async function captureOne(
     if (!image.dataUrl) return
     await saveShot(opts.sessionId, trade.id, tf, image)
   } finally {
-    try {
-      markers.detach()
-    } catch {
-      // 图表已经销毁时忽略
-    }
     chart.remove()
     host.remove()
   }

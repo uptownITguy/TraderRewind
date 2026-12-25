@@ -113,7 +113,7 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
   // 或者不知不觉下了一份自己没要的数据。让用户自己选。
   selected: [],
   timeframe: 'M1',
-  dateFrom: dateOffsetISO(-7),
+  dateFrom: dateOffsetISO(-6),
   dateTo: todayISO(),
   concurrency: 24,
   // 代理默认留空 = 直连。只有用户自己在设置里填过才走代理，

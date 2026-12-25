@@ -53,6 +53,16 @@ export default defineConfig({
         '@': resolve('src/renderer/src'),
         '@shared': resolve('src/shared')
       }
+    },
+    build: {
+      rollupOptions: {
+        input: {
+          // 主界面
+          index: resolve('src/renderer/index.html'),
+          // 图表弹窗（多窗口：每个弹窗一个 OS 窗口，独立入口）
+          popup: resolve('src/renderer/popup.html')
+        }
+      }
     }
   }
 })

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   FolderOpen,
   FolderCog,
@@ -22,17 +22,25 @@ import {
   Copy,
   Check,
   Power,
-  Camera
+  Camera,
+  Keyboard
 } from 'lucide-react'
 import clsx from 'clsx'
+import { ShortcutHints } from '../common/ShortcutHints'
 import { formatBytes } from '../../utils/format'
+import { tagChipClass, sortTagsByText, useTagColors } from '../../utils/tag-color'
 import { useT, useLocaleStore, translateLabel, type MessageKey } from '../../i18n'
 import { useChartThemeStore } from '../../stores/chart-theme-store'
 import { useTimezoneStore } from '../../stores/timezone-store'
 import { useTrainingStore } from '../../stores/training-store'
 import { updatePercent, useUpdateStore } from '../../stores/update-store'
 import { indicatorTitle } from '@shared/utils/indicators'
-import { MAX_TAG_LIBRARY, MAX_TRADE_TAG_LEN } from '@shared/types/trade-tags'
+import {
+  MAX_TAG_LIBRARY,
+  MAX_TRADE_TAG_LEN,
+  normalizeTagInput,
+  stripEmoji
+} from '@shared/types/trade-tags'
 import {
   AUTO_SHOT_TIMEFRAMES,
   MAX_AUTO_SHOT_TIMEFRAMES
@@ -54,13 +62,17 @@ import {
   THEME_PRESETS,
   FUTURE_BARS_MIN,
   FUTURE_BARS_MAX,
-  HISTORY_MONTHS_MIN,
-  HISTORY_MONTHS_MAX,
+  HISTORY_DAYS_MIN,
+  HISTORY_DAYS_MAX,
+  POPUP_WINDOW_BARS_MIN,
+  POPUP_WINDOW_BARS_MAX,
+  POPUP_LOOKAHEAD_BARS_MIN,
+  POPUP_LOOKAHEAD_BARS_MAX,
   type CrosshairStyle
 } from '@shared/types/chart-theme'
 
 /** 设置页的分栏：配置项太多，按类型切成 Tab */
-type TabId = 'general' | 'trading' | 'chart' | 'indicator' | 'mcp'
+type TabId = 'general' | 'trading' | 'chart' | 'indicator' | 'shortcut' | 'mcp'
 
 const TAB_STORE_KEY = 'rw.settings.tab'
 
@@ -78,6 +90,12 @@ const TABS: {
     labelKey: 'settings.tab.indicator',
     descKey: 'settings.tab.indicatorDesc',
     icon: Activity
+  },
+  {
+    id: 'shortcut',
+    labelKey: 'settings.tab.shortcut',
+    descKey: 'settings.tab.shortcutDesc',
+    icon: Keyboard
   },
   { id: 'mcp', labelKey: 'settings.tab.mcp', descKey: 'settings.tab.mcpDesc', icon: Cable }
 ]
@@ -119,6 +137,43 @@ export function SettingsPanel(): React.JSX.Element {
   const patchTheme = useChartThemeStore((s) => s.patch)
   const resetTheme = useChartThemeStore((s) => s.reset)
 
+  /**
+   * perf：改「训练前历史」等数值时会连续触发 onChange（输入 30 = 3 次），
+   * 每次都 reloadHistory 会连读 3 次 SQLite。这里防抖 300ms，只重载最后一次。
+   * patchTheme 不防抖，保持输入即时反馈。
+   */
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const scheduleReloadHistory = useCallback(() => {
+    if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current)
+    reloadTimerRef.current = setTimeout(() => {
+      reloadTimerRef.current = null
+      void useTrainingStore.getState().reloadHistory()
+    }, 300)
+  }, [])
+
+  /**
+   * 复核 2.2：浮窗窗口/前瞻参数是受控输入框，若每次 onChange 都 patchTheme，
+   * 手敲数字（1000→2500）会连发多次浮窗重取数/重绘。用本地 draft 保持输入即时反馈，
+   * 300ms 防抖后再写入 store。外部变化（reset/预设）时同步 draft。
+   */
+  const [popupBarsDraft, setPopupBarsDraft] = useState(chartTheme.popupWindowBars)
+  const [popupLookaheadDraft, setPopupLookaheadDraft] = useState(chartTheme.popupLookaheadBars)
+  const popupPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const popupPatchPendingRef = useRef<Record<string, number> | null>(null)
+  const commitPopupPatch = useCallback(() => {
+    if (popupPatchTimerRef.current) clearTimeout(popupPatchTimerRef.current)
+    popupPatchTimerRef.current = setTimeout(() => {
+      popupPatchTimerRef.current = null
+      const patch = popupPatchPendingRef.current
+      popupPatchPendingRef.current = null
+      if (patch) patchTheme(patch as any)
+    }, 300)
+  }, [patchTheme])
+  useEffect(() => {
+    setPopupBarsDraft(chartTheme.popupWindowBars)
+    setPopupLookaheadDraft(chartTheme.popupLookaheadBars)
+  }, [chartTheme.popupWindowBars, chartTheme.popupLookaheadBars])
+
   /** 当前 Tab：记住上次停在哪一页，下次进来直接定位 */
   const [tab, setTab] = useState<TabId>(() => {
     try {
@@ -136,6 +191,7 @@ export function SettingsPanel(): React.JSX.Element {
     }
   }, [tab])
 
+  useTagColors() // 跨窗首次分配新标签时刷新底色
   const timezone = useTimezoneStore((s) => s.timezone)
   const setTimezone = useTimezoneStore((s) => s.setTimezone)
   const [now, setNow] = useState(() => Date.now())
@@ -207,7 +263,7 @@ export function SettingsPanel(): React.JSX.Element {
   }, [tagInputOpen])
 
   const commitTag = (): void => {
-    const value = tagDraft.trim().slice(0, MAX_TRADE_TAG_LEN)
+    const value = normalizeTagInput(tagDraft)
     setTagDraft('')
     setTagInputOpen(false)
     if (!value || tagLibrary.includes(value) || tagLibrary.length >= MAX_TAG_LIBRARY) return
@@ -471,6 +527,7 @@ export function SettingsPanel(): React.JSX.Element {
                 {t('settings.indicator.overlay')}
               </span>
               <span
+                title={overlayNames}
                 className={clsx(
                   'truncate text-right text-[12px]',
                   noIndicator ? 'text-[var(--text-faint)]' : 'text-[var(--text-primary)]'
@@ -484,6 +541,7 @@ export function SettingsPanel(): React.JSX.Element {
                 {t('settings.indicator.subPane')}
               </span>
               <span
+                title={subPaneNames}
                 className={clsx(
                   'truncate text-right text-[12px]',
                   indicatorPrefs.subPanes.length > 0
@@ -523,12 +581,16 @@ export function SettingsPanel(): React.JSX.Element {
             <div className="flex flex-wrap items-center gap-1.5">
               <Tag size={11} className="shrink-0 text-[var(--text-faint)]" />
 
-              {tagLibrary.map((tag) => (
+              {sortTagsByText(tagLibrary).map((tag) => (
                 <span
                   key={tag}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 py-[2px] text-[11px] leading-none text-[var(--text-secondary)]"
+                  title={tag}
+                  className={clsx(
+                    'inline-flex items-center gap-1 rounded border px-1.5 py-[2px] text-[11px] leading-none',
+                    tagChipClass(tag)
+                  )}
                 >
-                  {tag}
+                  <span className="min-w-0 break-all">{tag}</span>
                   <button
                     onClick={() => setTagLibrary(tagLibrary.filter((x) => x !== tag))}
                     title={t('settings.tags.remove')}
@@ -544,7 +606,8 @@ export function SettingsPanel(): React.JSX.Element {
                   ref={tagInputRef}
                   value={tagDraft}
                   maxLength={MAX_TRADE_TAG_LEN}
-                  onChange={(e) => setTagDraft(e.target.value)}
+                  onChange={(e) => setTagDraft(stripEmoji(e.target.value))}
+                  onCompositionEnd={(e) => setTagDraft(stripEmoji(e.currentTarget.value))}
                   onBlur={commitTag}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
@@ -840,33 +903,102 @@ export function SettingsPanel(): React.JSX.Element {
             <div className="flex items-center justify-between gap-4 px-4 py-2.5">
               <span
                 className="shrink-0 text-[12px] text-[var(--text-secondary)]"
-                title={t('settings.chart.historyMonthsHint')}
+                title={t('settings.chart.historyDaysHint')}
               >
-                {t('settings.chart.historyMonths')}
+                {t('settings.chart.historyDays')}
               </span>
               <div className="flex items-center gap-1.5">
                 <input
                   type="number"
-                  value={chartTheme.historyMonths}
-                  min={HISTORY_MONTHS_MIN}
-                  max={HISTORY_MONTHS_MAX}
+                  value={chartTheme.historyDays}
+                  min={HISTORY_DAYS_MIN}
+                  max={HISTORY_DAYS_MAX}
                   step={1}
                   onChange={(e) => {
                     const v = Number(e.target.value)
                     if (!Number.isFinite(v)) return
                     patchTheme({
-                      historyMonths: Math.min(
-                        HISTORY_MONTHS_MAX,
-                        Math.max(HISTORY_MONTHS_MIN, Math.round(v))
+                      historyDays: Math.min(
+                        HISTORY_DAYS_MAX,
+                        Math.max(HISTORY_DAYS_MIN, Math.round(v))
                       )
                     })
-                    // 会话正开着就立刻按新窗口重读一遍，否则要关掉会话再打开才生效
-                    void useTrainingStore.getState().reloadHistory()
+                    // 会话正开着就按新窗口重读一遍（防抖：连续输入只重载最后一次）
+                    scheduleReloadHistory()
                   }}
                   className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
                 />
                 <span className="text-[10.5px] text-[var(--text-faint)]">
-                  {t('settings.chart.historyMonthsUnit')}
+                  {t('settings.chart.historyDaysUnit')}
+                </span>
+              </div>
+            </div>
+            {/* 浮窗数据窗口化：只影响浮窗；主窗与主窗内分屏不走窗口化 */}
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+              <span
+                className="shrink-0 text-[12px] text-[var(--text-secondary)]"
+                title={t('settings.chart.popupWindowBarsHint')}
+              >
+                {t('settings.chart.popupWindowBars')}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  value={popupBarsDraft}
+                  min={POPUP_WINDOW_BARS_MIN}
+                  max={POPUP_WINDOW_BARS_MAX}
+                  step={100}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v)) return
+                    setPopupBarsDraft(v)
+                    popupPatchPendingRef.current = {
+                      ...(popupPatchPendingRef.current ?? {}),
+                      popupWindowBars: Math.min(
+                        POPUP_WINDOW_BARS_MAX,
+                        Math.max(POPUP_WINDOW_BARS_MIN, Math.round(v))
+                      )
+                    }
+                    commitPopupPatch()
+                  }}
+                  className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
+                />
+                <span className="text-[10.5px] text-[var(--text-faint)]">
+                  {t('settings.chart.popupBarsUnit')}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+              <span
+                className="shrink-0 text-[12px] text-[var(--text-secondary)]"
+                title={t('settings.chart.popupLookaheadBarsHint')}
+              >
+                {t('settings.chart.popupLookaheadBars')}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  value={popupLookaheadDraft}
+                  min={POPUP_LOOKAHEAD_BARS_MIN}
+                  max={POPUP_LOOKAHEAD_BARS_MAX}
+                  step={100}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    if (!Number.isFinite(v)) return
+                    setPopupLookaheadDraft(v)
+                    popupPatchPendingRef.current = {
+                      ...(popupPatchPendingRef.current ?? {}),
+                      popupLookaheadBars: Math.min(
+                        POPUP_LOOKAHEAD_BARS_MAX,
+                        Math.max(POPUP_LOOKAHEAD_BARS_MIN, Math.round(v))
+                      )
+                    }
+                    commitPopupPatch()
+                  }}
+                  className="h-6 w-16 rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-1.5 text-right font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
+                />
+                <span className="text-[10.5px] text-[var(--text-faint)]">
+                  {t('settings.chart.popupBarsUnit')}
                 </span>
               </div>
             </div>
@@ -877,6 +1009,11 @@ export function SettingsPanel(): React.JSX.Element {
               full
             />
           </div>
+        </section>
+
+        {/* ── 快捷键（唯一键位表） ───────────────────── */}
+        <section className={clsx('mb-6', tab !== 'shortcut' && 'hidden')}>
+          <ShortcutHints />
         </section>
 
         {/* ── MCP（AI 接入） ─────────────────────── */}

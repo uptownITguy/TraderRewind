@@ -13,16 +13,25 @@ import {
   bufferToBars,
   indexAtTime,
   isChartTimeframe,
+  nextRealBarOpen,
   partialBucketBar,
+  prevRealBarOpen,
   timeframeSeconds,
   type Bar
 } from '@shared/utils/timeframe'
 import type { DatasetRow } from './download-store'
 import type { Drawing } from '@shared/types/drawing'
+import { seedPrivateMeta, type DrawingMetaMap } from '@shared/utils/drawing-scope'
+import type { Drawing as LwcDrawing } from 'lightweight-charts-drawing'
+
+/**
+ * 画线持久化的线类型：旧格式（自有 11 种）与新格式（lightweight-charts-drawing）
+ * 并存 —— 旧会话恢复出来是旧条目，打开时由界面层迁移成新条目后再写回。
+ * 只影响「存什么」，不影响任何下单/回放逻辑。
+ */
+export type SavedDrawing = Drawing | LwcDrawing
 import {
-  MAX_SUB_PANES,
-  makeInstance,
-  resolveParams,
+  applyIndicatorOp,
   type IndicatorId,
   type IndicatorInstance,
   type IndicatorKind
@@ -61,6 +70,15 @@ import { normalizeAutoShotTimeframes } from '@shared/types/auto-shot'
 import { enqueueAutoTradeShots } from '../components/chart/auto-trade-shot'
 
 export { MAX_TRADE_TAGS, MAX_TRADE_TAG_LEN }
+
+/** 临时诊断（定位后退 K 线无法回放）：经 IPC 落盘，失败不影响主流程；主进程侧由 TR_DIAG=1 控制是否真的写盘 */
+function diagReplay(scope: string, msg: string): void {
+  try { void window.api.diagReplay(scope, msg) } catch { /* ignore */ }
+}
+/** perf：reloadHistory 请求序号，防止快速改设置时旧请求后返回覆盖新数据 */
+let reloadHistorySeq = 0
+/** perf：openSession 请求序号，防止快速连点两个会话时旧会话的慢请求后返回覆盖新会话 */
+let openSessionSeq = 0
 export type { TradeWindow }
 
 export type { Bar }
@@ -111,6 +129,8 @@ export interface Position {
   entryTime: number
   sl: number | null
   tp: number | null
+  /** 进场时首次设定的止损（计划盈亏比分母）；之后移动止损不改它。开仓无止损、事后首次设时补记 */
+  initialSl?: number | null
   digits: number
   contractSize: number
   /** 开仓时付的手续费（已从余额扣掉）；平仓算净盈亏时要再减一次平仓佣金 */
@@ -134,6 +154,8 @@ export interface ClosedTrade {
   reason: CloseReason
   sl: number | null
   tp: number | null
+  /** 进场首次止损（计划盈亏比分母）；旧数据为 null，回退用 sl */
+  initialSl?: number | null
   digits: number
   /** 这笔单子的手续费（开仓 + 平仓，已含在 pnl 里）；旧数据没有 */
   commission?: number
@@ -330,6 +352,22 @@ interface TrainingState {
   // 回放
   playing: boolean
   barsPerSec: number
+  /**
+   * V25：浮窗发起播放时指定的步长（秒）。0 = 走主窗选中格原口径。
+   * 不进 persistState 白名单：重启后不残留上次的浮窗步长。
+   */
+  playStepSeconds: number
+  /**
+   * V26：发起播放那一窗的周期。日历周期靠它每 tick 现算下一根桶末尾，
+   * 不缓存固定秒数（月末/年末桶长不均）。同样不持久化。
+   */
+  playStepTf: string | null
+  /**
+   * V4：当前回放步长周期（焦点窗周期）。advance/retreat 收到 tf 时写入，
+   * 主图整根调用（无 tf）写 null。各图据它与自身周期 T 比较决定显示
+   * 进行中(T>S)还是已收盘(T<=S)。不进持久化白名单。
+   */
+  replayStepTf: string | null
 
   // 交易
   initialBalance: number
@@ -355,8 +393,31 @@ interface TrainingState {
   activePositionId: string | null
   closedTrades: ClosedTrade[]
 
-  /** 图表画线 */
-  drawings: Drawing[]
+  /** 图表画线：这里是「主窗显示列表」（共享 + 私有），不是共享池本身 */
+  drawings: SavedDrawing[]
+  /**
+   * 画线的旁挂归属表（bug7 B3）：id → shared/private + 画出它的窗。
+   * 不挂在线对象上（库对象不能安全加字段）；随会话生命周期存在，不持久化——
+   * 跨会话恢复的历史线一律 private。Map 引用稳定，由对账函数原地维护。
+   */
+  drawingMeta: DrawingMetaMap
+  /**
+   * 画线同步开关（当前会话内窗口共享画线）。
+   * 此开关只控制「新画的线是否进共享池」，不回溯改变已有线归属。
+   */
+  drawingSync: boolean
+  /** bug16：锁定绘图（库 view-only）：所有图表所有绘图不可选中/拖拽/编辑，也不可画新线 */
+  drawingsLocked: boolean
+  setDrawingsLocked: (on: boolean) => void
+  /**
+   * 全部隐藏绘图（开关，真源在本窗 store，浮窗经 IPC 上报后由快照回显）。
+   * 开：隐藏打开瞬间已存在的所有绘图且不可选中；期间新建的线正常显示（方案1）；
+   * 关：按原 hidden 值恢复，原本就 hidden 的仍保持 hidden。
+   */
+  drawingsHidden: boolean
+  setDrawingsHidden: (on: boolean) => void
+  /** 画线版本号：每次共享池变化 +1，供弹窗判断是否需要拉全量/防回环 */
+  drawingsVersion: number
   /** 主图叠加指标（实例列表，同一指标可以有多个实例） */
   overlays: IndicatorInstance[]
   /** 副图指标（实例列表，多选；每个实例独占一个 pane） */
@@ -421,6 +482,8 @@ interface TrainingState {
 
   setPlaying: (playing: boolean) => void
   togglePlay: () => void
+  /** V25：只 set，不持久化；由浮窗播放指令或主窗 Enter 归零调用 */
+  setPlayStep: (n: number, tf?: string | null) => void
   setBarsPerSec: (n: number) => void
   /**
    * 推进回放。
@@ -429,8 +492,18 @@ interface TrainingState {
    *   不传 = 走完**下一根完整的主图 K 线**（落到桶末尾）；
    *   训练页在选中副窗时会按那个窗口的周期传进来 —— 主图 M30、副窗 M1 时选中副窗，
    *   一次就只走 1 分钟，主图出现未完成的 M30 是预期行为。
+   * @param tf 步进周期；传了就把落点对齐到该周期的真实开盘边界（下一根开盘），
+   *   消除裸 ±step 累积的分钟漂移。不传 = 主图整根口径，保持原样。
    */
-  advance: (stepSeconds?: number) => void
+  advance: (stepSeconds?: number, tf?: string) => void
+  /**
+   * 「上一个」K 线：与 advance 严格镜像的回退。
+   * 按成交时间回滚跨过区间内的平仓记录（删库）、区间内开的持仓（内存删）、
+   * 恢复跨区间持仓、回滚余额；画线/指标/备注草稿不碰。到起点时什么都不做。
+   * 浮窗经 ReplayCommand 调它，主窗 store 是唯一真源。
+   * @param tf 步进周期；传了就把落点对齐到该周期的真实开盘边界（上一根开盘）。
+   */
+  retreat: (stepSeconds?: number, tf?: string) => void
   markCompleted: () => void
   /**
    * 跳到下一个交易时段的开门那根 K 线（只在「当前不在时段内」时有效）。
@@ -440,7 +513,13 @@ interface TrainingState {
   /** 重置：回到回测起点 + 清空全部订单 + 余额复位 */
   resetSession: () => Promise<void>
 
-  setDrawings: (next: Drawing[]) => void
+  setDrawings: (next: SavedDrawing[]) => void
+  /** 用主进程分配的权威版本追平本地版本（发布画线补丁后调用） */
+  ackDrawingsVersion: (version: number) => void
+  /** 切换画线同步开关 */
+  setDrawingSync: (on: boolean) => void
+  /** 弹窗/副窗画线回写共享池（带来源与版本，供防回环） */
+  applyRemoteDrawings: (drawings: SavedDrawing[], version: number) => void
   /** 添加一个指标实例（同一指标可重复添加）；副图超过上限时返回 false */
   addIndicator: (kind: IndicatorKind, id: IndicatorId) => boolean
   /** 删掉某个指标实例 */
@@ -554,20 +633,21 @@ function computeInitialCursor(len: number): number {
  * 不让用户从一片空白开始 —— 打开会话第一眼就得能看见趋势、前高前低、均线走向，
  * 否则完全没法判断这笔单子该不该做。
  *
- * 从 v0.8.1 起这段时长由设置 → 图表「训练前历史」决定（默认两个月），这里只兜一个
- * 下限：至少两周，且至少 `WARMUP_MIN_BARS` 根。大周期上两周可能只剩几十根
- * （H4 84 根、D1 14 根），所以按显示周期再算一个下限，取两者里更长的那段。
+ * 这段时长由设置 → 图表「训练前历史」（天）决定（默认 5 天），这里只兜一个
+ * 下限：至少 `WARMUP_DAYS` 天，且至少 `WARMUP_MIN_BARS` 根。大周期上 5 天可能只剩几十根
+ * （H4 30 根、D1 5 根），所以按显示周期再算一个下限，取两者里更长的那段。
  */
-const WARMUP_DAYS = 14
+const WARMUP_DAYS = 5
 const WARMUP_MIN_BARS = 120
 
-function warmupSeconds(timeframe: string): number {
+/** 「训练前历史」预热段长度（秒）：打开会话时多读这么一段给用户看盘用。
+ *  导出给多窗口快照用：弹窗按同一个口径取数，预热段和主窗一致。 */
+export function warmupSeconds(timeframe: string): number {
   const byDays = WARMUP_DAYS * 86400
   const byBars = WARMUP_MIN_BARS * Math.max(0, timeframeSeconds(timeframe))
   const floor = Math.max(byDays, byBars)
-  // 一个月按 30 天算：这里只是「读多长一段数据」，不需要日历精度
-  const months = Math.max(0, Math.floor(useChartThemeStore.getState().theme.historyMonths))
-  return Math.max(floor, months * 30 * 86400)
+  const days = Math.max(0, Math.floor(useChartThemeStore.getState().theme.historyDays))
+  return Math.max(floor, days * 86400)
 }
 
 /**
@@ -612,6 +692,13 @@ function findUsdDirectDataset(
  * 都不用查外部数据。本机没下载对应美元直盘时返回 null，
  * 调用方会退回内置参考汇率（界面里会标注来源，不假装精确）。
  */
+/**
+ * 七轮方案：渲染层汇率序列轻量缓存（最多 5 条）。
+ * 同一交叉盘会话切来切去时，warmFrom/to 常相同，直接命中免掉 IPC + 解包 + 抽稀。
+ * 收益最大的是"切回刚看过的会话"；8GB 基线下 5 条抽稀序列（≤2万点）内存可控。
+ */
+const crossRateCache = new Map<string, CrossRateSeries>()
+
 async function loadCrossRate(
   datasets: DatasetRow[],
   symbol: string,
@@ -626,6 +713,15 @@ async function loadCrossRate(
   const lo = Math.max(from, picked.row.first_time || 0)
   const hi = Math.min(to, picked.row.last_time || to)
   if (!(hi >= lo)) return null
+
+  const cacheKey = `${picked.row.id}:${lo}:${hi}`
+  const cached = crossRateCache.get(cacheKey)
+  if (cached) {
+    // 八轮修复：命中时移到末尾，保持真 LRU（否则退化为 FIFO，热点条目会被早淘汰）
+    crossRateCache.delete(cacheKey)
+    crossRateCache.set(cacheKey, cached)
+    return cached
+  }
 
   try {
     const range: any = await window.api.getCandlesRange(picked.row.id, lo, hi)
@@ -650,7 +746,15 @@ async function loadCrossRate(
       closes.push(tail.close)
     }
     if (times.length === 0) return null
-    return { symbol: picked.row.symbol, times, closes, direct: picked.direct }
+    const series: CrossRateSeries = { symbol: picked.row.symbol, times, closes, direct: picked.direct }
+    // LRU：写缓存并把条目移到末尾；超过 5 条淘汰最旧的
+    crossRateCache.delete(cacheKey)
+    crossRateCache.set(cacheKey, series)
+    if (crossRateCache.size > 5) {
+      const oldest = crossRateCache.keys().next().value
+      if (oldest !== undefined) crossRateCache.delete(oldest)
+    }
+    return series
   } catch {
     return null
   }
@@ -709,6 +813,7 @@ export function rowToTrade(row: any): ClosedTrade {
     reason: (row.close_reason as CloseReason) ?? 'manual',
     sl: row.sl_at_close ?? null,
     tp: row.tp_at_close ?? null,
+    initialSl: row.initial_sl ?? null,
     digits: getDigits(symbol),
     commission: Number(row.commission) || 0,
     note: row.notes ?? null,
@@ -724,6 +829,38 @@ let lastPersistAt = 0
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 /** 两次写盘的最小间隔（ms）：太小会频繁写 sqlite，太大会丢进度 */
 const PERSIST_INTERVAL = 800
+
+/** 三个绘图工具开关的本地持久化（全局偏好，跨会话/跨回测集保留；主窗 store 是真源） */
+const DRAW_TOGGLES_KEY = 'tr:drawToggles'
+interface DrawToggles {
+  drawingSync: boolean
+  drawingsLocked: boolean
+  drawingsHidden: boolean
+}
+function readDrawToggles(): DrawToggles {
+  const fallback: DrawToggles = { drawingSync: false, drawingsLocked: false, drawingsHidden: false }
+  try {
+    const raw = localStorage.getItem(DRAW_TOGGLES_KEY)
+    if (raw == null) return fallback
+    const p = JSON.parse(raw) as Partial<DrawToggles> & { v?: unknown }
+    if (p.v !== 1) return fallback
+    return {
+      drawingSync: p.drawingSync === true,
+      drawingsLocked: p.drawingsLocked === true,
+      drawingsHidden: p.drawingsHidden === true
+    }
+  } catch {
+    return fallback
+  }
+}
+function writeDrawToggles(patch: Partial<DrawToggles>): void {
+  try {
+    const cur = readDrawToggles()
+    localStorage.setItem(DRAW_TOGGLES_KEY, JSON.stringify({ v: 1, ...cur, ...patch }))
+  } catch {
+    /* localStorage 不可用时仅内存保留 */
+  }
+}
 
 /** 指标偏好的写盘节流 */
 let prefsSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -824,6 +961,7 @@ function settlePosition(
     reason,
     sl: position.sl,
     tp: position.tp,
+    initialSl: position.initialSl ?? position.sl,
     digits: position.digits,
     commission: entryCommission + exitCommission,
     note: position.note,
@@ -880,6 +1018,7 @@ function settlePosition(
     symbol: position.symbol,
     slAtClose: position.sl,
     tpAtClose: position.tp,
+    initialSl: position.initialSl ?? position.sl,
     rMultiple,
     closeReason: reason,
     notes: position.note,
@@ -907,6 +1046,9 @@ function settlePosition(
   get().persistState()
 }
 
+/** 三个工具开关的持久化初值：启动时同步读取，保证首帧就与上次退出一致 */
+const initialDrawToggles = readDrawToggles()
+
 export const useTrainingStore = create<TrainingState>((set, get) => ({
   datasets: [],
   sessions: [],
@@ -927,6 +1069,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
 
   playing: false,
   barsPerSec: 2,
+  playStepSeconds: 0,
+  playStepTf: null,
+  replayStepTf: null,
 
   initialBalance: 10000,
   balance: 10000,
@@ -936,6 +1081,11 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   activePositionId: null,
   closedTrades: [],
   drawings: [],
+  drawingMeta: new Map(),
+  drawingSync: initialDrawToggles.drawingSync,
+  drawingsLocked: initialDrawToggles.drawingsLocked,
+  drawingsHidden: initialDrawToggles.drawingsHidden,
+  drawingsVersion: 0,
   overlays: [],
   subPanes: [],
   indicatorPrefs: { ...DEFAULT_INDICATOR_PREFS },
@@ -1010,19 +1160,35 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      */
     const opened = get().activeSession
     if (opened?.id === sessionId && get().bars.length > 0) return
-    // 指标偏好是用户级配置，还没读就先读，否则会先闪一下空指标
-    if (!get().prefsLoaded) await get().loadIndicatorPrefs()
+    // 竞态守卫：快速连点会话时，序号只认最后一次点击；旧的慢请求即使后返回也直接丢弃
+    const seq = ++openSessionSeq
     // 切到另一个会话前，先把当前会话的进度落库
     const prev = get().activeSession
     if (prev && prev.id !== sessionId) get().flushPersist()
     set({ loading: true, playing: false, error: null, positions: [], activePositionId: null })
     try {
-      const session = (await window.api.getSession(sessionId)) as TrainingSession | null
+      /**
+       * 七轮方案：第一批无依赖 IPC 并发（原来是一个等一个的串行瀑布）。
+       * 指标偏好 / 会话 / 成交记录 / 数据集列表四者互不依赖，一起发。
+       * 注意 loadIndicatorPrefs 内部会 set(prefsLoaded)，并发不影响——它只写自己的字段。
+       */
+      const needPrefs = !get().prefsLoaded
+      const needDatasets = get().datasets.length === 0
+      // 八轮修复：第3项是 prefs（void 占位），第4项才是数据集列表——解构必须留一个空位，
+      // 否则 fetchedDatasets 会拿到 void、真实数据集列表被丢弃（冷启动交叉盘会话退回参考汇率）。
+      const [session, closedRows, , fetchedDatasets] = await Promise.all([
+        window.api.getSession(sessionId) as Promise<TrainingSession | null>,
+        window.api.listClosedTrades(sessionId) as Promise<any[]>,
+        needPrefs ? get().loadIndicatorPrefs() : Promise.resolve(),
+        needDatasets ? (window.api.listDownloadedDatasets() as Promise<DatasetRow[]>) : Promise.resolve(null)
+      ])
+      if (seq !== openSessionSeq) return // 已被更新的会话请求取代
       if (!session) {
         set({ loading: false, error: '会话不存在' })
         return
       }
       const dataset = await window.api.getDataset(session.dataset_id)
+      if (seq !== openSessionSeq) return
       if (!dataset) {
         set({ loading: false, error: '会话对应的行情数据集已被删除' })
         return
@@ -1047,7 +1213,14 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         dataset.first_time || from,
         from - warmupSeconds(tf)
       )
-      const range: any = await window.api.getCandlesRange(dataset.id, warmFrom, to)
+      // 七轮方案：主品种 K 线与交叉盘汇率是两个最慢的 IPC，彼此无依赖，并发发起。
+      // 汇率只依赖 dataset.symbol / warmFrom / to / 第一批的数据集列表，都不依赖主品种 K 线结果。
+      const datasetsForRate = fetchedDatasets ?? get().datasets
+      const [range, crossRate] = await Promise.all([
+        window.api.getCandlesRange(dataset.id, warmFrom, to) as Promise<any>,
+        loadCrossRate(datasetsForRate, dataset.symbol ?? '', warmFrom, to)
+      ])
+      if (seq !== openSessionSeq) return // 主品种 K 线 / 汇率拉取期间又切了会话
       const rawBars = range?.buffer
         ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
         : []
@@ -1115,21 +1288,11 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         ? { overlays: prefs.overlays, subPanes: prefs.subPanes }
         : parseIndicators((session as any).indicators_json)
 
-      /**
-       * 交叉盘的汇率序列：本机若下载了对应美元直盘，就用真实收盘价换算盈亏，
-       * 否则退回内置参考汇率。数据集列表可能还没加载（直接打开某个会话），
-       * 先补一次再找，避免「明明下载了 GBPUSD 却按参考汇率算」。
-       */
-      let datasets = get().datasets
-      if (datasets.length === 0) {
-        try {
-          datasets = ((await window.api.listDownloadedDatasets()) as DatasetRow[]) ?? []
-          set({ datasets })
-        } catch {
-          datasets = []
-        }
-      }
-      const crossRate = await loadCrossRate(datasets, dataset.symbol ?? '', warmFrom, to)
+      // 数据集列表写入 store（第一批并发取到；crossRate 已在上面与主品种 K 线并发算好）
+      if (needDatasets && fetchedDatasets) set({ datasets: fetchedDatasets })
+      // 成交记录来自第一批并发，这里只做行转换，不再发 IPC
+      const closedTrades = (closedRows ?? []).map(rowToTrade)
+      const restoredDrawings = parseDrawings(session.drawings_json)
 
       set({
         activeSession: { ...session, dataset_symbol: dataset.symbol },
@@ -1154,7 +1317,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         initialTime: bars[openingIndex]?.time ?? 0,
         playing: false,
         barsPerSec:
-          session.speed && session.speed >= 1 && session.speed <= 20 ? Math.round(session.speed) : 2,
+          session.speed && session.speed >= 1 && session.speed <= 50 ? Math.round(session.speed) : 2,
         initialBalance: session.initial_balance,
         balance: session.balance,
         // 老会话没有该字段（或为 0）时按初始资金 1% 兜底
@@ -1165,8 +1328,10 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         lot: session.lot_size || 0.1,
         positions: [],
         activePositionId: null,
-        closedTrades: ((await window.api.listClosedTrades(sessionId)) as any[]).map(rowToTrade),
-        drawings: parseDrawings(session.drawings_json),
+        closedTrades,
+        drawings: restoredDrawings,
+        // 跨会话恢复的线一律私有（B3 待定点 B），不因曾经开过同步就突然共享
+        drawingMeta: seedPrivateMeta(restoredDrawings, 'main'),
         overlays: indicators.overlays,
         subPanes: indicators.subPanes,
         completedAt: session.completed_at ?? null,
@@ -1210,6 +1375,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       activePositionId: null,
       closedTrades: [],
       drawings: [],
+      drawingMeta: new Map(),
       focusedTrade: null,
       focusSeq: 0,
       focusNote: null,
@@ -1283,17 +1449,20 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
    * 只换数据窗口，持仓、画线、已平仓记录全按时间存，一概不动。
    */
   reloadHistory: async () => {
+    const seq = ++reloadHistorySeq
     const st = get()
     const session = st.activeSession
     if (!session || st.bars.length === 0) return
     try {
       const dataset = await window.api.getDataset(session.dataset_id)
+      if (seq !== reloadHistorySeq) return // 被更新的请求取代
       if (!dataset) return
       const tf = get().timeframe
       const from = session.start_time ?? dataset.first_time
       const to = session.end_time ?? dataset.last_time
       const warmFrom = Math.max(dataset.first_time || from, from - warmupSeconds(tf))
       const range: any = await window.api.getCandlesRange(dataset.id, warmFrom, to)
+      if (seq !== reloadHistorySeq) return // 被更新的请求取代
       const nextRaw = range?.buffer
         ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
         : []
@@ -1314,6 +1483,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         partialBar: partialAt(nextRaw, tf, nextBars[nextCursor], now.cursorTime)
       })
     } catch (e: any) {
+      // 复核 2.3：过期请求失败时不覆盖全局 error
+      if (seq !== reloadHistorySeq) return
       set({ error: e?.message ?? String(e) })
     }
   },
@@ -1336,12 +1507,20 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     get().setPlaying(!get().playing)
   },
 
+  setPlayStep: (n, tf = null) => {
+    // V25/V26：临时步长，不持久化、不落库、不广播（只在本渲染进程内给定时器读）
+    set({
+      playStepSeconds: Math.max(0, Math.floor(Number.isFinite(n) ? n : 0)),
+      playStepTf: tf
+    })
+  },
+
   setBarsPerSec: (n) => {
-    set({ barsPerSec: Math.max(1, Math.min(20, n)) })
+    set({ barsPerSec: Math.max(1, Math.min(50, n)) })
     get().persistState()
   },
 
-  advance: (stepSeconds) => {
+  advance: (stepSeconds, tf) => {
     const { cursor, bars, rawBars, timeframe, cursorTime } = get()
     if (bars.length === 0) return
 
@@ -1363,8 +1542,15 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      * 日历周期没有固定秒数，也走这个分支。
      */
     const step = stepSeconds && stepSeconds > 0 ? stepSeconds : 0
+    // perf（六轮复核3.2）：replayStepTf 原在这里单独 set 一次，与下方 cursor 的 set 合并，
+    // 每次推进少一次全量订阅通知。to 的计算只用局部 tf，不读 store.replayStepTf，合并安全。
     let to: number
-    if (step > 0) {
+    if (tf) {
+      // V4：跟随步进周期 + 缺口安全。正常场景落"下一根开盘"（既有行为）；
+      // 名义桶是空桶时跳到下一根真实存在桶的收盘时刻，两窗一起跳过缺口。
+      to = Math.min(nextRealBarOpen(rawBars, from, tf), lastEnd)
+    } else if (step > 0) {
+      // 兼容旧调用方：只有秒数没有周期时，退回裸步进
       to = Math.min(from + step, lastEnd)
     } else {
       const nextBar = bars[Math.min(cursor + 1, bars.length - 1)]
@@ -1378,6 +1564,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     const next = Math.max(cursor, indexAtTime(bars, to))
     const bar = bars[next]
     set({
+      // V4：本次步进周期，供各图按自身周期 T 与 S 比较决定进行中/收盘形态；
+      // 主图整根调用（无 tf）写 null，消费方回退为主图周期。
+      replayStepTf: tf ?? null,
       cursor: next,
       cursorTime: to,
       partialBar: partialAt(rawBars, timeframe, bar, to)
@@ -1388,43 +1577,182 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     /**
      * 区间内逐笔判止损 / 止盈。
      *
-     * 用 `(from, to]` 这段 1 分钟原始 K 线的最高 / 最低，而不是只看 `bars[next]` 整根：
-     * 一步跨一根时两者完全等价；一步只走几分钟时，就不会漏掉这几分钟里的插针，
-     * 也不会因为「拿整根去判」而提前把后面的行情算进来。
-     *
-     * 同一段里可能有多笔同时被扫掉（对冲时更是常见 —— 一根大阳线会让多头止盈、
-     * 空头止损一起触发），各笔独立结算。单段行情无法还原盘中路径，采用保守规则：
-     * 每笔都先判止损。止损落在成本价的盈利侧时按「移动止盈」记（trail）。
+     * bug15②验三（根因修复）：旧口径「整段 (from,to] 判一次 + fillTime=本步新桶起点」，
+     * 大步/跨桶触发时 exitTime 会落到价格尚未触及的桶里 → 三角悬空在蜡烛外（diag trade-tri
+     * 实锤：SL=2663.737 配了 [2657.77, 2658.92] 桶）。现改为 (from, to] **逐根扫描**：
+     * 首次满足触发条件的那根 M1 就是成交根，fillTime = 该根起点——挂单价必在触发根
+     * 所在聚合桶的范围内（三角必然压在 K 线上），成交时间也精确到分钟。
+     * 触发结果与旧整段判断等价（整段满足 ⇔ 逐根累计首次满足）；同根内的路径歧义
+     * 仍按保守规则：每根都先判止损，止损落在成本价的盈利侧时按「移动止盈」记（trail）。
      */
-    const range = rangeBetween(rawBars, from, to)
+    // perf（六轮复核3.3）：空仓时没有任何单要判 SL/TP，直接跳过整段逐根扫描，
+    // 省掉每 tick 的 rangeBetween + indexAtTime + 数组拷贝（空仓播放是常态）。
+    const openPositions = get().positions
+    const range = openPositions.length > 0 ? rangeBetween(rawBars, from, to) : null
     if (range) {
-      /**
-       * 成交时间：只是一根内部往前推了几分钟，就按这一分钟记；
-       * 一步跨进了新的一根，就按那根的起点记（跟以前逐根推进的口径一致）。
-       */
-      const fillTime = next === cursor ? to : bar.time
-      for (const pos of [...get().positions]) {
-        const stopIsProfit =
-          pos.sl != null &&
-          (pos.side === 'buy' ? pos.sl > pos.entryPrice : pos.sl < pos.entryPrice)
-        const slReason: CloseReason = stopIsProfit ? 'trail' : 'sl'
-        if (pos.side === 'buy') {
-          if (pos.sl != null && range.low <= pos.sl) {
-            get().closePosition(pos.id, slReason, pos.sl, fillTime)
-          } else if (pos.tp != null && range.high >= pos.tp) {
-            get().closePosition(pos.id, 'tp', pos.tp, fillTime)
+      let i = indexAtTime(rawBars, from)
+      if (rawBars[i] && rawBars[i].time <= from) i += 1
+      let accHigh = -Infinity
+      let accLow = Infinity
+      const open = [...openPositions]
+      for (; i < rawBars.length && rawBars[i].time <= to && open.length > 0; i++) {
+        const b = rawBars[i]
+        if (b.high > accHigh) accHigh = b.high
+        if (b.low < accLow) accLow = b.low
+        for (const pos of [...open]) {
+          const stopIsProfit =
+            pos.sl != null &&
+            (pos.side === 'buy' ? pos.sl > pos.entryPrice : pos.sl < pos.entryPrice)
+          const slReason: CloseReason = stopIsProfit ? 'trail' : 'sl'
+          let hit: { reason: CloseReason; price: number } | null = null
+          if (pos.side === 'buy') {
+            if (pos.sl != null && accLow <= pos.sl) hit = { reason: slReason, price: pos.sl }
+            else if (pos.tp != null && accHigh >= pos.tp) hit = { reason: 'tp', price: pos.tp }
+          } else {
+            if (pos.sl != null && accHigh >= pos.sl) hit = { reason: slReason, price: pos.sl }
+            else if (pos.tp != null && accLow <= pos.tp) hit = { reason: 'tp', price: pos.tp }
           }
-        } else {
-          if (pos.sl != null && range.high >= pos.sl) {
-            get().closePosition(pos.id, slReason, pos.sl, fillTime)
-          } else if (pos.tp != null && range.low <= pos.tp) {
-            get().closePosition(pos.id, 'tp', pos.tp, fillTime)
+          if (hit) {
+            get().closePosition(pos.id, hit.reason, hit.price, b.time)
+            open.splice(open.indexOf(pos), 1)
           }
         }
       }
     }
 
     get().persistSoon()
+  },
+
+  retreat: (stepSeconds, tf) => {
+    const { cursor, bars, rawBars, timeframe, cursorTime, initialCursor, activeSession } = get()
+    diagReplay('R.retreat', `ENTER session=${activeSession?.id ?? '-'} step=${stepSeconds ?? '整根'} cursor=${cursor} cursorTime=${cursorTime} completedAt=${get().completedAt}`)
+    if (bars.length === 0) { diagReplay('R.retreat', 'RETURN bars=0'); return }
+    const first = bars[0].time
+    const to = Math.max(cursorTime || bars[cursor]?.time || first, first)
+    if (to <= first) { diagReplay('R.retreat', `RETURN to<=first to=${to} first=${first}`); return }
+
+    /**
+     * 这一步往回跨过哪个区间。与 advance 对称：advance 把副作用落在 (from, to]，
+     * 回退就撤销 (from, to] 这段，to 是当前位置。
+     * 传了 stepSeconds（选中窗口周期）就精确减；没传（选中主图整根）就退到上一根桶末尾。
+     */
+    const step = stepSeconds && stepSeconds > 0 ? stepSeconds : 0
+    // V4：与 advance 同步记下步进周期，供各图形态判据使用。
+    set({ replayStepTf: tf ?? null })
+    let from: number
+    if (tf) {
+      // V4：跟随步进周期 + 缺口安全镜像。正常场景退"上一根开盘"（既有行为）；
+      // 上一桶是空桶时退到上一根真实存在桶的收盘时刻。
+      from = prevRealBarOpen(rawBars, to, tf)
+    } else if (step > 0) {
+      // 兼容旧调用方：只有秒数没有周期时，退回裸步进
+      from = to - step
+    } else {
+      const curBar = bars[cursor]
+      if (get().partialBar && curBar) {
+        const bs = bucketStart(curBar.time, timeframe)
+        if (bs < to) {
+          // 当前这根还没走完：退到它开始前（桶起点）
+          from = bs
+        } else {
+          // 桶起点零进度（会话起步恰好落在桶边界，如 2024-11-25 日K 起步）：
+          // 当前这根还没揭示任何内容，from 若取桶起点就等于 to，会被下面的
+          // from>=to 守卫拒掉，表现为「起步位置按上一根没有任何反应」。
+          // 整根退到上一根已收盘桶末，与前进一根之后再后退的行为对齐。
+          const prevBar = bars[Math.max(0, cursor - 1)]
+          from = prevBar ? bucketEndTime(prevBar.time, timeframe, rawBars) : first
+          diagReplay('R.retreat', `FALLBACK zero-progress bs=${bs} to=${to} from=${from}`)
+        }
+      } else {
+        const prevBar = bars[Math.max(0, cursor - 1)]
+        from = prevBar ? bucketEndTime(prevBar.time, timeframe, rawBars) : first
+      }
+    }
+    if (from < first || from >= to) {
+      diagReplay('R.retreat', `RETURN from<first||from>=to from=${from} to=${to} first=${first}`)
+      return
+    }
+    // 起步边界：游标回到起点就不动
+    if (from <= first && cursor <= initialCursor) {
+      diagReplay('R.retreat', `RETURN atStart from=${from} cursor=${cursor} initialCursor=${initialCursor}`)
+      return
+    }
+    diagReplay('R.retreat', `PROCEED from=${from} to=${to} caught=${get().closedTrades.filter((t) => t.exitTime > from && t.exitTime <= to).length}`)
+
+    // ---- 回滚区间 (from, to] 内的副作用 ----
+    const st = get()
+    const caught = st.closedTrades.filter((t) => t.exitTime > from && t.exitTime <= to)
+    const deleteIds = caught.map((t) => t.id)
+    const restored: Position[] = []
+    let refund = 0
+    for (const t of caught) {
+      // pnl 已含双边手续费（见 settlePosition），回滚只减 pnl，不能再减 commission
+      refund += Number.isFinite(t.pnl) ? t.pnl : 0
+      // Q6：区间前开仓、区间内平仓 → 恢复为持仓
+      if (t.entryTime <= from) {
+        restored.push({
+          id: `pos_restore_${t.id}_${Math.random().toString(36).slice(2, 6)}`,
+          side: t.side,
+          symbol: t.symbol,
+          lot: t.lot,
+          entryPrice: t.entryPrice,
+          entryTime: t.entryTime,
+          sl: t.sl,
+          // 回滚恢复持仓时带回计划止损基准，避免再平仓时口径漂移
+          initialSl: t.initialSl ?? t.sl,
+          tp: t.tp,
+          digits: t.digits,
+          contractSize: getContractSize(t.symbol),
+          // 原开仓佣金未单独存；pnl 回滚已撤销整笔手续费，这里按一半近似原开仓佣金
+          entryCommission: (t.commission ?? 0) / 2,
+          note: t.note,
+          tags: [...(t.tags ?? [])]
+        })
+      }
+    }
+    // 区间内开的仓（还没平）直接删掉，退回去等于没开过
+    const positions = st.positions.filter((p) => !(p.entryTime > from && p.entryTime <= to))
+    const nextPositions = [...positions, ...restored]
+    const nextCursor = Math.max(0, Math.min(cursor, indexAtTime(bars, from)))
+    const nextBar = bars[nextCursor]
+    const nextBalance = st.balance - refund
+    const clearCompleted = st.completedAt != null
+
+    set({
+      cursor: nextCursor,
+      cursorTime: from,
+      partialBar: partialAt(rawBars, timeframe, nextBar, from),
+      positions: nextPositions,
+      activePositionId:
+        st.activePositionId && nextPositions.some((p) => p.id === st.activePositionId)
+          ? st.activePositionId
+          : (nextPositions[nextPositions.length - 1]?.id ?? null),
+      closedTrades: st.closedTrades.filter((t) => !deleteIds.includes(t.id)),
+      balance: nextBalance,
+      completedAt: clearCompleted ? null : st.completedAt,
+      sessions: clearCompleted
+        ? st.sessions.map((s) =>
+            s.id === st.activeSession?.id ? { ...s, completed_at: null } : s
+          )
+        : st.sessions
+    })
+
+    diagReplay('R.retreat', `AFTER_SET nextCursor=${nextCursor} cursorTime=${from} nextBalance=${nextBalance} completedAt=${get().completedAt} clearCompleted=${clearCompleted}`)
+
+    // 落库：删平仓记录+截图、更新余额/游标、可清完成标记（一次事务）
+    if (st.activeSession) {
+      diagReplay('R.retreat', `SEND rollbackSession id=${st.activeSession.id} deleteIds=${deleteIds.length} clearCompleted=${clearCompleted}`)
+      void window.api.rollbackSession({
+        sessionId: st.activeSession.id,
+        deleteTradeIds: deleteIds,
+        balance: nextBalance,
+        currentIndex: nextCursor,
+        currentBarTime: from,
+        clearCompleted
+      })
+    }
+    // 画线/指标照常随游标落库；余额/游标以 rollback 那条事务为准，同值重复写无害
+    get().persistState()
   },
 
   skipToNextTradeWindow: () => {
@@ -1512,6 +1840,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   /** 回测集完成：游标走到区间最后一根时落库（幂等） */
   markCompleted: () => {
     const { activeSession, completedAt, cursorTime, sessions } = get()
+    diagReplay('R.markCompleted', `CALL session=${activeSession?.id ?? '-'} alreadyDone=${!!completedAt} at=${Date.now()}`)
     if (!activeSession || completedAt) return
     const at = Date.now()
     set({
@@ -1530,11 +1859,43 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
           : s
       )
     })
+    diagReplay('R.markCompleted', `SEND completeSession id=${activeSession.id} at=${at}`)
     void window.api.completeSession(activeSession.id)
   },
 
   setDrawings: (next) => {
+    // 版本号不再由本地自造：发布补丁成功后用主进程回执的权威版本追平（ackDrawingsVersion）
     set({ drawings: next })
+    get().persistState()
+  },
+
+  ackDrawingsVersion: (version) => {
+    // 只前进不回退：主进程分配的版本单调递增
+    if (version > get().drawingsVersion) set({ drawingsVersion: version })
+  },
+
+  setDrawingSync: (on) => {
+    // 关闭同步：以当前共享池快照作为各窗独立副本的起点（C4），由 UI 层负责复制到副窗
+    set({ drawingSync: on })
+    writeDrawToggles({ drawingSync: on })
+  },
+
+  /** bug16：锁定绘图——真源在本窗 store，浮窗经 IPC 上报切换后由快照回显对齐 */
+  setDrawingsLocked: (on) => {
+    set({ drawingsLocked: on })
+    writeDrawToggles({ drawingsLocked: on })
+  },
+
+  /** 全部隐藏绘图——真源在本窗 store，浮窗经 IPC 上报切换后由快照回显对齐 */
+  setDrawingsHidden: (on) => {
+    set({ drawingsHidden: on })
+    writeDrawToggles({ drawingsHidden: on })
+  },
+
+  applyRemoteDrawings: (drawings, version) => {
+    // 只接受更新的版本，防止乱序/回环补丁让画线回退
+    if (version <= get().drawingsVersion) return
+    set({ drawings, drawingsVersion: version })
     get().persistState()
   },
 
@@ -1543,97 +1904,69 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
    * 用户一旦调过（哪怕是全部关掉），就把这套记到 settings.json，
    * 之后打开任何回测集都用它，而不是每个会话各存一份。
    */
+  // 六种指标操作统一走 applyIndicatorOp（主图 / 分屏副图 / 浮窗共用同一算法）；
+  // 这里只负责「取主图自己的 list → 写回 → 存用户级配置」，语义不在本文件里重复。
   addIndicator: (kind, id) => {
     const s = get()
-    if (kind === 'sub' && s.subPanes.length >= MAX_SUB_PANES) return false
-    const inst = makeInstance(id)
-    if (kind === 'overlay') set({ overlays: [...s.overlays, inst] })
-    else set({ subPanes: [...s.subPanes, inst] })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const r = applyIndicatorOp(kind === 'overlay' ? s.overlays : s.subPanes, { op: 'add', id }, kind)
+    if (!r.ok) return false
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
     return true
   },
 
   removeIndicator: (kind, uid) => {
     const s = get()
-    if (kind === 'overlay') set({ overlays: s.overlays.filter((x) => x.uid !== uid) })
-    else set({ subPanes: s.subPanes.filter((x) => x.uid !== uid) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const r = applyIndicatorOp(kind === 'overlay' ? s.overlays : s.subPanes, { op: 'remove', uid }, kind)
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
   setIndicatorParams: (kind, uid, key, value) => {
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) => (x.uid === uid ? { ...x, params: { ...x.params, [key]: value } } : x))
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const s = get()
+    const r = applyIndicatorOp(
+      kind === 'overlay' ? s.overlays : s.subPanes,
+      { op: 'params', uid, key, value },
+      kind
+    )
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
   setIndicatorColor: (kind, uid, slot, color) => {
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) =>
-        x.uid === uid ? { ...x, colors: { ...(x.colors ?? {}), [slot]: color } } : x
-      )
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const s = get()
+    const r = applyIndicatorOp(
+      kind === 'overlay' ? s.overlays : s.subPanes,
+      { op: 'color', uid, slot, color },
+      kind
+    )
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
   resetIndicatorParams: (kind, uid) => {
-    // 颜色也要跟着回默认，否则「恢复默认」之后线还是花的
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) => (x.uid === uid ? { ...x, params: resolveParams(x.id), colors: undefined } : x))
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    // 颜色也要跟着回默认——applyIndicatorOp 里 colors 整体清掉，语义与分屏/浮窗一致
+    const s = get()
+    const r = applyIndicatorOp(kind === 'overlay' ? s.overlays : s.subPanes, { op: 'reset', uid }, kind)
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
-  /**
-   * 图例上的小眼睛：隐藏 / 重新显示。
-   *
-   * 只改 hidden 标记，不动参数和颜色 —— 隐藏再点回来还是原来那条线。
-   * 隐藏的实例仍留在列表里，所以图例上一直有个暗色的名字可以点回来。
-   */
+  /** 小眼睛只改 hidden 标记，不动参数 / 颜色；隐藏实例仍留在 list 里可点回来 */
   setIndicatorHidden: (kind, uid, hidden) => {
-    const patch = (list: IndicatorInstance[]): IndicatorInstance[] =>
-      list.map((x) => {
-        if (x.uid !== uid) return x
-        if (hidden) return { ...x, hidden: true }
-        const next = { ...x }
-        delete next.hidden
-        return next
-      })
-    if (kind === 'overlay') set({ overlays: patch(get().overlays) })
-    else set({ subPanes: patch(get().subPanes) })
-    saveIndicatorPrefs({
-      overlays: get().overlays,
-      subPanes: get().subPanes,
-      customized: true
-    })
+    const s = get()
+    const r = applyIndicatorOp(
+      kind === 'overlay' ? s.overlays : s.subPanes,
+      { op: 'hidden', uid, hidden },
+      kind
+    )
+    set(kind === 'overlay' ? { overlays: r.list } : { subPanes: r.list })
+    saveIndicatorPrefs({ overlays: get().overlays, subPanes: get().subPanes, customized: true })
     get().persistState()
   },
 
@@ -1805,6 +2138,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       // 图上待确认单里已经拖好的止损止盈直接带上；没设就是 null，
       // 开仓后仍然可以像以前那样从开仓线拖出来。
       sl: draft?.sl ?? null,
+      // 计划盈亏比的止损基准 = 进场时首次设的止损；之后移动止损不改它
+      initialSl: draft?.sl ?? null,
       tp: draft?.tp ?? null,
       digits,
       contractSize,
@@ -1892,9 +2227,18 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     if (cur == null) return
     const min = pointOf(pos.digits)
     const sl = pos.side === 'buy' ? Math.min(price, cur - min) : Math.max(price, cur + min)
+    const rounded = Math.round(sl / min) * min
     set({
       positions: get().positions.map((p) =>
-        p.id === positionId ? { ...p, sl: Math.round(sl / min) * min } : p
+        p.id === positionId
+          ? {
+              ...p,
+              sl: rounded,
+              // 只在「首次设止损」时记一次计划基准；之后拖动（每次 mousemove 都调这里）不改，
+              // 避免高频写入放大，也保证计划盈亏比的分母始终是进场时的风险。
+              initialSl: p.initialSl ?? rounded
+            }
+          : p
       )
     })
   },
@@ -2007,14 +2351,18 @@ function parseIndicators(json: string | null | undefined): {
   }
 }
 
-function parseDrawings(json: string | null | undefined): Drawing[] {
+function parseDrawings(json: string | null | undefined): SavedDrawing[] {
   if (!json) return []
   try {
     const arr = JSON.parse(json)
     if (!Array.isArray(arr)) return []
+    // 两种格式都认：旧 { id, type, p1 }；新 { id?, kind, points }
     return arr.filter(
-      (d: any) => d && typeof d.id === 'string' && typeof d.type === 'string' && d.p1
-    ) as Drawing[]
+      (d: any) =>
+        d &&
+        ((typeof d.id === 'string' && typeof d.type === 'string' && d.p1) ||
+          (typeof d.kind === 'string' && Array.isArray(d.points)))
+    ) as SavedDrawing[]
   } catch {
     return []
   }

@@ -24,10 +24,11 @@ shots/
 # 本地测试用 userData / 日志
 .tmp/
 
-# MCP 分析导出的原始上下文（体积大，可随时重新生成）
-analysis/data/contexts.jsonl
-analysis/data/contexts.done
-analysis/data/contexts.failed.json
+# 复盘分析产出数据（脚本可重新生成，不随应用分发；analysis/*.py 与 README 保留）
+analysis/data/*.csv
+analysis/data/*.json
+analysis/output/
+reports/
 
 # Python 缓存 / 分析脚本写库前的本地备份
 __pycache__/

@@ -2,6 +2,7 @@ import React from 'react'
 import clsx from 'clsx'
 import { AlertCircle, ArrowDownToLine, Loader2 } from 'lucide-react'
 import { Logo } from './Logo'
+import { TopNav } from './TopNav'
 import { useT, useLocaleStore } from '../../i18n'
 import { useAppStore } from '../../stores/app-store'
 import { needsAttention, updatePercent, useUpdateStore } from '../../stores/update-store'
@@ -16,7 +17,7 @@ import { LOCALE_OPTIONS, type Locale } from '@shared/types/locale'
  *
  * 高度必须和主进程 titleBarOverlay.height 一致（36），改一边要同步另一边。
  */
-const CAPTION_WIDTH = 138 // Windows 三个按钮的宽度，会随系统缩放变化
+const CAPTION_WIDTH = 'var(--caption-w)' // Windows 三个按钮的 DIP 占位（globals.css :root）
 const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
 export function TitleBar(): React.JSX.Element {
@@ -26,20 +27,25 @@ export function TitleBar(): React.JSX.Element {
 
   return (
     <div
-      className="title-bar flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-1)]"
+      className="title-bar flex shrink-0 items-center gap-2 bg-[var(--surface-1)]"
       style={{
-        height: 36,
+        height: 'var(--titlebar-h)',
         // macOS 的红绿灯在左上角，反过来要给左边留位、右边不用留
         paddingLeft: isMac ? 78 : 12,
         paddingRight: isMac ? 12 : CAPTION_WIDTH
       }}
     >
       <Logo size={20} />
-      <span className="truncate text-[12.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+      <span className="shrink-0 truncate text-[12.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
         TraderRewind
       </span>
 
-      <div className="ml-auto flex items-center gap-2 pr-1">
+      {/* F1：模块导航并入标题栏同一行，与标题同一水平线；不新增第二行、不改 36px 高度 */}
+      <div className="ml-2 min-w-0 flex-1 overflow-visible">
+        <TopNav />
+      </div>
+
+      <div className="ml-auto flex shrink-0 items-center gap-2 pr-1">
         <UpdatePill />
         <div title={t('title.language')}>
           <LanguageToggle value={locale} onChange={(next) => void setLocale(next)} />

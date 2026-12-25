@@ -75,7 +75,7 @@ const WEEK_LABELS: Record<'zh' | 'en', string[]> = {
 }
 
 // 预设只存天数，文案在渲染时按语言拼（「最近 7 天」/「Last 7 days」）
-const PRESET_DAYS = [3, 7, 30, 90]
+const PRESET_DAYS = [7, 30, 90]
 
 /**
  * 当前在改哪一头。
@@ -93,9 +93,15 @@ interface Props {
   minDate?: string
   /** 已下载、不可再选的日期（YYYY-MM-DD） */
   blockedDays?: Set<string>
+  /**
+   * 已有数据的截止日（YYYY-MM-DD）。提供时在预设区显示「续到今天」快捷项：
+   * 点它把范围填成 [截止日, 今天]，用于补齐截止日之后缺失的数据。
+   * 不提供则不显示（如新建会话的日期选择器）。
+   */
+  lastDataDay?: string
 }
 
-export function DateRangePicker({ from, to, onChange, maxDate, minDate, blockedDays }: Props): React.JSX.Element {
+export function DateRangePicker({ from, to, onChange, maxDate, minDate, blockedDays, lastDataDay }: Props): React.JSX.Element {
   const { t, locale } = useT()
   const [open, setOpen] = useState(false)
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null)
@@ -282,6 +288,36 @@ export function DateRangePicker({ from, to, onChange, maxDate, minDate, blockedD
     setHovered(null)
   }
 
+  /**
+   * 「续到今天」：把范围填成 [数据截止日, 今天]，补齐截止日之后缺失的数据。
+   * 仅在提供了截止日、且它早于今天时可用（否则区间为空无意义）。
+   * 同样只填草稿，需点确认。
+   */
+  const lastDataYmd = useMemo(() => parse(lastDataDay ?? ''), [lastDataDay])
+  const showCatchUp = !!lastDataYmd && cmp(lastDataYmd, maxYmd) < 0
+  const applyCatchUp = () => {
+    if (!showCatchUp || !lastDataYmd) return
+    setStart(lastDataYmd)
+    setEnd(maxYmd)
+    setHovered(null)
+  }
+
+  /**
+   * 高亮判定：跟随草稿（选择器里正在看的范围），点预设/改日期立即反映。
+   * 草稿结束时用 draftEnd（未选结束日时退化成单日）。
+   * 续到今天与某个预设范围恰好重合时，续到今天优先，避免双高亮。
+   */
+  const rangeMatches = (s: Ymd | null, e: Ymd | null, wantS: Ymd, wantE: Ymd): boolean =>
+    !!s && !!e && cmp(s, wantS) === 0 && cmp(e, wantE) === 0
+  const activeCatchUp =
+    showCatchUp && !!lastDataYmd && rangeMatches(start, draftEnd, lastDataYmd, maxYmd)
+  const activePreset =
+    !activeCatchUp
+      ? PRESET_DAYS.find((days) =>
+          rangeMatches(start, draftEnd, addDays(maxYmd, -(days - 1)), maxYmd)
+        )
+      : undefined
+
   const grid = useMemo(() => {
     const offset = weekdayMon(view.y, view.m, 1)
     const total = daysInMonth(view.y, view.m)
@@ -436,9 +472,24 @@ export function DateRangePicker({ from, to, onChange, maxDate, minDate, blockedD
 
             {/* ── 预设 ── */}
             <div className="flex flex-wrap gap-1 border-b border-[var(--border-subtle)] px-2 py-1.5">
+              {showCatchUp && (
+                <button
+                  onClick={applyCatchUp}
+                  title={t('dr.catchUpHint', { from: display(toKey(lastDataYmd!)), to: display(toKey(maxYmd)) })}
+                  className={clsx(
+                    'rounded border px-1.5 py-0.5 text-[10.5px] transition-colors',
+                    activeCatchUp
+                      ? 'border-[var(--c-accent)] bg-[var(--c-accent)] text-white'
+                      : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]'
+                  )}
+                >
+                  {t('dr.catchUp')}
+                </button>
+              )}
               {PRESET_DAYS.map((days) => {
                 const label = t('dr.lastDays', { n: days })
                 const blockedPreset = presetFullyBlocked(days)
+                const active = activePreset === days
                 return (
                   <button
                     key={days}
@@ -447,7 +498,12 @@ export function DateRangePicker({ from, to, onChange, maxDate, minDate, blockedD
                     title={
                       blockedPreset ? t('dr.allDownloaded') : t('dr.choosePreset', { label })
                     }
-                    className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--c-accent)] hover:text-[var(--c-accent)] disabled:cursor-not-allowed disabled:border-transparent disabled:text-[var(--text-faint)]/50 disabled:line-through disabled:hover:border-transparent disabled:hover:text-[var(--text-faint)]/50"
+                    className={clsx(
+                      'rounded border px-1.5 py-0.5 text-[10.5px] transition-colors disabled:cursor-not-allowed disabled:border-transparent disabled:text-[var(--text-faint)]/50 disabled:line-through disabled:hover:border-transparent disabled:hover:text-[var(--text-faint)]/50',
+                      active
+                        ? 'border-[var(--c-accent)] bg-[var(--c-accent)] text-white'
+                        : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--c-accent)] hover:text-[var(--c-accent)]'
+                    )}
                   >
                     {label}
                   </button>

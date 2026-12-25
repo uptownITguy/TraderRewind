@@ -3,7 +3,7 @@ import {
   LayoutDashboard,
   Database,
   PlayCircle,
-  BookOpen,
+  BarChart3,
   Settings,
   ChevronLeft,
   ChevronRight
@@ -17,7 +17,7 @@ const NAV_ITEMS: { id: PaneId; labelKey: MessageKey; icon: React.ReactNode }[] =
   { id: 'hub', labelKey: 'nav.hub', icon: <LayoutDashboard size={18} /> },
   { id: 'data', labelKey: 'nav.data', icon: <Database size={18} /> },
   { id: 'training', labelKey: 'nav.training', icon: <PlayCircle size={18} /> },
-  { id: 'journal', labelKey: 'nav.journal', icon: <BookOpen size={18} /> },
+  { id: 'journal', labelKey: 'nav.journal', icon: <BarChart3 size={18} /> },
   { id: 'settings', labelKey: 'nav.settings', icon: <Settings size={18} /> }
 ]
 

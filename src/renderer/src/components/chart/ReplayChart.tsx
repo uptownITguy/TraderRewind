@@ -24,37 +24,51 @@ import {
   type UTCTimestamp,
   type WhitespaceData
 } from 'lightweight-charts'
+import { usePriceAxisZoom, followPriceOnReveal } from '../../hooks/usePriceAxisZoom'
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
   overlayLines as calcOverlayLines,
+  overlayLinesTail as calcOverlayLinesTail,
   subPaneView as calcSubPaneView,
+  subPaneViewTail as calcSubPaneViewTail,
   indicatorTitle,
   type IndicatorInstance,
   type IndicatorKind,
+  type IndicatorTailPrev,
   type OverlayId,
   type Series,
-  type SubPaneId
+  type SubPaneId,
+  type SubPaneView
 } from '@shared/utils/indicators'
 import { IndicatorLegend, type IndicatorRow } from './IndicatorLegend'
 import {
   DRAWING_COLORS,
-  DRAWING_TOOLS,
-  type Drawing,
-  type DrawingPoint,
-  type DrawingType
 } from '@shared/types/drawing'
+import { estimateTextWidth, type ChartMapping } from './drawings'
+import { DrawingBridge } from './drawing-bridge'
+import { HANDLE_SCALE_NORMAL } from './chart-scale-options'
 import {
-  drawShape,
-  drawPreview,
-  estimateTextWidth,
-  hitTest,
-  inTimeWindow,
-  polyPoints,
-  shapePoints,
-  type ChartMapping,
-  type DrawingHit
-} from './drawings'
+  TIME_AXIS_HIT_BAND_PX,
+  PRICE_AXIS_STUB_PX,
+  computeTimeAxisResetSpan
+} from './chart-axis-reset'
+import {
+  publishCrosshair,
+  subscribeCrosshair,
+  drawCrosshairBand,
+  accentColorOf,
+  nextCrosshairSource
+} from './chart-crosshair'
+import type { ToolKind } from './drawing-toolbar-groups'
+import { timeframeSeconds } from '@shared/utils/timeframe'
+import type { MouseEventParams } from 'lightweight-charts'
+import { AutoScaleButton } from './AutoScaleButton'
+import { useDrawingProperties } from './drawing-properties/useDrawingProperties'
+import { normalizeInterval } from './drawing-properties/visibility-meta'
+import type { DrawingKind } from 'lightweight-charts-drawing'
+import type { SavedDrawing } from '../../stores/training-store'
 import { drawTrades, focusLogicalRange } from './trade-lines'
+import { buildTradeMapping } from './trade-mapping'
 import {
   ENTRY_BUY_COLOR,
   ENTRY_SELL_COLOR,
@@ -66,15 +80,16 @@ import {
 } from './position-lines'
 import { PendingTicket, type PendingOrderView } from './pending-ticket'
 export type { PendingOrderView }
-import { useChartThemeStore } from '../../stores/chart-theme-store'
+import { axisBorderColor, useChartThemeStore } from '../../stores/chart-theme-store'
 import { useTimezoneStore, currentTimezone } from '../../stores/timezone-store'
 import { tzPartsFromSec } from '@shared/types/timezone'
 import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
 import { Trash2 } from 'lucide-react'
 import clsx from 'clsx'
-import { useT, translateLabel, type MessageKey, type Translator } from '../../i18n'
+import { useT, type MessageKey, type Translator } from '../../i18n'
+import { translateLabel } from '../../i18n/labels'
 
-/** 右键菜单可选颜色 */
+/** 右键菜单可选颜色（画线桥的选中画线改色用） */
 const DRAWING_PALETTE = [
   '#eab308',
   '#38bdf8',
@@ -85,25 +100,6 @@ const DRAWING_PALETTE = [
   '#22c55e',
   '#e5e7eb'
 ]
-
-/**
- * 右键菜单标题里的画线工具名。
- * DRAWING_TOOLS 里的 label 是共享层的中文常量（还被别的组件引用，不能改形状），
- * 这里按画线类型单独查词典。
- */
-const DRAWING_LABEL_KEYS: Record<DrawingType, MessageKey> = {
-  trend: 'chart.drawingTrend',
-  ray: 'chart.drawingRay',
-  extline: 'chart.drawingExtline',
-  hline: 'chart.drawingHline',
-  vline: 'chart.drawingVline',
-  polyline: 'chart.drawingPolyline',
-  fib: 'chart.drawingFib',
-  rect: 'chart.drawingRect',
-  ellipse: 'chart.drawingEllipse',
-  arrow: 'chart.drawingArrow',
-  text: 'chart.drawingText'
-}
 
 interface ReplayChartProps {
   bars: Bar[]
@@ -158,11 +154,20 @@ interface ReplayChartProps {
   onIndicatorRemove?: (kind: IndicatorKind, uid: string) => void
   /** 图例小眼睛：隐藏 / 重新显示某个指标实例 */
   onIndicatorHidden?: (kind: IndicatorKind, uid: string, hidden: boolean) => void
-  drawings: Drawing[]
-  onDrawingsChange: (next: Drawing[]) => void
-  activeTool: DrawingType | null
+  /**
+   * 本窗画线（旧/新格式并存，进入画线桥时自动迁移旧条目）。
+   * 由 lightweight-charts-drawing 渲染与交互（TradingView 式体验）。
+   */
+  drawings: SavedDrawing[]
+  onDrawingsChange: (next: SavedDrawing[]) => void
+  /** 当前武装的画线工具（null = 光标）；工具全集见 DrawingToolbar */
+  activeTool: ToolKind
+  /** bug16：锁定绘图（库 view-only） */
+  drawingsLocked?: boolean
+  /** 全部隐藏绘图（开=遮盖当前所有线且不可选中） */
+  drawingsHidden?: boolean
   /** 画线完成或取消后通知父级退出画线模式 */
-  onToolChange?: (tool: DrawingType | null) => void
+  onToolChange?: (tool: ToolKind) => void
   /** 图表中央水印文字（标的 · 周期） */
   watermark?: string
   /** 当前显示周期（切周期时用来保留缩放比例，避免视野跳到默认位置） */
@@ -174,6 +179,11 @@ interface ReplayChartProps {
   /** 定位序号：同一笔交易被反复点选时用它强制重新定位 */
   focusSeq?: number
   /**
+   * V26.2：下单完成序号。变化时无条件强制解锁横向缩放——
+   * 拖风险线期间若 mouseup 恢复链路丢掉，下单完成这个确定节点保证解开。
+   */
+  orderSubmitSeq?: number
+  /**
    * 当前允许显示到哪一根 K 线（含）—— 回放没走完时就是游标那一根。
    *
    * 由上层用 `revealIndexOf(bars, cursor, completedAt)` 算好传进来：
@@ -181,6 +191,8 @@ interface ReplayChartProps {
    * 去展示还没走到的 K 线。不传就按整段都可见处理（老行为）。
    */
   revealIndex?: number
+  /** 当前回放揭示到的真实时间（秒）；Q3 回归趋势线门控用，落点口径与游标一致 */
+  revealTime?: number
   /** 点击图表 / 按 Esc 时通知外部清掉聚焦交易 */
   onClearFocus?: () => void
   /**
@@ -215,6 +227,11 @@ interface ReplayChartProps {
 
 /** 待确认单在命中判定里用的伪 id：和真实持仓 id（`pos_…`）不会撞 */
 const PENDING_ID = '__pending_order__'
+/**
+ * 问题③：主图回声判定的时间窗。副窗程序化设十字线触发的回声经 LWC+rAF 双重延迟
+ * 约120ms才广播回来，主图在这段时间内若收到"≈自己刚广播时刻"的广播，判为回声忽略。
+ */
+const CROSSHAIR_ECHO_WINDOW_MS = 300
 
 // 细线更好看，但抓取判定要放宽一点，否则很难「抓住」
 const HIT_TOLERANCE = 10
@@ -534,42 +551,36 @@ const WEEKDAY_KEYS = [
 ] as const
 
 /**
- * 订单时间 MM-DD HH:MM（默认 UTC+8，跟成交列表一致）；withDate=false 只留 HH:MM。
- *
- * `withWeekday` 打开时在日期后面缀上星期 —— 十字线横着拉的时候，
- * 「今天周几」比「几号」更影响对行情的判断（周末 / 周一跳空）。
+ * bug15③：十字线时间标签 —— TradingView 式「周一 2026-08-31 19:15」（验收拍板去逗号）。
  */
-function fmtClock(ts: number, withDate = true, t?: Translator, withWeekday = false): string {
+function fmtCrosshairTime(ts: number, t?: Translator): string {
   const parts = tzPartsFromSec(ts, currentTimezone())
   const p = (n: number): string => String(n).padStart(2, '0')
-  const hm = `${p(parts.hour)}:${p(parts.minute)}`
-  if (!withDate) return hm
-  const wd =
-    withWeekday && t ? ` ${t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')}` : ''
-  return `${p(parts.month)}-${p(parts.day)}${wd} ${hm}`
+  const wd = t ? `${t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')} ` : ''
+  return `${wd}${p(parts.year)}-${p(parts.month)}-${p(parts.day)} ${p(parts.hour)}:${p(parts.minute)}`
 }
 
 /**
  * 坐标轴刻度：按设置里的时区渲染（lightweight-charts 默认走 UTC，会跟成交列表差 8 小时）。
  *
- * `withWeekday` 打开时，日期刻度后面缀上星期（「2日 周一」）；
- * 日内周期下只有「日界刻度」（00:00 那个）带星期 —— 每小时都挂一个「周一」会把轴挤满。
+ * bug15③验二：日界刻度只留年月日（用户拍板），时刻刻度 HH:mm；`wd`/`withWeekday`
+ * 仅保留参数兼容（十字线标签用 fmtCrosshairTime，星期在那里输出）。
  */
 function fmtTickMark(ts: number, type: TickMarkType, t: Translator, withWeekday: boolean): string {
   const parts = tzPartsFromSec(ts, currentTimezone())
   const p = (n: number): string => String(n).padStart(2, '0')
-  const wd = withWeekday ? ` ${t(WEEKDAY_KEYS[parts.weekday] ?? 'chart.weekdaySun')}` : ''
+  void withWeekday
   switch (type) {
     case TickMarkType.Year:
       return String(parts.year)
     case TickMarkType.Month:
       return t('chart.axisMonth', { m: parts.month })
     case TickMarkType.DayOfMonth:
-      return `${t('chart.axisDay', { d: parts.day })}${wd}`
+      // bug15③验二：日界刻度只留年月日（用户拍板去星期）
+      return `${parts.year}-${p(parts.month)}-${p(parts.day)}`
     case TickMarkType.Time: {
-      const hm = `${p(parts.hour)}:${p(parts.minute)}`
-      // 日内图上 00:00 就是换日那根，标出星期用户才知道跳到哪一天了
-      return parts.hour === 0 && parts.minute === 0 ? `${hm}${wd}` : hm
+      // 时刻刻度只显示 HH:mm，星期/日期由日界刻度承担（TradingView 式）
+      return `${p(parts.hour)}:${p(parts.minute)}`
     }
     case TickMarkType.TimeWithSeconds:
       return `${p(parts.hour)}:${p(parts.minute)}:${p(parts.second)}`
@@ -615,6 +626,17 @@ const FUTURE_GROW_STEP = 2000
  */
 const FUTURE_AHEAD_MAX = 50000
 
+/**
+ * 方案A（降频全量）：常规回放推进时，未来占位序列最多每 100ms 全量重铺一次。
+ *
+ * 未来占位不绘制、不参与缩放，只是给时间轴外推带时间点；拉长到几万根后，
+ * 每根 K 线都全量重建是隐藏掉帧源。节流只降低重铺频率，不改序列数据结构
+ * （仍全量 setData，不变量 points=[last+step..last+count*step] 恒成立），
+ * 所以不会有 O(1) 增量方案那种"首点残留/序列错位"问题。
+ * 换数据 / 切周期 / 改设置（reset=true）不受节流，立即同步。
+ */
+const FUTURE_REFRESH_MIN_MS = 100
+
 export function ReplayChart({
   bars,
   cursor,
@@ -639,13 +661,17 @@ export function ReplayChart({
   drawings,
   onDrawingsChange,
   activeTool,
+  drawingsLocked = false,
+  drawingsHidden = false,
   onToolChange,
   watermark,
   timeframe,
   trades,
   focusedTrade,
   focusSeq,
+  orderSubmitSeq,
   revealIndex,
+  revealTime,
   onClearFocus,
   pendingOrder,
   onPendingSlChange,
@@ -674,6 +700,11 @@ export function ReplayChart({
    * （见 FUTURE_GROW_STEP），所以横向时间实际上是滑不到头的。
    */
   const futureAheadRef = useRef(0)
+  /**
+   * 方案A：上次常规推进重铺未来占位的时刻（ms）。用于 100ms 节流，
+   * reset=true（换数据/切周期）时忽略它，立即同步。
+   */
+  const futureRefreshAtRef = useRef(0)
   /**
    * 上次续长的时刻。
    *
@@ -714,18 +745,9 @@ export function ReplayChart({
   const onChartReadyRef = useRef(onChartReady)
   onChartReadyRef.current = onChartReady
 
-  // 文本工具输入态
-  const [textDraft, setTextDraft] = useState<{
-    x: number
-    y: number
-    time: number
-    price: number
-  } | null>(null)
-
   /**
-   * 双击改字：编辑一条**已有**的文本画线。
-   *
-   * 记 id + 输入框该摆哪儿（锚点坐标）+ 进来时的原文 —— 原文用来判断「改没改」，
+   * 画线桥（lightweight-charts-drawing 宿主封装）要求就地编辑文字类画线时，
+   * 记 id + 输入框该摆哪儿 + 进来时的原文 —— 原文用来判断「改没改」，
    * 一个字没动就不必触发一次落库。
    */
   const [textEdit, setTextEdit] = useState<{
@@ -744,10 +766,8 @@ export function ReplayChart({
    */
   const textEditCancelRef = useRef(false)
 
-  // 右键菜单（命中已有画线时出现）
-  const [menu, setMenu] = useState<{ x: number; y: number; id: string; type: DrawingType } | null>(
-    null
-  )
+  // 右键点中画线时弹出的迷你菜单（改色 / 删除）
+  const [drawMenu, setDrawMenu] = useState<{ x: number; y: number; id: string } | null>(null)
 
   /**
    * 右键点开仓线弹出的「调整仓位」面板。
@@ -817,6 +837,21 @@ export function ReplayChart({
   const prevLenRef = useRef(0)
   const prevBarsRef = useRef<Bar[] | null>(null)
   const dragRef = useRef<'sl' | 'tp' | 'risk' | null>(null)
+  /** V25：拖线锁死恢复函数（每个图表实例一份），供 blur / 切周期兜底调用 */
+  const restoreInteractionRef = useRef<(() => void) | null>(null)
+  /** V26/Q2：拖线横向锁 owner（组件级，effect 重建不丢锁） */
+  const scrollLockedByDragRef = useRef(false)
+
+  /**
+   * F3：主图右轴滚轮只做 Y 轴价格缩放。
+   * 命中判定在宿主右侧固定像素带内；拖拽持仓线时跳过。
+   */
+  usePriceAxisZoom({
+    containerRef,
+    chartRef,
+    seriesRef,
+    shouldIgnore: () => dragRef.current !== null
+  })
 
   /** 当前可视窗口里有多少根 K 线（只在读不到 userWindowRef 时兜底用） */
   const viewSpanRef = useRef(110)
@@ -836,34 +871,54 @@ export function ReplayChart({
   const indicatorRefs = useRef<Map<string, AnySeries>>(new Map())
   const focusLinesRef = useRef<IPriceLine[]>([])
 
-  // 画线状态
-  const drawingsRef = useRef<Drawing[]>(drawings)
-  const selectedRef = useRef<string | null>(null)
-  const toolRef = useRef<DrawingType | null>(activeTool)
-  const drawingDragRef = useRef<{
-    id: string
-    handle: DrawingHit
-    startTime: number
-    startPrice: number
-    origin: Drawing
-  } | null>(null)
-  const previewRef = useRef<{
-    type: DrawingType
-    p1: { x: number; y: number }
-    p2: { x: number; y: number }
-    t1: number
-    v1: number
-    t2: number
-    v2: number
-    /**
-     * 折线专用：已经用左键落下的锚点（存时间/价格而不是屏幕坐标）。
-     *
-     * 画折线的过程中用户可能滚一下图再继续点，存屏幕坐标那一瞬间就错位了；
-     * 存时间/价格每次重绘时重新映射才稳。
-     * 最后那段「跟着鼠标走的」不在这里面，它是 p2 / t2 / v2。
-     */
-    anchors?: DrawingPoint[]
-  } | null>(null)
+  // 画线状态：渲染与交互全部交给画线桥（lightweight-charts-drawing），
+  // 这里只保留宿主侧的最小状态（工具选择、文字编辑、右键小菜单）
+  const drawingsRef = useRef<SavedDrawing[]>(drawings)
+  const toolRef = useRef<ToolKind>(activeTool)
+  /**
+   * 锁定/隐藏开关的最新值：建桥 effect 依赖稳定引用、不会因状态变化重建，
+   * 故用 ref 在创建桥后补应用一次（重启后初始为 true 时，effect 早于建桥执行会漏掉）。
+   */
+  const lockedRef = useRef(drawingsLocked)
+  lockedRef.current = drawingsLocked
+  const hiddenRef = useRef(drawingsHidden)
+  hiddenRef.current = drawingsHidden
+  /**
+   * 进入画线工具前的「非画线态」（null=移动 / 'crosshair'=十字线）。
+   * 一次性工具画完要回到这里，而不是固定回 null 或 crosshair——
+   * 画线前是移动就回移动、是十字线就回十字线。
+   */
+  const preDrawToolRef = useRef<ToolKind>(activeTool === 'crosshair' || activeTool === null ? activeTool : 'crosshair')
+  /** bug15③：跨图十字线联动 —— 其他窗的悬停时刻+周期宽度（null = 无高亮）与本窗实例 id */
+  const crosshairRemoteRef = useRef<{ time: number; source: string; span: number } | null>(null)
+  const crosshairIdRef = useRef(nextCrosshairSource())
+  const crosshairRafRef = useRef(0)
+  /** 收到别人广播后程序化设十字线会触发回声 crosshairMove，静默窗内不再广播（防回声循环） */
+  const crosshairEchoMuteRef = useRef(0)
+  /**
+   * 问题③：主图侧回声兜底——记录本图最近广播过的时刻（环形缓冲）。
+   * 播放中鼠标移到主图，主图广播 → 副窗程序化设十字线 → 副窗 crosshairMove 回声
+   * （经 LWC+rAF 双重延迟约120ms，晚于副窗50ms静默窗）→ 广播回主图 → 主图画竖带。
+   * 主图收到广播时若时刻≈自己刚广播过的（ECHO_WINDOW_MS 内、一个周期宽度内），
+   * 判定为回声，忽略不画。保留最近8条以覆盖延迟期间的多次鼠标广播。
+   */
+  const selfCrossPubRef = useRef<Array<{ t: number; at: number }>>([])
+  /** 三轮复核 2.1：广播 effect 闭包不含 timeframe，用随渲染同步的 ref 取最新周期 */
+  const timeframeRef = useRef(timeframe)
+  timeframeRef.current = timeframe
+  const bridgeRef = useRef<DrawingBridge | null>(null)
+  // 建桥 effect 不依赖 locale（加依赖会重建整张图）；用 ref 让闭包读到当前语言
+  const localeRef = useRef(locale)
+  localeRef.current = locale
+  // 画线属性框（三端共用同一 hook）；onDblClickDrawing 稳定引用，交给 bridge
+  const { onDblClickDrawing, dialogNode } = useDrawingProperties({
+    bridgeRef,
+    timeframe: timeframe ?? ''
+  })
+  const onDrawingsChangeRef = useRef(onDrawingsChange)
+  onDrawingsChangeRef.current = onDrawingsChange
+  const onToolChangeRef = useRef(onToolChange)
+  onToolChangeRef.current = onToolChange
 
   const positionsRef = useRef<Position[]>(positions)
   useEffect(() => {
@@ -960,6 +1015,14 @@ export function ReplayChart({
     (reset = false) => {
       const base = Math.max(0, Math.floor(futureBarsRef.current))
       futureAheadRef.current = reset ? base : Math.max(futureAheadRef.current, base)
+      /**
+       * 方案A（降频全量）：常规推进（reset=false）最多每 FUTURE_REFRESH_MIN_MS 全量重铺一次。
+       * 未来占位不绘制、不缩放，100ms 内少铺几帧只让时间轴末端短暂滞后，视觉无感。
+       * reset=true（换数据/切周期/改设置）必须立即同步，否则时间轴末端会跟着滞后。
+       * 注意节流跳过时 futureAheadRef 已按"只补不吞"更新，下次重铺用最新值，不丢状态。
+       */
+      if (!reset && performance.now() - futureRefreshAtRef.current < FUTURE_REFRESH_MIN_MS) return
+      futureRefreshAtRef.current = performance.now()
       applyFuture(futureAheadRef.current)
     },
     [applyFuture]
@@ -981,18 +1044,93 @@ export function ReplayChart({
     return true
   }, [applyFuture])
 
+  // 宿主画线状态 → 画线桥（含旧格式自动迁移；迁移后回写一次宿主）
   useEffect(() => {
-    drawingsRef.current = drawings
+    const bridge = bridgeRef.current
+    if (!bridge) {
+      drawingsRef.current = drawings
+      redrawRef.current()
+      return
+    }
+    const migrated = bridge.syncFromHost(drawings)
+    if (migrated) onDrawingsChangeRef.current(bridge.export() as SavedDrawing[])
+    drawingsRef.current = bridge.export() as SavedDrawing[]
     redrawRef.current()
   }, [drawings])
 
+  // Q3：揭示时间 → 画线桥。回归趋势线终点超出揭示时间时整根临时隐藏；
+  // 后退不改写画线数据，前进回去原位恢复。三窗同一口径。
+  useEffect(() => {
+    bridgeRef.current?.setRevealTime(revealTime ?? null)
+    redrawRef.current()
+  }, [revealTime])
+
+  // 工具武装状态 → 画线桥（十字线不是画线工具，bridge 按 null 处理；bug15③）
   useEffect(() => {
     toolRef.current = activeTool
-    if (activeTool) selectedRef.current = null
+    // 只在进入非画线态时记前态；画线工具武装期间不覆盖，供画完归还
+    if (activeTool === null || activeTool === 'crosshair') preDrawToolRef.current = activeTool
     const el = containerRef.current
-    if (el) el.style.cursor = activeTool ? 'crosshair' : ''
+    // 橡皮擦：不武装库的画线工具（setTool null），光标由 .drawing-eraser CSS 控制
+    if (el) {
+      el.classList.toggle('drawing-eraser', activeTool === 'eraser')
+      el.style.cursor = activeTool === 'eraser' ? '' : activeTool ? 'crosshair' : ''
+    }
+    bridgeRef.current?.setTool(
+      activeTool === 'crosshair' || activeTool === 'eraser' ? null : (activeTool as DrawingKind | null)
+    )
+    // 离开十字线模式：清掉本窗在其他图上的联动高亮
+    if (activeTool !== 'crosshair') {
+      crosshairRemoteRef.current = null
+      publishCrosshair(null, crosshairIdRef.current, 0)
+    }
     redrawRef.current()
   }, [activeTool])
+
+  // bug16：锁定绘图 → 库 view-only（不可选中/拖拽/编辑，也不可画新线）
+  useEffect(() => {
+    bridgeRef.current?.setLocked(!!drawingsLocked)
+  }, [drawingsLocked])
+
+  // 全部隐藏绘图：开关变化时遮盖/恢复当前所有线（方案1：期间新建的线不受影响）
+  useEffect(() => {
+    bridgeRef.current?.setAllHidden(!!drawingsHidden)
+  }, [drawingsHidden])
+
+  // bug15③：跨图十字线联动 —— 接收其他窗的悬停时刻并重画高亮带
+  useEffect(() => {
+    const off = subscribeCrosshair((time, source, span) => {
+      if (source === crosshairIdRef.current) return
+      /**
+       * 问题③：回声兜底。若收到的广播时刻 ≈ 本图最近广播过的某个时刻，说明是
+       * 自己广播经副窗绕一圈回来的回声（主图自己悬停不该画竖带），忽略。
+       * 用环形缓冲 selfCrossPubRef 覆盖回声延迟期间的多次鼠标广播。
+       */
+      if (time != null) {
+        const now = performance.now()
+        const tol = Math.max(span, 1)
+        const isEcho = selfCrossPubRef.current.some(
+          (p) => now - p.at < CROSSHAIR_ECHO_WINDOW_MS && Math.abs(time - p.t) <= tol
+        )
+        if (isEcho) return
+      }
+      // 收到别人的广播将触发程序化设十字线，设静默窗挡住随之而来的回声广播
+      crosshairEchoMuteRef.current = performance.now() + 50
+      crosshairRemoteRef.current = time == null ? null : { time, source, span }
+      redrawRef.current()
+    })
+    return () => {
+      off()
+      // bug15③验：主图卸载（切布局/关浮窗）时清掉其他窗的本窗高亮，不留残影
+      publishCrosshair(null, crosshairIdRef.current, 0)
+      crosshairRemoteRef.current = null
+    }
+  }, [])
+
+  // 界面语言 → 画线库运行时标签（尺子统计框等），切语言即时重绘，不重建图表
+  useEffect(() => {
+    bridgeRef.current?.setLocale(locale)
+  }, [locale])
 
   // ---------- 指标计算（只依赖 bars / 实例配置，回放推进时不重算） ----------
   /**
@@ -1001,19 +1139,68 @@ export function ReplayChart({
    * 否则在 H1 上刚打到 13:20 时，MA/MACD 的最后一点会用到 13:59 的收盘价，
    * 均线跟着往一根还没发生过的方向拐 —— 和 K 线本身被截断的口径就对不上了。
    */
+  /**
+   * 指标计算用的 K 线 = 可见窗口（0..cursor），末根替换为 partialBar。
+   *
+   * 以前是 bars.slice() 复制完整历史、指标对整段（含未揭示的未来）全量重算，
+   * 再只显示前 visibleCount 根 —— 回放越往后越浪费。改为只算到游标处：
+   *  · 数组长度随 cursor 增长 → 可用 overlayLinesTail 做尾部增量（ema/boll）；
+   *  · cursor 不变、只有 partialBar 变（同一根数值更新）→ 回落全量，保证正确。
+   */
+  const calcPrevRef = useRef<{ src: Bar[]; len: number; cursor: number }>({ src: bars, len: 0, cursor: -1 })
+  // P2-3：纯追加由只读快照标记，取代一次性布尔标志（与副窗 appendSnapRef 同方案）。
+  // 每次 calcBars 计算生成新快照；消费者只读，无清零、无跨 effect 时序依赖。
+  const calcAppendSnapRef = useRef<{ gen: number; appended: boolean }>({ gen: 0, appended: false })
   const calcBars = useMemo(() => {
-    if (!partialBar || bars.length === 0 || cursor < 0 || cursor >= bars.length) return bars
-    const out = bars.slice()
-    out[cursor] = partialBar
+    const visibleCount = Math.min(bars.length, cursor + 1)
+    const prev = calcPrevRef.current
+    // 纯末尾追加：数据源不变、只多一根（cursor 前进 1）
+    const appended =
+      prev.src === bars && visibleCount === prev.len + 1 && cursor === prev.cursor + 1
+    const snap = calcAppendSnapRef.current
+    calcAppendSnapRef.current = { gen: appended ? snap.gen + 1 : snap.gen, appended }
+    const out = bars.slice(0, visibleCount)
+    if (partialBar && visibleCount > 0 && cursor === visibleCount - 1) {
+      out[visibleCount - 1] = partialBar
+    }
+    calcPrevRef.current = { src: bars, len: visibleCount, cursor }
     return out
   }, [bars, cursor, partialBar])
+
+  /** ema/boll 尾部增量缓存（uid → 上一份 values + 参数签名） */
+  const overlayTailRef = useRef<Map<string, IndicatorTailPrev & { paramsSig: string }>>(new Map())
+  /** 复核新发现P0：主图副图指标尾部增量缓存（uid → 上一份 view/state + 签名） */
+  const subTailRef = useRef<
+    Map<string, IndicatorTailPrev & { paramsSig: string; themeSig: string }>
+  >(new Map())
 
   const overlayData = useMemo(() => {
     const out: { key: string; uid: string; slot: string; color: string; values: Series }[] = []
     for (const inst of overlays) {
       // 点了小眼睛就不画线（也不建 series），参数还留着
       if (inst.hidden) continue
-      for (const line of calcOverlayLines(inst.id as OverlayId, calcBars, inst.params, inst.colors)) {
+      const paramsSig = `${inst.id}|${JSON.stringify(inst.params ?? null)}`
+      const cache = overlayTailRef.current.get(inst.uid)
+      // 只有 ema/boll 支持安全尾部增量；其余指标走全量
+      const isTail = inst.id === 'ema' || inst.id === 'boll'
+      const lines =
+        (isTail
+          ? calcOverlayLinesTail(
+              inst.id as 'ema' | 'boll',
+              calcBars,
+              inst.params,
+              inst.colors,
+              calcAppendSnapRef.current.appended && cache && cache.paramsSig === paramsSig ? cache : null
+            )
+          : null) ?? calcOverlayLines(inst.id as OverlayId, calcBars, inst.params, inst.colors)
+      if (isTail) {
+        overlayTailRef.current.set(inst.uid, {
+          barsLen: calcBars.length,
+          paramsSig,
+          valuesByKey: Object.fromEntries(lines.map((l) => [l.key, l.values]))
+        })
+      }
+      for (const line of lines) {
         // series key 带上实例 uid：同一个指标添加两次也不会互相覆盖
         out.push({
           key: `${inst.uid}:${line.key}`,
@@ -1028,23 +1215,74 @@ export function ReplayChart({
   }, [calcBars, overlays])
 
   const subPaneData = useMemo(
-    () =>
+    () => {
+      // 复核新发现P0：主图副图指标此前每根 K 线都全量重算，这里接入尾部增量
+      // （与 SecondaryChart 同方案），仅纯追加且签名一致时走 tail，否则全量。
+      const themeSig = `${theme.upColor}|${theme.downColor}`
       // 隐藏的副图不建 pane：整块图直接让位给别的副图，而不是留一片空白的坐标轴
-      subPanes
+      return subPanes
         .filter((inst) => !inst.hidden)
-        .map((inst) => ({
-          uid: inst.uid,
-          view: calcSubPaneView(
+        .map((inst) => {
+          const paramsSig = `${inst.id}|${JSON.stringify(inst.params ?? null)}`
+          const cache = subTailRef.current.get(inst.uid)
+          const tail = calcSubPaneViewTail(
             inst.id as SubPaneId,
             calcBars,
             inst.params,
-            {
-              upColor: theme.upColor,
-              downColor: theme.downColor
-            },
-            inst.colors
+            { upColor: theme.upColor, downColor: theme.downColor },
+            inst.colors,
+            calcAppendSnapRef.current.appended &&
+              cache &&
+              cache.paramsSig === paramsSig &&
+              cache.themeSig === themeSig
+              ? cache
+              : null
           )
-        })),
+          let view: SubPaneView
+          let rsiState: { avgGain: number; avgLoss: number } | null = null
+          let macdState:
+            | { emaFast: number; emaSlow: number; dea: number; seen: number }
+            | null = null
+          if (tail) {
+            view = tail
+            rsiState = tail.rsiState
+            macdState = tail.macdState
+          } else {
+            // 全量路径：一次 calcSubPaneView 同时产出 view 与 rsi/macd 递推状态。
+            // 注意：必须预置子对象——stateOut?.macdState 若为 undefined，macd/rsi
+            // 内部就不会写入，导致增量种子恒为空、MACD/RSI 永远走不了尾部增量。
+            const seedState: {
+              rsiState: { avgGain: number; avgLoss: number }
+              macdState: { emaFast: number; emaSlow: number; dea: number; seen: number }
+            } = {
+              rsiState: { avgGain: 0, avgLoss: 0 },
+              macdState: { emaFast: 0, emaSlow: 0, dea: 0, seen: 0 }
+            }
+            view = calcSubPaneView(
+              inst.id as SubPaneId,
+              calcBars,
+              inst.params,
+              { upColor: theme.upColor, downColor: theme.downColor },
+              inst.colors,
+              seedState
+            )
+            rsiState = seedState.rsiState ?? null
+            macdState = seedState.macdState ?? null
+          }
+          subTailRef.current.set(inst.uid, {
+            barsLen: calcBars.length,
+            paramsSig,
+            themeSig,
+            valuesByKey: Object.fromEntries(view.series.map((s) => [s.key, s.values])),
+            colorsByKey: Object.fromEntries(
+              view.series.filter((s) => s.colors).map((s) => [s.key, s.colors as string[]])
+            ),
+            rsiState,
+            macdState
+          })
+          return { uid: inst.uid, view }
+        })
+    },
     [calcBars, subPanes, theme.upColor, theme.downColor]
   )
 
@@ -1343,8 +1581,12 @@ export function ReplayChart({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, m.w, m.h)
 
-    const map = buildMapping()
-    if (!map) return
+    /**
+     * 成交连线用共用的严格映射：端点越界就不画，不钳位、不外推。
+     * 画线仍走各自的 buildMapping（主图要在未来区外推），两者不要混。
+     */
+    const tradeMap = buildTradeMapping({ chart, series, bars: barsRef.current })
+    if (!tradeMap) return
 
     /**
      * 只画主图那一块。
@@ -1362,39 +1604,36 @@ export function ReplayChart({
     ctx.clip()
 
     /**
-     * 先按时间窗筛一遍再画：看不见的画线一条都不用算坐标。
-     * 画线一多，「算完再交给 canvas 裁掉」的成本就成了拖拽时不跟手的主因。
+     * 画线由 DrawingBridge（lightweight-charts-drawing 库）在 K 线图上方自绘，
+     * 不再经 canvas 这层。这里只画交易 overlay。
      */
-    const win = visibleTimeWindow()
-    for (const d of drawingsRef.current) {
-      if (win && !inTimeWindow(d, win.lo, win.hi)) continue
-      drawShape(ctx, d, map, view, d.id === selectedRef.current)
+
+    // bug15③：其他窗十字线联动 —— 在对应时间段上画半透明高亮竖带
+    const remoteCross = crosshairRemoteRef.current
+    if (remoteCross) {
+      drawCrosshairBand(
+        ctx,
+        barsRef.current,
+        remoteCross.time,
+        remoteCross.span,
+        chart,
+        m.paneTop,
+        m.paneBottom - m.paneTop,
+        accentColorOf(containerRef.current)
+      )
     }
 
-    drawTrades(ctx, tradesRef.current, map, view, focusedRef.current?.id ?? null, win)
-
-    const preview = previewRef.current
-    if (preview) {
-      // 折线：已落下的锚点按「时间/价格 → 当前屏幕坐标」重新映射（中途滚图也不会错位）
-      const via =
-        preview.anchors && preview.anchors.length > 0
-          ? preview.anchors
-              .map((a) => {
-                const ax = map.timeToX(a.time)
-                const ay = map.priceToY(a.price)
-                return ax != null && ay != null ? { x: ax, y: ay } : null
-              })
-              .filter((a): a is { x: number; y: number } => a != null)
-          : undefined
-      drawPreview(ctx, preview.type, preview.p1, preview.p2, via)
-    }
+    drawTrades(ctx, tradesRef.current, tradeMap, view, focusedRef.current?.id ?? null, null, {
+      // bug16：三角描边跟随主题文字色（浅色深灰 / 深色亮灰）
+      stroke: useChartThemeStore.getState().theme?.textColor || '#8b8b8b'
+    })
 
     ctx.restore()
 
     // 记下这次用的是哪一版价格轴。如果价格轴其实还没算到最终值，
     // 看门狗会在下一帧发现指纹变了，再补一帧（见下面的 watchPriceScale）。
     scaleSigRef.current = priceScaleSignature(series)
-  }, [buildMapping, visibleTimeWindow])
+  }, [])
 
   /**
    * 请求重绘 —— 合并到下一帧只画一次。
@@ -1444,11 +1683,17 @@ export function ReplayChart({
         horzLines: { color: t0.gridColor, visible: t0.gridVisible }
       },
       rightPriceScale: {
-        borderColor: '#2a2a2a',
+        // 价格轴左沿分隔线：跟随主题（深 #2a2a2a / 浅 #dfe4ed），与 UI --border-subtle 对齐
+        borderColor: axisBorderColor(t0),
         scaleMargins: { top: 0.12, bottom: 0.12 }
       },
+      // 关掉原生时间轴双击复位：LWC 的 restoreDefault 锚在 baseIndex（含未来占位），
+      // 拖拽续长后双击会把视野甩到几万根未来空白区。改为自己在 dblclick 里复位到
+      // 当前 K 线（rangeRef.lastIndex）。价格轴双击复位保留原生行为。
+      handleScale: HANDLE_SCALE_NORMAL,
       timeScale: {
-        borderColor: '#2a2a2a',
+        // 时间轴上沿分隔线：跟随主题（深 #2a2a2a / 浅 #dfe4ed）
+        borderColor: axisBorderColor(t0),
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 6,
@@ -1478,9 +1723,8 @@ export function ReplayChart({
       },
       localization: {
         locale: 'zh-CN',
-        // 十字线标签同样按本地时间，跟成交列表对齐
-        timeFormatter: (time: Time): string =>
-          fmtClock(Number(time), true, t, t0.axisWeekday)
+        // bug15③：十字线时间标签 TradingView 式「周一, 2026-08-31 19:15」（按本地/设置时区）
+        timeFormatter: (time: Time): string => fmtCrosshairTime(Number(time), t)
       }
     })
 
@@ -1532,6 +1776,44 @@ export function ReplayChart({
     setChartApi(chart)
     onChartReadyRef.current?.(chart, series)
 
+    /**
+     * 画线桥：TradingView 式绘图引擎（lightweight-charts-drawing）。
+     * 挂在 K 线图上自绘，交易 overlay（canvas 层）在上但 pointer-events 穿透；
+     * 指针冲突由 bridge.isActive() 门控（见事件区）。
+     */
+    bridgeRef.current = new DrawingBridge(chart, series, {
+      bars: () => barsRef.current,
+      onChange: (list) => {
+        drawingsRef.current = list as SavedDrawing[]
+        onDrawingsChangeRef.current(list as SavedDrawing[])
+      },
+      onTextEdit: (id, x, y, initial) => {
+        // 上一次若是 Esc 取消的，标记还挂着 —— 打开新的编辑前先清掉
+        textEditCancelRef.current = false
+        setTextEdit({ id, x, y, initial })
+      },
+      // 一次性工具：完成一次画线就撤下武装态，回到进入画线工具前的光标态。
+      // 画线前是移动(null)就回移动、是十字线就回十字线——不再固定回 null。
+      onGestureEnd: () => {
+        if (toolRef.current === null || toolRef.current === 'crosshair') return
+        const back = preDrawToolRef.current
+        toolRef.current = back
+        onToolChangeRef.current?.(back)
+      },
+      // 双击属性框：库 textEdit 只覆盖文字工具，其余双击由桥的 bubbling 监听接管
+      onDblClickDrawing,
+      getElement: () => containerRef.current,
+      locale: localeRef.current
+    })
+    // 把宿主已有的画线（含旧格式，迁移在桥内做）灌进新引擎，并恢复工具状态
+    bridgeRef.current.syncFromHost(drawingsRef.current)
+    bridgeRef.current.setInterval(normalizeInterval(timeframe ?? ''))
+    bridgeRef.current.setTool(toolRef.current === 'crosshair' ? null : (toolRef.current as DrawingKind | null))
+    // 补应用锁定/隐藏：本 effect 依赖稳定引用，首帧时上面的状态 effect 早于建桥执行、
+    // bridgeRef 还是 null 会漏掉；持久化后初始 true 必须在这里补上，否则按钮亮但线没锁/没藏
+    bridgeRef.current.setLocked(lockedRef.current)
+    bridgeRef.current.setAllHidden(hiddenRef.current)
+
     if (import.meta.env.DEV) {
       ;(window as any).__rw_chart = { chart, series }
     }
@@ -1578,6 +1860,8 @@ export function ReplayChart({
       pointerDown = false
       pointerDownRef.current = false
       pointerDownAtRef.current = 0
+      // V25：拖线拖出窗口松手 / 失焦时同样恢复横向交互（owner 标记保护画线库）
+      restoreInteractionRef.current?.()
       if (!growPending) return
       growPending = false
       growAndRestore()
@@ -1637,6 +1921,54 @@ export function ReplayChart({
     const onCrosshair = () => onRange(false)
     chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeByUser)
     chart.subscribeCrosshairMove(onCrosshair)
+
+    // bug15③：十字线模式下把「悬停时刻 + 本窗周期宽度」广播给其他图（rAF 节流）。
+    // 周期宽度让接收方圈出整段对应 K 线：大周期悬停 → 小周期标出整段，反之单根。
+    // 二轮复核 C：pending 保留最新帧时刻，避免快速扫动时广播旧时间导致光标滞后
+    let pendingCrossTime: number | null = null
+    const onCrosshairSync = (param: MouseEventParams): void => {
+      if (toolRef.current !== 'crosshair') return
+      // 修复：清除广播（鼠标离开，time=null）必须无条件放行，否则其他窗的竖条永远清不掉。
+      // 静默窗只挡「有时刻的回声」，不挡清除。
+      const clearing = param.time == null
+      if (!clearing && performance.now() < crosshairEchoMuteRef.current) return
+      pendingCrossTime = clearing ? null : Number(param.time)
+      if (crosshairRafRef.current) return
+      crosshairRafRef.current = requestAnimationFrame(() => {
+        crosshairRafRef.current = 0
+        const pubTime = pendingCrossTime
+        // 问题③：记录自己广播的时刻，供接收侧识别绕回来的回声
+        if (pubTime != null) {
+          selfCrossPubRef.current.push({ t: pubTime, at: performance.now() })
+          if (selfCrossPubRef.current.length > 8) selfCrossPubRef.current.shift()
+        }
+        publishCrosshair(pubTime, crosshairIdRef.current, timeframeSeconds(timeframeRef.current ?? 'M1'))
+      })
+    }
+    chart.subscribeCrosshairMove(onCrosshairSync)
+
+    /**
+     * 双击底部时间轴 → 复位到当前 K 线（回放游标所在的 lastIndex），横向
+     * 大小一起复位：每根回到默认 6px、可见根数随窗宽自适应（bug14①）。
+     * 原生 time 复位已关（见 handleScale），这里自己实现，视野锚点永远落在真实 K 线，
+     * 不再被未来占位的 baseIndex 甩到空白区。价格轴双击仍走 LWC 原生 price 复位。
+     * 命中带与价格轴宽度等口径见 chart-axis-reset.ts（主图/副图/浮窗共用）。
+     */
+    const onTimeAxisDblClick = (e: MouseEvent): void => {
+      const rect = el.getBoundingClientRect()
+      if (e.clientY < rect.bottom - TIME_AXIS_HIT_BAND_PX) return // 不在底部时间轴带
+      if (e.clientX > rect.right - PRICE_AXIS_STUB_PX) return // 右侧价格轴 stub，交给原生
+      const last = rangeRef.current.lastIndex
+      if (last <= 0) return
+      const span = computeTimeAxisResetSpan(rect.width, last)
+      const to = last + 6
+      const from = Math.max(0, to - span)
+      // 打时间戳，避免 onRange 把这次复位误判为用户操作、又触发未来占位续长
+      autoRangeAtRef.current = performance.now()
+      futureGrowAtRef.current = performance.now()
+      chart.timeScale().setVisibleLogicalRange({ from, to })
+    }
+    el.addEventListener('dblclick', onTimeAxisDblClick)
     const ro = new ResizeObserver(() => {
       // 尺寸变了才重新量几何（paintNow 里的 metricsRef 缓存）
       metricsDirtyRef.current = true
@@ -1677,6 +2009,8 @@ export function ReplayChart({
 
     return () => {
       cancelAnimationFrame(watchRaf)
+      bridgeRef.current?.destroy()
+      bridgeRef.current = null
       ro.disconnect()
       window.removeEventListener('pointerdown', markDown, true)
       window.removeEventListener('pointerup', markUp, true)
@@ -1684,6 +2018,9 @@ export function ReplayChart({
       window.removeEventListener('blur', markUp)
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeByUser)
       chart.unsubscribeCrosshairMove(onCrosshair)
+      chart.unsubscribeCrosshairMove(onCrosshairSync)
+      if (crosshairRafRef.current) cancelAnimationFrame(crosshairRafRef.current)
+      el.removeEventListener('dblclick', onTimeAxisDblClick)
       chart.remove()
       chartRef.current = null
       seriesRef.current = null
@@ -1727,12 +2064,15 @@ export function ReplayChart({
       // 切时区后要让坐标轴和十字线立刻按新时区重画
       timeScale: {
         tickMarkFormatter: (time: Time, type: TickMarkType): string =>
-          fmtTickMark(Number(time), type, t, theme.axisWeekday)
+          fmtTickMark(Number(time), type, t, theme.axisWeekday),
+        // 主题切换时上沿分隔线跟随（深/浅）
+        borderColor: axisBorderColor(theme)
       },
+      rightPriceScale: { borderColor: axisBorderColor(theme) },
       localization: {
         locale: 'zh-CN',
-        timeFormatter: (time: Time): string =>
-          fmtClock(Number(time), true, t, theme.axisWeekday)
+        // bug15③：与建图时保持一致——十字线标签 TradingView 式「周一, 2026-08-31 19:15」
+        timeFormatter: (time: Time): string => fmtCrosshairTime(Number(time), t)
       },
       grid: {
         vertLines: { color: theme.gridColor, visible: theme.gridVisible },
@@ -2000,6 +2340,10 @@ export function ReplayChart({
       })
     }
 
+    // V28/D2：回放越界时「跟随但不改变缩放」——Manual 模式等距平移价格范围，
+    // Auto 模式交给 LWC 原生跟随。平移后照常重绘覆盖线对齐。
+    const lastBar = bars[visibleCount - 1]
+    if (lastBar) followPriceOnReveal(series, lastBar.time as UTCTimestamp)
     redrawRef.current()
   }, [bars, cursor, partialBar, active])
 
@@ -2013,6 +2357,11 @@ export function ReplayChart({
   }, [theme.futureBars, refreshFuture])
 
   // ---------- 指标 series：结构变化时整体重建 ----------
+  // 增量灌数状态：声明在重建 effect 之前，重建后由 effect 重置，强制下一次走全量 setData。
+  // （perf 修复：原先此 ref 声明在灌数 effect 前，重建 effect 依赖误带 overlayData/subPaneData，
+  //   每推进一根 K 线就重建全部 series，紧接着灌数又误判 appended 只 update 尾部 → 指标闪烁/丢线）
+  const indPrevLenRef = useRef(0)
+  const indStructureRef = useRef('')
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
@@ -2126,9 +2475,15 @@ export function ReplayChart({
     }
     // 主图被副图挤过之后高度变了，缓存的主图分界线位置得重新量
     metricsDirtyRef.current = true
-  }, [indicatorStructure, overlayData, subPaneData])
+    // series/pane 刚整体重建，灌数 effect 必须走全量 setData（不能对空 series 只 update 尾部）
+    indPrevLenRef.current = 0
+    indStructureRef.current = ''
+    // 只需结构签名变化才重建：overlayData/subPaneData 每根 K 线都变（依赖 calcBars），
+    // 它们的「结构信息」已完整包含在 indicatorStructure 里，不能再直接进依赖。
+  }, [indicatorStructure])
 
   // ---------- 指标 series：只灌数据 ----------
+  // 增量灌数状态：纯末尾追加时只 update 尾部，不再对每条线整表 setData。
   useEffect(() => {
     const visibleCount = Math.min(bars.length, cursor + 1)
     const timeAt = (i: number): UTCTimestamp => bars[i].time as UTCTimestamp
@@ -2142,9 +2497,26 @@ export function ReplayChart({
       return out
     }
 
+    // 纯追加判定：calcBars 确认末尾加一根 + 结构签名不变 + 上次长度有效。
+    // 追加时更新 [prevLen-1, visibleCount)：上一根 partialBar 变成完整值 + 新增一根。
+    const appended =
+      calcAppendSnapRef.current.appended &&
+      indPrevLenRef.current > 1 &&
+      visibleCount > indPrevLenRef.current &&
+      indStructureRef.current === indicatorStructure
+    const tailFrom = appended ? indPrevLenRef.current - 1 : -1
+
     for (const line of overlayData) {
       const s = indicatorRefs.current.get(line.key) as ISeriesApi<'Line'> | undefined
-      if (s) s.setData(toLineData(line.values))
+      if (!s) continue
+      if (appended) {
+        for (let i = tailFrom; i < visibleCount; i++) {
+          const v = line.values[i]
+          s.update(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
+        }
+      } else {
+        s.setData(toLineData(line.values))
+      }
     }
 
     for (const entry of subPaneData) {
@@ -2152,20 +2524,44 @@ export function ReplayChart({
         const api = indicatorRefs.current.get(`${entry.uid}:${ser.key}`)
         if (!api) continue
         if (ser.type === 'hist') {
-          const data: HistogramData[] = []
-          for (let i = 0; i < visibleCount; i++) {
-            const v = ser.values[i]
-            if (v == null) continue
-            const color = ser.colors?.[i]
-            data.push(color ? { time: timeAt(i), value: v, color } : { time: timeAt(i), value: v })
+          if (appended) {
+            for (let i = tailFrom; i < visibleCount; i++) {
+              const v = ser.values[i]
+              const color = ser.colors?.[i]
+              const pt =
+                v == null
+                  ? { time: timeAt(i) }
+                  : color
+                    ? { time: timeAt(i), value: v, color }
+                    : { time: timeAt(i), value: v }
+              ;(api as ISeriesApi<'Histogram'>).update(pt)
+            }
+          } else {
+            const data: HistogramData[] = []
+            for (let i = 0; i < visibleCount; i++) {
+              const v = ser.values[i]
+              if (v == null) continue
+              const color = ser.colors?.[i]
+              data.push(color ? { time: timeAt(i), value: v, color } : { time: timeAt(i), value: v })
+            }
+            ;(api as ISeriesApi<'Histogram'>).setData(data)
           }
-          ;(api as ISeriesApi<'Histogram'>).setData(data)
         } else {
-          ;(api as ISeriesApi<'Line'>).setData(toLineData(ser.values))
+          const ls = api as ISeriesApi<'Line'>
+          if (appended) {
+            for (let i = tailFrom; i < visibleCount; i++) {
+              const v = ser.values[i]
+              ls.update(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
+            }
+          } else {
+            ls.setData(toLineData(ser.values))
+          }
         }
       }
     }
 
+    indPrevLenRef.current = visibleCount
+    indStructureRef.current = indicatorStructure
     redrawRef.current()
   }, [indicatorStructure, overlayData, subPaneData, bars, cursor])
 
@@ -2437,9 +2833,7 @@ export function ReplayChart({
       idxOut: timeToLogical(focusedTrade.exitTime)
     })
     if (range) {
-      // 价格高度归位：等价于双击右侧价格尺（重新打开 autoScale，按可视 K 线重算）。
-      // 先重置纵轴再设时间范围，下一帧价格轴就会按新的可视 K 线重新自动缩放。
-      series.priceScale().applyOptions({ autoScale: true })
+      // V28/D3：归位只挪时间轴，不碰价格轴缩放模式（Auto/Manual 由 A 按钮与用户操作决定）。
       // 这里故意不盖 autoRangeAtRef 的时间戳：定位之后的这一屏就是用户当下在看的窗口，
       // 让它记进 userWindowRef，接着切周期才会「留在这笔单子附近看」，而不是弹回原处。
       chart.timeScale().setVisibleLogicalRange(range)
@@ -2451,6 +2845,31 @@ export function ReplayChart({
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
+
+    /**
+     * V25：只有本实例因拖风险线锁死横向交互时才恢复；画线库的 holdChart()
+     * 管着同一组开关，没有 owner 标记就一律不碰，避免踩踏画线流程。
+     *
+     * V26.1：移除「库持锁就不恢复」的仲裁——savedScroll 残留时会把恢复挡死。
+     * 宿主拖风险线时 onMouseDown 已用 bridge.isActive() 给画线让路，两者不会同时持锁，
+     * 因此这里无条件恢复是安全的。
+     */
+    const restoreInteraction = (): void => {
+      if (!scrollLockedByDragRef.current) return
+      scrollLockedByDragRef.current = false
+      dragRef.current = null
+      dragPosRef.current = null
+      riskModeRef.current = null
+      riskKindRef.current = null
+      dragMovedRef.current = false
+      el.style.cursor = ''
+      chartRef.current?.applyOptions({
+        handleScroll: true,
+        // 与初始化一致：时间轴原生双击复位关闭，价格轴保留原生
+        handleScale: HANDLE_SCALE_NORMAL
+      })
+    }
+    restoreInteractionRef.current = restoreInteraction
 
     const localPoint = (e: MouseEvent) => {
       const rect = el.getBoundingClientRect()
@@ -2535,87 +2954,12 @@ export function ReplayChart({
       return best?.id ?? null
     }
 
-    /** 退出画线模式 */
+    /** 退出画线模式（库侧仍在画的，由库自己的 Esc/右键处理兜底） */
     const exitTool = () => {
       toolRef.current = null
       el.style.cursor = ''
+      bridgeRef.current?.setTool(null)
       onToolChange?.(null)
-    }
-
-    /**
-     * 把时间夹到「可画范围」内：已加载的 K 线区间 + 右侧预留的未来空白。
-     *
-     * 上限不是最后一根 —— 允许把锚点落在未来空白里，画预测线 / 趋势线延长用；
-     * 再往右就没有坐标可言（图上根本拖不到那里），夹住免得存下一个看不见的点。
-     */
-    const clampTime = (time: number): number => {
-      const { first, last, step } = rangeRef.current
-      if (!first || !last) return time
-      // 上限用「实际铺了多长」而不是设置值：往右拖过的未来也得能落笔
-      const ahead = Math.max(futureBarsRef.current, futureAheadRef.current)
-      const futureLimit = last + Math.max(0, ahead) * (step || 60)
-      return Math.min(Math.max(time, first), futureLimit)
-    }
-
-    /** 提交当前预览（第二下左键 / 单点工具的第一下 / 折线右键收尾） */
-    const commitPreview = () => {
-      const p = previewRef.current
-      if (!p) return
-      const id = `d_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`
-      let shape: Drawing | null = null
-
-      if (p.type === 'polyline') {
-        /**
-         * 折线：只收「左键点过的锚点」，跟着鼠标走的那一段直接丢掉。
-         * 用户按右键的意思是「就到这里为止」，再把鼠标当前位置塞进去，
-         * 等于在最后一个锚点后面又多出一段他没点过的线。
-         */
-        const pts = (p.anchors ?? []).map((a) => ({ time: clampTime(a.time), price: a.price }))
-        // 少于两个点连不成线，等于什么都没画
-        if (pts.length >= 2) {
-          shape = {
-            id,
-            type: 'polyline',
-            p1: pts[0],
-            p2: pts[pts.length - 1],
-            points: pts,
-            color: DRAWING_COLORS.polyline
-          }
-        }
-      } else if (p.type === 'hline' || p.type === 'vline') {
-        shape = {
-          id,
-          type: p.type,
-          p1: { time: clampTime(p.t1), price: p.v1 },
-          color: DRAWING_COLORS[p.type]
-        }
-      } else if (Math.hypot(p.p2.x - p.p1.x, p.p2.y - p.p1.y) >= 3) {
-        shape = {
-          id,
-          type: p.type,
-          p1: { time: clampTime(p.t1), price: p.v1 },
-          p2: { time: clampTime(p.t2), price: p.v2 },
-          color: DRAWING_COLORS[p.type]
-        }
-      }
-
-      previewRef.current = null
-      if (shape) {
-        // 刚画完就选中它：右键菜单能直接改色 / 删除，不用再点一下
-        selectedRef.current = shape.id
-        const next = [...drawingsRef.current, shape]
-        drawingsRef.current = next
-        onDrawingsChange(next)
-      }
-      exitTool()
-      redrawRef.current()
-    }
-
-    /** 取消进行中的画线 */
-    const cancelPreview = () => {
-      previewRef.current = null
-      exitTool()
-      redrawRef.current()
     }
 
     const onMouseDown = (e: MouseEvent) => {
@@ -2635,99 +2979,26 @@ export function ReplayChart({
       ) {
         return
       }
+      // 橡皮擦：连续删除模式——命中即删，删完保持武装（不调 onToolChange）。
+      // 必须在 isActive() 让路判断之前：hover 到绘图时 isActive 为 true，会被库吃掉手势。
+      if (toolRef.current === 'eraser') {
+        if (bridgeRef.current?.eraseHovered()) {
+          e.preventDefault()
+          e.stopPropagation()
+        }
+        return
+      }
       // 点了图表就退出「聚焦某笔交易」状态，否则开/关两条参考线会一直挂着
       onClearFocus?.()
       const { x, y } = localPoint(e)
       const map = mapping()
       if (!map) return
 
-      // 副图里不起笔（见 paneBottomY 的说明）：画了也看不见，还会挂在那挡住副图
+      // 副图里不起笔（见 paneBottomY 的说明）
       if (y > paneBottomY()) return
 
-      const tool = toolRef.current
-      if (tool) {
-        const time = map.xToTime(x)
-        const v = map.yToPrice(y)
-        if (time == null || v == null) return
-        e.preventDefault()
-        e.stopPropagation()
-
-        // 文本：落点后直接进入输入状态
-        if (tool === 'text') {
-          exitTool()
-          setTextDraft({ x, y, time, price: v })
-          return
-        }
-
-        /**
-         * 折线：左键每点一次落一个锚点，点多少下都行，右键才收尾（见 onContextMenu）。
-         *
-         * 这里刻意不做「第二下就完成」——那和趋势线一样了。折线的整条线在
-         * 右键之前都活在 previewRef 里，画的过程中随时可以 Esc / 右键放弃。
-         */
-        if (tool === 'polyline') {
-          const cur = previewRef.current
-          if (!cur) {
-            previewRef.current = {
-              type: 'polyline',
-              p1: { x, y },
-              p2: { x, y },
-              t1: time,
-              v1: v,
-              t2: time,
-              v2: v,
-              anchors: [{ time, price: v }]
-            }
-          } else {
-            cur.anchors = [...(cur.anchors ?? []), { time, price: v }]
-            // 锚点一动，起点也就不用再指第一根了，但 p1 保持第一个点（绘制用不到，留着不碍事）
-            cur.p2 = { x, y }
-            cur.t2 = time
-            cur.v2 = v
-          }
-          redrawRef.current()
-          return
-        }
-
-        // 已经有第一个锚点 → 这一下左键代表完成
-        if (previewRef.current) {
-          previewRef.current.p2 = { x, y }
-          previewRef.current.t2 = time
-          previewRef.current.v2 = v
-          commitPreview()
-          return
-        }
-
-        // 第一下左键：落下锚点
-        previewRef.current = { type: tool, p1: { x, y }, p2: { x, y }, t1: time, v1: v, t2: time, v2: v }
-        // 水平线 / 垂直线只需一个点，点下即完成
-        if (tool === 'hline' || tool === 'vline') commitPreview()
-        else redrawRef.current()
-        return
-      }
-
-      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-        const d = drawingsRef.current[i]
-        const hit = hitTest(d, x, y, map)
-        if (!hit) continue
-        selectedRef.current = d.id
-        const time = map.xToTime(x)
-        const v = map.yToPrice(y)
-        if (time != null && v != null) {
-          drawingDragRef.current = {
-            id: d.id,
-            handle: hit,
-            startTime: time,
-            startPrice: v,
-            origin: JSON.parse(JSON.stringify(d)) as Drawing
-          }
-          chartRef.current?.applyOptions({ handleScroll: false, handleScale: false })
-          e.preventDefault()
-          e.stopPropagation()
-        }
-        redrawRef.current()
-        return
-      }
+      // 画线桥活跃（工具已武装 / 指针悬停在绘图上）时，整个手势让给库的事件流
+      if (bridgeRef.current?.isActive()) return
 
       const hit = hitLine(y)
       if (hit) {
@@ -2764,16 +3035,13 @@ export function ReplayChart({
         } else {
           riskModeRef.current = null
         }
+        scrollLockedByDragRef.current = true
+        // V26.1：无条件关锁；宿主与画线库不会同时持锁（上方 isActive() 已让路）
         chartRef.current?.applyOptions({ handleScroll: false, handleScale: false })
         el.style.cursor = 'ns-resize'
         e.preventDefault()
         e.stopPropagation()
         return
-      }
-
-      if (selectedRef.current) {
-        selectedRef.current = null
-        redrawRef.current()
       }
     }
 
@@ -2789,91 +3057,37 @@ export function ReplayChart({
       }
       const { x, y } = localPoint(e)
 
-      // 1) 画到一半：折线右键 = 收尾成形；其它工具右键 = 取消这一次
-      if (previewRef.current) {
+      const bridge = bridgeRef.current
+      const hovered = bridge?.hoveredId()
+      if (bridge && hovered) {
+        // 右键点在画线上：弹改色 / 删除菜单（TradingView 行为）
         e.preventDefault()
         e.stopPropagation()
-        if (previewRef.current.type === 'polyline') commitPreview()
-        else cancelPreview()
+        setLotMenu(null)
+        setDrawMenu({ x, y, id: hovered })
         return
       }
 
-      // 2) 命中已有画线：弹菜单（可删除）
-      const map = mapping()
-      if (map) {
-        for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-          const d = drawingsRef.current[i]
-          if (!hitTest(d, x, y, map)) continue
-          e.preventDefault()
-          e.stopPropagation()
-          selectedRef.current = d.id
-          setLotMenu(null)
-          setMenu({ x, y, id: d.id, type: d.type })
-          redrawRef.current()
-          return
-        }
-      }
-
       /**
-       * 3) 右键点在持仓的开仓线上：弹「调整仓位」面板，只能减仓。
+       * 右键点在持仓的开仓线上：弹「调整仓位」面板，只能减仓。
        *
-       * 画线工具处于激活状态时不抢这个手势 —— 那会儿用户在用十字光标画东西，
-       * 右击突然冒出一个仓位面板会打断他（画线命中已经在上面优先处理）。
+       * 画线桥活跃时不抢这个手势 —— 那会儿用户在用十字光标画东西，
+       * 右击突然冒出一个仓位面板会打断他。
        */
-      if (!toolRef.current) {
+      if (!bridge?.isActive()) {
         const posId = hitEntryLine(y)
         if (posId) {
           e.preventDefault()
           e.stopPropagation()
           // 点谁的开仓线就把焦点挪给谁，面板里显示的手数才会是这一笔
           onSelectPosition?.(posId)
-          setMenu(null)
           setLotMenu({ x, y, id: posId })
           return
         }
       }
 
-      setMenu(null)
+      setDrawMenu(null)
       setLotMenu(null)
-    }
-
-    /**
-     * 双击**文本**画线 → 就地改内容（只有文字是可编辑的，其它图形双击不拦）。
-     *
-     * 双击必然先来两次 mousedown，那两下已经把这条画线选中、并可能把它拖动了一两像素 ——
-     * 这里不做回滚：位置本来就允许拖，改完字接着拖也是正常操作。
-     *
-     * 输入框里的双击要放过去（否则刚敲的字会被重置回原文），
-     * 所以先排除掉输入框和右键菜单内部。
-     */
-    const onDblClick = (e: MouseEvent) => {
-      const node = e.target as HTMLElement | null
-      if (node?.closest('input, textarea, [data-draw-menu]')) return
-
-      const map = mapping()
-      if (!map) return
-      const { x, y } = localPoint(e)
-      // 副图上的双击留给副图自己（那里没有文字，裁过之后也点不到）
-      if (y > paneBottomY()) return
-      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-        const d = drawingsRef.current[i]
-        if (d.type !== 'text') continue
-        if (!hitTest(d, x, y, map)) continue
-        const ax = map.timeToX(d.p1.time)
-        const ay = map.priceToY(d.p1.price)
-        if (!Number.isFinite(ax) || !Number.isFinite(ay)) return
-        e.preventDefault()
-        e.stopPropagation()
-        selectedRef.current = d.id
-        redrawRef.current()
-        // 上一次若是 Esc 取消的，标记还挂着 —— 打开新的编辑前先清掉
-        textEditCancelRef.current = false
-        // 文字工具刚点下的那一刻也在等输入（双击的第一下会开一个空草稿），
-        // 两个输入框叠一起会互相抢焦点，这里把草稿收掉
-        setTextDraft(null)
-        setTextEdit({ id: d.id, x: ax as number, y: ay as number, initial: d.text ?? '' })
-        return
-      }
     }
 
     /** 光标只在真的变了才写（写 style 会让整页样式失效重算） */
@@ -2902,32 +3116,18 @@ export function ReplayChart({
       }
       const map = mapping()
       if (!map) return
-      const win = visibleTimeWindow()
-      let cursor = ''
-      for (let i = drawingsRef.current.length - 1; i >= 0; i--) {
-        const d = drawingsRef.current[i]
-        // 视野外的画线不用问（见 visibleTimeWindow）
-        if (win && !inTimeWindow(d, win.lo, win.hi)) continue
-        const hit = hitTest(d, hoverX, hoverY, map)
-        if (hit) {
-          cursor = hit === 'body' ? 'move' : 'crosshair'
-          break
-        }
-      }
-      if (!cursor && hitLine(hoverY)) cursor = 'ns-resize'
-      setCursor(cursor)
+      // 画线的悬停光标由画线桥自己的事件流负责（move / 锚点 crosshair），
+      // 这里只判交易线的 ns-resize
+      setCursor(hitLine(hoverY) ? 'ns-resize' : '')
     }
 
     const onMouseMove = (e: MouseEvent) => {
-      const preview = previewRef.current
-      const dd = drawingDragRef.current
-
       /**
        * 没有进行中的交互时，这里只负责悬停反馈 —— 而且只在指针真的落在图上时才算。
        * 鼠标扫过左侧会话列表 / 持仓卡 / 指标图例时，原来也会为每条画线跑一遍命中测试，
        * 完全是白干，还会把主线程占住让图表掉帧。
        */
-      if (!preview && !dd && !dragRef.current) {
+      if (!dragRef.current) {
         const target = e.target as Node | null
         if (!target || !el.contains(target)) return
         // 按住鼠标不放（拖拽 / 长按）期间不用更新光标
@@ -2946,110 +3146,6 @@ export function ReplayChart({
       const { x, y } = localPoint(e)
       const map = mapping()
       if (!map) return
-
-      if (preview) {
-        let px = x
-        let py = y
-        // 与 TradingView 一致：按住 Shift 把方向约束到 45° 的整数倍
-        if (
-          e.shiftKey &&
-          (preview.type === 'trend' ||
-            preview.type === 'ray' ||
-            preview.type === 'extline' ||
-            preview.type === 'arrow')
-        ) {
-          const dx = x - preview.p1.x
-          const dy = y - preview.p1.y
-          const len = Math.hypot(dx, dy)
-          const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4)
-          px = preview.p1.x + Math.cos(ang) * len
-          py = preview.p1.y + Math.sin(ang) * len
-        }
-        const time = map.xToTime(px)
-        const v = map.yToPrice(py)
-        preview.p2 = { x: px, y: py }
-        if (time != null) preview.t2 = time
-        if (v != null) preview.v2 = v
-        redrawRef.current()
-        return
-      }
-
-      if (dd) {
-        const time = map.xToTime(x)
-        const v = map.yToPrice(y)
-        if (time == null || v == null) return
-        if (!Number.isFinite(time) || !Number.isFinite(v)) return
-        const dv = v - dd.startPrice
-        const { first, last } = rangeRef.current
-        let dt = time - dd.startTime
-
-        // 整体拖动：把位移夹到「已加载 K 线 + 未来空白」内。
-        // 落在图上拖不到的地方，坐标映射就返回 null → 整个图形瞬间消失。
-        if (dd.handle === 'body') {
-          const { step } = rangeRef.current
-          // 同 clampTime：可拖到的右界跟着实际铺开的未来走
-          const ahead = Math.max(futureBarsRef.current, futureAheadRef.current)
-          const futureLimit = last
-            ? last + Math.max(0, ahead) * (step || 60)
-            : last
-          if (first && last) {
-            // 折线要按全部锚点算包围盒，只看 p1/p2 会漏掉中间那些点
-            const all = shapePoints(dd.origin)
-            const minT = Math.min(...all.map((pt) => pt.time))
-            const maxT = Math.max(...all.map((pt) => pt.time))
-            const lo = first - minT
-            const hi = futureLimit - maxT
-            if (lo <= hi) dt = Math.min(Math.max(dt, lo), hi)
-          }
-          const target = dd.origin.p1.time + dt
-          // 只有落在真实 K 线区间内才吸附到整根；未来区没有 K 线可吸，得让锚点停在原地
-          if (target <= last) {
-            const snapped = nearestBarTime(barsRef.current, target)
-            if (snapped != null) {
-              const st = first && last ? Math.min(Math.max(snapped, first), last) : snapped
-              dt = st - dd.origin.p1.time
-            }
-          }
-        }
-
-        const tNext = clampTime(time)
-        /** 折线：拖的是第几个锚点（'pt3' → 3），其余手柄是 null */
-        const anchorIdx =
-          dd.handle.startsWith('pt') ? Number(dd.handle.slice(2)) : null
-
-        const next = drawingsRef.current.map((d) => {
-          if (d.id !== dd.id) return d
-          if (dd.handle === 'body') {
-            // 整体平移：折线的所有锚点跟着一起走，p1/p2 同步到新的首尾
-            if (d.type === 'polyline') {
-              const moved = polyPoints(dd.origin).map((pt) => ({
-                time: pt.time + dt,
-                price: pt.price + dv
-              }))
-              return { ...d, p1: moved[0], p2: moved[moved.length - 1], points: moved }
-            }
-            return {
-              ...d,
-              p1: { time: dd.origin.p1.time + dt, price: dd.origin.p1.price + dv },
-              p2: dd.origin.p2
-                ? { time: dd.origin.p2.time + dt, price: dd.origin.p2.price + dv }
-                : undefined
-            }
-          }
-          // 折线的某个中间/端点锚点：只挪这一个，首尾同步
-          if (anchorIdx != null) {
-            const pts = polyPoints(d).map((pt, i) =>
-              i === anchorIdx ? { time: tNext, price: v } : pt
-            )
-            return { ...d, p1: pts[0], p2: pts[pts.length - 1], points: pts }
-          }
-          if (dd.handle === 'p1') return { ...d, p1: { time: tNext, price: v } }
-          return { ...d, p2: { time: tNext, price: v } }
-        })
-        drawingsRef.current = next
-        redrawRef.current()
-        return
-      }
 
       if (dragRef.current) {
         // 点一下线（没有真正拖动）不算数：3px 以内只当点击，避免手抖带出极窄的 SL/TP
@@ -3137,27 +3233,13 @@ export function ReplayChart({
     }
 
     const finish = () => {
-      // 画线由「第二下左键」提交，鼠标抬起只负责结束拖拽
-      if (drawingDragRef.current) {
-        drawingDragRef.current = null
-        chartRef.current?.applyOptions({ handleScroll: true, handleScale: true })
-        onDrawingsChange(drawingsRef.current)
-        return
-      }
-
-      if (dragRef.current) {
-        dragRef.current = null
-        dragPosRef.current = null
-        riskModeRef.current = null
-        riskKindRef.current = null
-        dragMovedRef.current = false
-        el.style.cursor = ''
-        chartRef.current?.applyOptions({ handleScroll: true, handleScale: true })
-      }
+      restoreInteraction()
     }
 
     const onKey = (e: KeyboardEvent) => {
-      // 在指标参数输入框里敲键盘（退格 / Esc）不该触发画线的删除或取消
+      // 画线库（window 冒泡 keydown）已消费的按键（Esc 级联 / Delete 删画线）不再插手
+      if (e.defaultPrevented) return
+      // 在指标参数输入框里敲键盘（退格 / Esc）不该触发图表快捷键
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -3167,31 +3249,15 @@ export function ReplayChart({
 
       if (e.key === 'Escape') {
         onClearFocus?.()
-        if (previewRef.current) {
-          cancelPreview()
-        } else if (selectedRef.current) {
-          // 与 TradingView 一致：Esc 取消选中
-          selectedRef.current = null
-          redrawRef.current()
-        }
-        setMenu(null)
+        bridgeRef.current?.cancelPending()
+        setDrawMenu(null)
         setLotMenu(null)
         return
       }
-      if (e.key !== 'Delete' && e.key !== 'Backspace') return
-      const id = selectedRef.current
-      if (!id) return
-      const next = drawingsRef.current.filter((d) => d.id !== id)
-      drawingsRef.current = next
-      selectedRef.current = null
-      onDrawingsChange(next)
-      redrawRef.current()
-      e.preventDefault()
     }
 
     el.addEventListener('mousedown', onMouseDown, true)
     el.addEventListener('contextmenu', onContextMenu, true)
-    el.addEventListener('dblclick', onDblClick, true)
     window.addEventListener('mousemove', onMouseMove)
     window.addEventListener('mouseup', finish)
     window.addEventListener('keydown', onKey)
@@ -3200,16 +3266,69 @@ export function ReplayChart({
       if (hoverRaf) cancelAnimationFrame(hoverRaf)
       el.removeEventListener('mousedown', onMouseDown, true)
       el.removeEventListener('contextmenu', onContextMenu, true)
-      el.removeEventListener('dblclick', onDblClick, true)
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', finish)
       window.removeEventListener('keydown', onKey)
+      // V26.1：不再在 cleanup 里归还锁。owner 已提到组件级，effect 重建不会丢；
+      // 拖线中途调用完整 restore 会清空 dragRef 导致拖拽中断（卡顿），
+      // 真正的恢复交给新 effect 的 mouseup / blur / 切周期兜底。
+      if (restoreInteractionRef.current === restoreInteraction) restoreInteractionRef.current = null
     }
   }, [onSlChange, onTpChange, onSelectPosition, onDrawingsChange, onToolChange, onClearFocus, buildMapping])
 
+  /** V25：拖线中切周期也恢复横向交互，避免锁死残留到下一周期 */
+  useEffect(() => {
+    restoreInteractionRef.current?.()
+  }, [timeframe])
+
+  /**
+   * V26.2：下单完成强制解锁。鼠标恢复链路不可靠（mouseup 丢失、effect 重建等），
+   * 但「下单完成」是确定发生的业务节点——拖完 SL/TP 后点确认，必然递增 orderSubmitSeq。
+   * 这里无条件把本图的横向缩放打开，不依赖 owner、不依赖鼠标事件。
+   */
+  useEffect(() => {
+    if (!orderSubmitSeq) return
+    const chart = chartRef.current
+    scrollLockedByDragRef.current = false
+    dragRef.current = null
+    dragPosRef.current = null
+    riskModeRef.current = null
+    riskKindRef.current = null
+    dragMovedRef.current = false
+    const el = containerRef.current
+    if (el) el.style.cursor = ''
+    chart?.applyOptions({
+      handleScroll: true,
+      handleScale: HANDLE_SCALE_NORMAL
+    })
+  }, [orderSubmitSeq])
+
+  /**
+   * V26.1：只读自检兜底 —— 无人持锁但选项残留 false 时，滚一下滚轮自愈。
+   * capture 阶段先于图表自身 wheel 处理；不 preventDefault / stopPropagation。
+   * 改用 isActive()（工具武装 / 悬停画线）判断，不再读库的私有 savedScroll；
+   * usePriceAxisZoom 的 stopPropagation 不影响同元素其他监听。
+   */
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const onWheel = (): void => {
+      if (scrollLockedByDragRef.current || bridgeRef.current?.isActive()) return
+      const chart = chartRef.current
+      const opts = chart?.options()
+      if (!opts || (opts.handleScroll !== false && opts.handleScale !== false)) return
+      chart?.applyOptions({
+        handleScroll: true,
+        handleScale: HANDLE_SCALE_NORMAL
+      })
+    }
+    el.addEventListener('wheel', onWheel, true)
+    return () => el.removeEventListener('wheel', onWheel, true)
+  }, [])
+
   // 点击空白处关闭右键菜单（画线菜单 / 仓位面板各认自己的 data 标记）
   useEffect(() => {
-    if (!menu && !lotMenu) return
+    if (!drawMenu && !lotMenu) return
     const onDown = (e: MouseEvent) => {
       // 右键不算「点空白」：右键换一条开仓线应该是把面板挪过去，不是先关再开
       // （真的点在空白处时由 onContextMenu 兜底关掉）
@@ -3217,70 +3336,15 @@ export function ReplayChart({
       const node = e.target as HTMLElement | null
       if (node && node.closest('[data-draw-menu]')) return
       if (node && node.closest('[data-lot-menu]')) return
-      setMenu(null)
+      setDrawMenu(null)
       setLotMenu(null)
     }
     window.addEventListener('mousedown', onDown, true)
     return () => window.removeEventListener('mousedown', onDown, true)
-  }, [menu, lotMenu])
-
-  const applyDrawings = useCallback(
-    (next: Drawing[]) => {
-      drawingsRef.current = next
-      onDrawingsChange(next)
-      redrawRef.current()
-    },
-    [onDrawingsChange]
-  )
-
-  const removeDrawing = useCallback(
-    (id: string) => {
-      selectedRef.current = null
-      applyDrawings(drawingsRef.current.filter((d) => d.id !== id))
-      setMenu(null)
-    },
-    [applyDrawings]
-  )
-
-  const recolorDrawing = useCallback(
-    (id: string, color: string) => {
-      applyDrawings(drawingsRef.current.map((d) => (d.id === id ? { ...d, color } : d)))
-    },
-    [applyDrawings]
-  )
-
-  /** 提交文本画线 */
-  const commitText = useCallback(
-    (value: string) => {
-      const draft = textDraft
-      if (!draft) return
-      const label = value.trim()
-      setTextDraft(null)
-      if (!label) return
-      const shape: Drawing = {
-        id: `d_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        type: 'text',
-        p1: {
-          time: (() => {
-            const { first, last, step } = rangeRef.current
-            if (!first || !last) return draft.time
-            // 和画线工具同一套口径：右侧未来空白里也能落字（写「目标位」之类）
-            const ahead = Math.max(futureBarsRef.current, futureAheadRef.current)
-            const futureLimit = last + Math.max(0, ahead) * (step || 60)
-            return Math.min(Math.max(draft.time, first), futureLimit)
-          })(),
-          price: draft.price
-        },
-        color: DRAWING_COLORS.text,
-        text: label
-      }
-      applyDrawings([...drawingsRef.current, shape])
-    },
-    [textDraft, applyDrawings]
-  )
+  }, [drawMenu, lotMenu])
 
   /**
-   * 提交「双击改字」。
+   * 提交「就地改字」（画线桥转发过来的 textEdit 事件）。
    *
    * 清空 = 删掉这条文本（画布上一条空白文字既看不见又挡鼠标，留着没意义）；
    * 内容没变就直接返回，免得白触发一次落库。
@@ -3297,12 +3361,12 @@ export function ReplayChart({
       }
       const label = value.trim()
       if (label === edit.initial) return
-      const next = label
-        ? drawingsRef.current.map((d) => (d.id === edit.id ? { ...d, text: label } : d))
-        : drawingsRef.current.filter((d) => d.id !== edit.id)
-      applyDrawings(next)
+      const bridge = bridgeRef.current
+      if (!bridge) return
+      if (label) bridge.updateText(edit.id, label)
+      else bridge.remove(edit.id)
     },
-    [textEdit, applyDrawings]
+    [textEdit]
   )
 
   /** 放弃这次改字（Esc） */
@@ -3359,6 +3423,11 @@ export function ReplayChart({
   return (
     <div ref={rootRef} className="relative h-full w-full">
       <div ref={containerRef} data-chart-container="1" className="h-full w-full" />
+      <AutoScaleButton
+        chartRef={chartRef}
+        hostRef={containerRef}
+        onToggle={() => redrawRef.current()}
+      />
 
       {watermark && (
         <div className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center overflow-hidden">
@@ -3396,20 +3465,6 @@ export function ReplayChart({
         onHidden={onIndicatorHidden}
       />
 
-      {textDraft && (
-        <input
-          data-draw-menu="1"
-          autoFocus
-          placeholder={t('chart.textPlaceholder')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') commitText((e.target as HTMLInputElement).value)
-            if (e.key === 'Escape') setTextDraft(null)
-          }}
-          onBlur={(e) => commitText(e.target.value)}
-          className="absolute z-30 w-[150px] rounded border border-[var(--c-accent)] bg-[var(--surface-1)]/95 px-1.5 py-0.5 text-[11.5px] text-[var(--text-primary)] outline-none"
-          style={{ left: textDraft.x - 2, top: textDraft.y - 14 }}
-        />
-      )}
 
       {/*
         双击已有文本 → 就地改字。
@@ -3439,28 +3494,28 @@ export function ReplayChart({
         />
       )}
 
-      {menu && (
+      {drawMenu && (
         <div
           data-draw-menu="1"
           className="absolute z-30 w-[176px] overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] shadow-2xl"
           style={{
-            left: Math.min(menu.x, Math.max(0, (containerRef.current?.clientWidth ?? 400) - 184)),
-            top: menu.y
+            left: Math.min(drawMenu.x, Math.max(0, (containerRef.current?.clientWidth ?? 400) - 184)),
+            top: drawMenu.y
           }}
           onContextMenu={(e) => e.preventDefault()}
         >
           <div className="px-2.5 pb-1 pt-1.5 text-[10.5px] text-[var(--text-faint)]">
-            {DRAWING_TOOLS.find((tool) => tool.type === menu.type)
-              ? t(DRAWING_LABEL_KEYS[menu.type])
-              : t('chart.menuFallback')}
+            {t('chart.drawingTools')}
           </div>
           <div className="flex flex-wrap gap-1 px-2.5 pb-2 pt-0.5">
             {DRAWING_PALETTE.map((c) => {
-              const active = drawingsRef.current.find((d) => d.id === menu.id)?.color === c
+              const active =
+                (bridgeRef.current?.get(drawMenu.id) as { style?: { color?: string } } | null)
+                  ?.style?.color === c
               return (
                 <button
                   key={c}
-                  onClick={() => recolorDrawing(menu.id, c)}
+                  onClick={() => bridgeRef.current?.setColor(drawMenu.id, c)}
                   title={t('chart.changeColor')}
                   className={clsx(
                     'h-3.5 w-3.5 rounded-full border transition-transform hover:scale-110',
@@ -3473,7 +3528,10 @@ export function ReplayChart({
           </div>
           <div className="border-t border-[var(--border-subtle)]" />
           <button
-            onClick={() => removeDrawing(menu.id)}
+            onClick={() => {
+              bridgeRef.current?.remove(drawMenu.id)
+              setDrawMenu(null)
+            }}
             className="flex w-full items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--color-up)]"
           >
             <Trash2 size={11} />
@@ -3482,7 +3540,6 @@ export function ReplayChart({
           </button>
         </div>
       )}
-
       {/*
         右键开仓线弹出的「调整仓位」面板（只能减仓）。
 
@@ -3583,6 +3640,9 @@ export function ReplayChart({
           <span className="ml-2 text-[var(--text-faint)]">{t('chart.hintReduce')}</span>
         </div>
       )}
+
+      {/* 画线属性框（双击触发，portal 到 body，三端一致） */}
+      {dialogNode}
     </div>
   )
 }

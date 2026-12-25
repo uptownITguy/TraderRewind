@@ -201,10 +201,6 @@ export function SessionParamsCard(props: SessionParamsProps): React.JSX.Element 
       : '--'
 
   const pnl = props.finalBalance - props.initialBalance
-  const risk =
-    props.riskPerTrade != null && props.riskPerTrade > 0
-      ? props.riskPerTrade
-      : props.initialBalance * 0.01
 
   return (
     <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-0)]">
@@ -223,7 +219,10 @@ export function SessionParamsCard(props: SessionParamsProps): React.JSX.Element 
         <span className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--text-muted)]">
           {t('params.title')}
         </span>
-        <span className="min-w-0 truncate text-[11px] text-[var(--text-faint)]">
+        <span
+          className="min-w-0 truncate text-[11px] text-[var(--text-faint)]"
+          title={t('params.subtitle')}
+        >
           {t('params.subtitle')}
         </span>
         {/* 用时放在标题条右侧：收起时也看得见，是这个页面最常被问的一个指标 */}
@@ -284,11 +283,6 @@ export function SessionParamsCard(props: SessionParamsProps): React.JSX.Element 
             <Row
               label={t('params.lotSize')}
               value={t('params.lotsCount', { n: props.lotSize.toFixed(2) })}
-            />
-            <Row
-              label={t('params.riskPerTrade')}
-              value={`${money(risk)} = 1R`}
-              title={t('params.riskHint')}
             />
             <Row
               label={t('params.tradeWindow')}
