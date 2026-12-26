@@ -3,16 +3,16 @@
   "version": "0.10.8",
   "description": "TraderRewind — 历史行情回放与交易训练工具",
   "main": "./out/main/index.js",
-  "author": "liudosen",
+  "author": "uptownITguy",
   "license": "Apache-2.0",
   "private": false,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/liudosen/TraderRewind.git"
+    "url": "git+https://github.com/uptownITguy/TraderRewind.git"
   },
-  "homepage": "https://github.com/liudosen/TraderRewind#readme",
+  "homepage": "https://github.com/uptownITguy/TraderRewind#readme",
   "bugs": {
-    "url": "https://github.com/liudosen/TraderRewind/issues"
+    "url": "https://github.com/uptownITguy/TraderRewind/issues"
   },
   "engines": {
     "node": ">=20"

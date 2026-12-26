@@ -55,7 +55,7 @@ function repoSlug() {
   } catch {
     /* 忽略，走默认 */
   }
-  return 'liudosen/TraderRewind'
+  return 'uptownITguy/TraderRewind'
 }
 
 /** 从本机 git 凭据里取 token（不打印、不落盘） */

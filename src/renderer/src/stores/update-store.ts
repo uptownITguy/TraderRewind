@@ -46,7 +46,7 @@ const EMPTY: UpdateState = {
   latestVersion: null,
   notes: null,
   publishedAt: null,
-  releaseUrl: 'https://github.com/liudosen/TraderRewind/releases/latest',
+  releaseUrl: 'https://github.com/uptownITguy/TraderRewind/releases/latest',
   assetName: null,
   assetSize: 0,
   received: 0,

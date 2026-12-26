@@ -1,13 +1,13 @@
 // ============================================================
-// TraderRewind — 版本更新（GitHub + 码云双通道）
+// TraderRewind — 版本更新（自有 GitHub 仓库；码云通道开关预留）
 //
-// 流程：同时查两边的 `releases/latest` → 取版本较新的那份
-//      → 对两边的 setup.exe 各抓一小段实测速度 → 谁快从谁那儿下
-//      → 下载到 userData/updates → 交给 NSIS 静默安装 → 退出应用
+// 流程：查 `releases/latest` → 选择安装包 → 下载到 userData/updates
+//      → 交给 NSIS 静默安装 → 退出应用
 //
-// 为什么要两个通道：本项目用户以国内为主，GitHub 直连经常只有几十 KB/s
-// 甚至超时，而码云在国内通常能跑满带宽。两个都查、都测，比「写死一个
-// 更快的源」靠谱 —— 网络状况因地区/运营商而异，写死的判断迟早会错。
+// 双通道预留：ENABLE_GITEE_CHANNEL 打开后会同时查 GitHub 与码云，
+// 取版本较新的那份，并对两边的 setup.exe 各抓一小段实测速度，谁快从谁那儿下。
+// 国内直连 GitHub 经常只有几十 KB/s 甚至超时，届时建好自有码云仓库后
+// 打开开关即可恢复双通道，无需改动查询/测速/切换逻辑。
 //
 // 几个刻意的取舍：
 //  · 走项目自己的 HTTP 层（带代理 / 跳转跟随 / 重试），不引 electron-updater：
@@ -33,13 +33,15 @@ import { getTrainingDb } from '../db/connection'
 import { describeProxyProblem, fetchBuffer, FetchError } from '../utils/http'
 
 /**
- * 仓库坐标。
+ * 仓库坐标（自有仓库）。
  * 两个平台的账号路径**不一样**，不能共用一个 owner：
- * GitHub 是 `liudosen`，码云的个性地址是 `DS_IT`（登录名 DS_IT、昵称 liudosen）。
- * 曾经按同一个 owner 写过，结果码云那条线永远 404、静默退回 GitHub —— 排查了半天。
+ * 启用码云前必须把 GITEE_OWNER 改成自己的码云**个性地址**（不一定是登录名），
+ * 否则那条线会 404、静默退回 GitHub。
  */
 const REPO_NAME = 'TraderRewind'
-const GITHUB_OWNER = 'liudosen'
+const GITHUB_OWNER = 'uptownITguy'
+/** 创建自有码云仓库后改为自己的个性地址，并把开关置 true 启用双通道 */
+const ENABLE_GITEE_CHANNEL = false
 const GITEE_OWNER = 'DS_IT'
 const GITHUB_REPO = `https://github.com/${GITHUB_OWNER}/${REPO_NAME}`
 const GITEE_REPO = `https://gitee.com/${GITEE_OWNER}/${REPO_NAME}`
@@ -70,13 +72,17 @@ const CHANNELS: UpdateChannel[] = [
     releasePage: `${GITHUB_REPO}/releases/latest`,
     downloadBase: `${GITHUB_REPO}/releases/download`
   },
-  {
-    id: 'gitee',
-    label: '码云',
-    releaseApi: `https://gitee.com/api/v5/repos/${GITEE_OWNER}/${REPO_NAME}/releases/latest`,
-    releasePage: `${GITEE_REPO}/releases`,
-    downloadBase: `${GITEE_REPO}/releases/download`
-  }
+  ...(ENABLE_GITEE_CHANNEL
+    ? ([
+        {
+          id: 'gitee',
+          label: '码云',
+          releaseApi: `https://gitee.com/api/v5/repos/${GITEE_OWNER}/${REPO_NAME}/releases/latest`,
+          releasePage: `${GITEE_REPO}/releases`,
+          downloadBase: `${GITEE_REPO}/releases/download`
+        }
+      ] as UpdateChannel[])
+    : [])
 ]
 
 function channelById(id: UpdateChannelId | null): UpdateChannel {
@@ -384,7 +390,9 @@ export async function resolveUpdateSource(proxy: string): Promise<{
   })
 
   if (ok.length === 0) {
-    throw new FetchError(failures.join('；') || '两个更新源都连不上')
+    throw new FetchError(
+      failures.join('；') || (CHANNELS.length > 1 ? '两个更新源都连不上' : '更新源连不上')
+    )
   }
 
   // 版本较新的那份就是目标：码云有时候比 GitHub 早/晚几分钟，不能只看顺序
@@ -417,7 +425,11 @@ export async function resolveUpdateSource(proxy: string): Promise<{
       speeds.push(p ? `${r.channel.label} ${fmtSpeed(p.kbps)}` : `${r.channel.label} 测速失败`)
     }
   } else {
-    speeds.push(`${ranked[0].channel.label}（唯一可用源）`)
+    speeds.push(
+      CHANNELS.length > 1
+        ? `${ranked[0].channel.label}（唯一可用源）`
+        : ranked[0].channel.label
+    )
   }
 
   // 测速全失败时，用上次记住的通道兜底，别让偶发抖动把用户扔回慢线
