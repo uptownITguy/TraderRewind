@@ -207,6 +207,8 @@ interface Props {
   paneId?: string
   /** V25：本次归位目标格；不传时只按 active 判定（浮窗用本地序号，不读主窗快照） */
   recenterPaneId?: string
+  /** 浮窗归位到最新：解除 usePopupDataWindow 的定位锁与回看锁（分屏格子不用传） */
+  onRecenterLatest?: (() => void) | null
   onTimeframeChange: (tf: string) => void
   /** 点抬头那个「跟随 / 独立」按钮 */
   onToggleFollow: () => void
@@ -430,6 +432,7 @@ export function SecondaryChart({
   recenterSeq,
   paneId,
   recenterPaneId,
+  onRecenterLatest = null,
   onTimeframeChange,
   onToggleFollow,
   onPopout = null,
@@ -851,6 +854,8 @@ export function SecondaryChart({
   onWindowLiveEdgeRef.current = effectiveLiveEdge
   const onWindowNearRightRef = useRef(effectiveNearRight)
   onWindowNearRightRef.current = effectiveNearRight
+  const onRecenterLatestRef = useRef(onRecenterLatest)
+  onRecenterLatestRef.current = onRecenterLatest
 
   barsRef.current = bars
 
@@ -2441,7 +2446,10 @@ export function SecondaryChart({
     // 直接定位会落到错误位置。先请宿主把窗口平移到目标时间（替换式取数，窗口恒定）。
     if (effectiveFocusOut && windowMetaRef.current) {
       const t = trade.entryTime
-      if (t < list[0].time || t > list[list.length - 1].time) {
+      const tOut = trade.exitTime
+      const last = list[list.length - 1].time
+      // Q-7：与主窗同口径——进出场任一端不在当前窗口内都先原子换窗
+      if (t < list[0].time || t > last || tOut < list[0].time || tOut > last) {
         effectiveFocusOut(t)
         return // 不标记 done，等补数据后 bars 更新重跑本 effect
       }
@@ -2482,6 +2490,9 @@ export function SecondaryChart({
    * 保留当前根数，右边按周期留一点空白，确保最新 K 线完整落在窗口内。
    */
   const seenRecenterRef = useRef(recenterSeq)
+  /** Q-6：归位已触发但新窗口数据尚未到位，等 bars 更新后再按局部末根摆视野 */
+  const pendingRecenterRef = useRef(false)
+  const setGridFollowLive = gridWindowState.setFollowLive
   useEffect(() => {
     if (recenterSeq === seenRecenterRef.current) return
     seenRecenterRef.current = recenterSeq
@@ -2489,15 +2500,21 @@ export function SecondaryChart({
     if (recenterPaneId && paneId && recenterPaneId !== paneId) return
     // 三个窗口都收到同一个序号，但只有当前选中的那个负责动
     if (!active) return
+    // Q-6：先解除回看锁（分屏 setFollowLive / 浮窗 jumpToLatest），窗口才会切回最新
+    if (gridWindow) setGridFollowLive(true)
+    else onRecenterLatestRef.current?.()
+    pendingRecenterRef.current = true
     const chart = chartRef.current
     const list = barsRef.current
-    if (!chart || list.length === 0) return
-    const r = chart.timeScale().getVisibleLogicalRange()
-    const span = r ? r.to - r.from : DEFAULT_VISIBLE_BARS
-    const next = latestLogicalRange(list.length - 1, span, latestRightPad(timeframe))
-    muteRef.current.self = 0
-    chart.timeScale().setVisibleLogicalRange(next)
-  }, [active, recenterSeq, timeframe, paneId, recenterPaneId])
+    if (chart && list.length > 0) {
+      const r = chart.timeScale().getVisibleLogicalRange()
+      const span = r ? r.to - r.from : DEFAULT_VISIBLE_BARS
+      const next = latestLogicalRange(list.length - 1, span, latestRightPad(timeframe))
+      muteRef.current.self = 0
+      chart.timeScale().setVisibleLogicalRange(next)
+      pendingRecenterRef.current = false
+    }
+  }, [active, recenterSeq, timeframe, paneId, recenterPaneId, gridWindow, setGridFollowLive])
 
   // ---------- 时间范围同步：主图是唯一的基准，跟随它的窗口围着它转 ----------
   /**
@@ -2788,6 +2805,14 @@ export function SecondaryChart({
     muteRef.current.self = performance.now() + SYNC_MUTE_MS
     series.setData(bars.map((b) => toCandle(b)))
     prevBarsRef.current = bars
+
+    // Q-6：归位后窗口已切回最新，按窗口局部末根摆视野（不受 focus mute 影响）
+    if (pendingRecenterRef.current) {
+      pendingRecenterRef.current = false
+      const r = ts.getVisibleLogicalRange()
+      const span = r ? r.to - r.from : DEFAULT_VISIBLE_BARS
+      pinLogicalRange(latestLogicalRange(bars.length - 1, span, latestRightPad(timeframe)))
+    }
 
     if (!prev || freshChart || datasetChanged) {
       /**

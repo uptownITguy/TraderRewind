@@ -227,6 +227,10 @@ interface ReplayChartProps {
     chart: IChartApi | null,
     series: ISeriesApi<'Candlestick'> | null
   ) => void
+  /** 「归位」信号：主窗按空格 / 点归位时 +1；与副窗同口径 */
+  recenterSeq?: number
+  /** 本次归位目标格；'main' 或未指定时归位主窗 */
+  recenterPaneId?: string | null
 }
 
 /** 待确认单在命中判定里用的伪 id：和真实持仓 id（`pos_…`）不会撞 */
@@ -682,7 +686,9 @@ export function ReplayChart({
   onPendingTpChange,
   onPendingConfirm,
   onPendingCancel,
-  onChartReady
+  onChartReady,
+  recenterSeq = 0,
+  recenterPaneId = 'main'
 }: ReplayChartProps): React.JSX.Element {
   const { t, locale } = useT()
   const theme = useChartThemeStore((s) => s.theme)
@@ -775,6 +781,18 @@ export function ReplayChart({
   winToRef.current = winTo
   const paneWinRef = useRef(paneWin)
   paneWinRef.current = paneWin
+
+  /**
+   * 程序化视口代数：所有主动 setVisibleLogicalRange 前递增，
+   * 让窗口平移的延迟 rAF 不会覆盖期间发生的聚焦定位 / 归位 / 缩放复位（Q-1/Q-4）。
+   */
+  const rangeGenRef = useRef(0)
+  /** 聚焦定位跨渲染状态：换窗完成前不标记 done，避免过渡帧把视野钉到窗口左端 */
+  const focusPendingRef = useRef<number | null>(null)
+  const focusDoneRef = useRef<number | null>(null)
+  /** 归位信号消费：等窗口切回最新后再把视野摆到最新一根 */
+  const pendingRecenterRef = useRef(false)
+  const seenRecenterRef = useRef(recenterSeq)
 
   // 阶段 2：全量指标递推在 Web Worker，主线程只消费窗口切片
   const partialKeyForWorker = partialBar
@@ -1060,6 +1078,41 @@ export function ReplayChart({
   const redrawRef = useRef<() => void>(() => undefined)
   /** 上一次重绘时价格轴的样子（见 priceScaleSignature） */
   const scaleSigRef = useRef('')
+
+  /**
+   * 归位到最新：在窗口已切回跟随（或本来就在跟随）后，把视野摆到最后一根已揭示 K 线。
+   * 用当前 LWC 实际数据长度算局部下标，彻底避开全量 cursor 与窗口下标的混用（Q-2）。
+   */
+  const scheduleRecenterLatest = useCallback(() => {
+    requestAnimationFrame(() => {
+      const c = chartRef.current
+      const s = seriesRef.current
+      if (!c || !s) return
+      const n = s.data().length
+      if (n <= 0) return
+      const span = Math.max(20, Math.round(viewSpanRef.current))
+      const pad = Math.max(5, Math.min(30, Math.round(span * 0.06)))
+      const to = n - 1 + pad
+      const from = Math.max(0, to - span)
+      rangeGenRef.current++
+      c.timeScale().setVisibleLogicalRange({ from, to })
+      pendingRecenterRef.current = false
+      redrawRef.current()
+    })
+  }, [])
+
+  /** 归位信号（空格 / 归位按钮）：先解除回看锁，窗口切回最新后再摆视野 */
+  useEffect(() => {
+    if (recenterSeq === seenRecenterRef.current) return
+    seenRecenterRef.current = recenterSeq
+    if (recenterPaneId && recenterPaneId !== 'main') return
+    if (paneWinRef.current?.following) {
+      scheduleRecenterLatest()
+    } else {
+      pendingRecenterRef.current = true
+      setFollowLive(true)
+    }
+  }, [recenterSeq, recenterPaneId, setFollowLive, scheduleRecenterLatest])
 
   /**
    * 按当前 K 线尾巴铺 `count` 个未来占位点（不碰 futureAheadRef，纯渲染）。
@@ -1944,6 +1997,7 @@ export function ReplayChart({
       futureGrowAtRef.current = performance.now()
       if (!growFuture()) return
       autoRangeAtRef.current = performance.now()
+      rangeGenRef.current++
       chart.timeScale().setVisibleLogicalRange(r)
     }
     /** 拖动中撞到未来尽头：先记下来，等松手再续 */
@@ -2075,6 +2129,7 @@ export function ReplayChart({
       // 打时间戳，避免 onRange 把这次复位误判为用户操作、又触发未来占位续长
       autoRangeAtRef.current = performance.now()
       futureGrowAtRef.current = performance.now()
+      rangeGenRef.current++
       chart.timeScale().setVisibleLogicalRange({ from, to })
     }
     el.addEventListener('dblclick', onTimeAxisDblClick)
@@ -2380,10 +2435,12 @@ export function ReplayChart({
         }
 
         autoRangeAtRef.current = performance.now()
+        rangeGenRef.current++
         chart.timeScale().setVisibleLogicalRange({ from, to })
       } else if (!sameDataset) {
         const pad = rightPad(visibleCount)
         autoRangeAtRef.current = performance.now()
+        rangeGenRef.current++
         chart.timeScale().setVisibleLogicalRange({
           from: Math.max(0, visibleCount - 110),
           to: visibleCount + pad
@@ -2441,7 +2498,10 @@ export function ReplayChart({
       pointerDownAtRef.current = 0
     }
 
-    if (sameDataset && !tfChanged && prevLogical && !pointerDownRef.current) {
+    if (
+      sameDataset && !tfChanged && prevLogical && !pointerDownRef.current &&
+      !pendingRecenterRef.current
+    ) {
       const delta = Math.max(0, visibleCount - prevLen)
       // 窗口平移优先用时间锚点 delta；否则按原逻辑贴边跟随新增根数
       const shift = winShifted ? anchorDelta : (wasAtLiveEdge ? delta : 0)
@@ -2464,21 +2524,29 @@ export function ReplayChart({
         }
       }
       autoRangeAtRef.current = performance.now()
+      const gen = ++rangeGenRef.current
       chart.timeScale().setVisibleLogicalRange(target)
       requestAnimationFrame(() => {
-        if (pointerDownRef.current) return
+        if (pointerDownRef.current || rangeGenRef.current !== gen) return
         const c = chartRef.current
         if (!c) return
         c.timeScale().setVisibleLogicalRange(target)
       })
     }
 
+    // 归位：窗口已切回跟随，此时再按窗口局部末根摆视野（Q-2）
+    if (pendingRecenterRef.current) scheduleRecenterLatest()
+
     // V28/D2：回放越界时「跟随但不改变缩放」——Manual 模式等距平移价格范围，
     // Auto 模式交给 LWC 原生跟随。平移后照常重绘覆盖线对齐。
-    const lastBar = bars[visibleCount - 1]
-    if (lastBar) followPriceOnReveal(series, lastBar.time as UTCTimestamp)
+    // Q-5：严格用窗口数组 viewBars 取末根，并仅在跟随最新末端时触发
+    const pw = paneWinRef.current
+    const lastBar = viewBars[visibleCount - 1]
+    if (lastBar && (!pw || (pw.following && winTo >= fullCount))) {
+      followPriceOnReveal(series, lastBar.time as UTCTimestamp)
+    }
     redrawRef.current()
-  }, [bars, cursor, partialBar, active])
+  }, [viewBars, winFrom, winTo, bars, cursor, partialBar, active, scheduleRecenterLatest])
 
   /**
    * 阶段 1：主窗窗口跟随 / 左翻补载（V2 §3.3 规则 3~5）。
@@ -2997,6 +3065,7 @@ export function ReplayChart({
 
     focusedRef.current = focusedTrade ?? null
     if (!focusedTrade) {
+      focusPendingRef.current = null
       redrawRef.current()
       return
     }
@@ -3041,15 +3110,22 @@ export function ReplayChart({
      * 双周期分屏时每个窗口都做同一件事：各自按自己的 150 根把成交框住，
      * 纵向各自 autoscale；不再只由「选中的那个窗口」跳过去、别的窗口等同步。
      */
-    // 阶段 1：目标交易不在当前窗口时先原子换窗，再在下一帧按窗口内坐标定位
-    if (
+    // Q-1：同一次聚焦已完成定位就不再重复跳窗；换窗未完成前不标记 done
+    const seq = focusSeq ?? 0
+    if (focusDoneRef.current === seq) return
+
+    // Q-7：主窗与副窗同口径——进出场任一端不在当前窗口都先原子换窗
+    const inView = (time: number): boolean =>
       viewBars.length > 0 &&
-      (focusedTrade.entryTime < viewBars[0].time ||
-        focusedTrade.entryTime > viewBars[viewBars.length - 1].time)
-    ) {
+      time >= viewBars[0].time &&
+      time <= viewBars[viewBars.length - 1].time
+    if (!inView(focusedTrade.entryTime) || !inView(focusedTrade.exitTime)) {
+      focusPendingRef.current = seq
       jumpToTime(focusedTrade.entryTime)
       return
     }
+    focusPendingRef.current = null
+    focusDoneRef.current = seq
     const range = focusLogicalRange({
       total: winCount,
       // 可见上限：窗口内最后一根（回放没走完时不许把未来露出来）
@@ -3061,7 +3137,14 @@ export function ReplayChart({
       // V28/D3：归位只挪时间轴，不碰价格轴缩放模式（Auto/Manual 由 A 按钮与用户操作决定）。
       // 这里故意不盖 autoRangeAtRef 的时间戳：定位之后的这一屏就是用户当下在看的窗口，
       // 让它记进 userWindowRef，接着切周期才会「留在这笔单子附近看」，而不是弹回原处。
+      // 代数递增后，窗口平移排队中的延迟 rAF 会自动失效，不再覆盖定位视野（Q-1/Q-4）。
+      rangeGenRef.current++
       chart.timeScale().setVisibleLogicalRange(range)
+      // 与副窗同口径：定位后连续两帧强制重绘，确保用新 bars + 新视野画订单连线
+      requestAnimationFrame(() => {
+        redrawRef.current()
+        requestAnimationFrame(() => redrawRef.current())
+      })
     }
     redrawRef.current()
   }, [focusedTrade?.id, focusSeq, winCount, viewBars, jumpToTime, timeToLogical, t])

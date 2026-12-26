@@ -2686,22 +2686,11 @@ export function TrainingPane(): React.JSX.Element {
    * 「游标 + 几根」的位置，K 线仍然贴在右边，跟平时回放推进时的版式一致。
    */
   const scrollToLatest = useCallback(() => {
-    // 选中副窗时归位的是副窗 —— 否则按空格画面一动不动，用户会以为快捷键坏了
-    if (activeSub) {
-      setRecenterPaneId(activeSub.id)
-      setRecenterSeq((n) => n + 1)
-      return
-    }
-    setRecenterPaneId('main')
-    const chart = mainChart
-    if (!chart) return
-    const ts = chart.timeScale()
-    const r = ts.getVisibleLogicalRange()
-    const span =
-      r && Number.isFinite(r.from) && Number.isFinite(r.to) ? Math.max(20, r.to - r.from) : 110
-    const to = Math.max(0, cursor) + 7
-    ts.setVisibleLogicalRange({ from: to - span, to })
-  }, [activeSub, mainChart, cursor])
+    // 主窗与副窗统一走 recenterSeq 信号：先解除回看锁、窗口切回最新，
+    // 再由各窗按窗口局部下标摆视野（Q-2：不再用全量 cursor 当 LWC 逻辑下标）
+    setRecenterPaneId(activeSub ? activeSub.id : 'main')
+    setRecenterSeq((n) => n + 1)
+  }, [activeSub])
 
   useHotkeys(
     'enter',
@@ -3735,6 +3724,8 @@ export function TrainingPane(): React.JSX.Element {
                           active={!focusInPopup && activePane === 'main'}
                           // 主图实例递出去，跟随中的副窗要靠它同步时间范围
                           onChartReady={onMainChartReady}
+                          recenterSeq={recenterSeq}
+                          recenterPaneId={recenterPaneId}
                           // V4：仅当主图周期 > 回放步长时才显示"进行中"；否则只画已收盘。
                           // store 里的 partialBar 不动，下单价/浮盈/止损止盈仍按当前已揭示价。
                           partialBar={

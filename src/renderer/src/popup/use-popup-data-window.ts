@@ -72,6 +72,8 @@ interface Result {
   loadNewer: () => void
   /** 定位到指定时间：把窗口平移到目标附近（点击平仓记录定位用） */
   jumpToTime: (time: number) => void
+  /** 归位到最新：解除定位锁与回看锁，按 revealTime 重新落一个跟随窗口（Q-6 三端统一） */
+  jumpToLatest: () => void
 }
 
 /**
@@ -336,5 +338,21 @@ export function usePopupDataWindow(input: Input): Result {
     fetchWindow(from, to)
   }, [sessionId, datasetId, timeframe, revealTime, barsLast, windowSpanSec, stepSec, popupWindowBars, popupLookaheadBars, fetchWindow])
 
-  return { windowRawBars, meta, loadOlder, loadNewer, jumpToTime }
+  /**
+   * 归位到最新：解除 jumpToTime 定位锁与回看锁，按 revealTime 前景右界重新落窗口。
+   * 与 usePaneDataWindow.setFollowLive(true) 语义对齐，供浮窗空格归位调用。
+   */
+  const jumpToLatest = useCallback(() => {
+    if (!datasetId || revealTime <= 0) return
+    followLockedRef.current = false
+    atLiveEdgeRef.current = true
+    const to = Math.min(
+      barsLast > 0 ? barsLast : revealTime + popupLookaheadBars * stepSec,
+      revealTime + popupLookaheadBars * stepSec
+    )
+    const from = Math.max(0, to - windowSpanSec)
+    fetchWindow(from, to)
+  }, [datasetId, revealTime, barsLast, popupLookaheadBars, stepSec, windowSpanSec, fetchWindow])
+
+  return { windowRawBars, meta, loadOlder, loadNewer, jumpToTime, jumpToLatest }
 }
