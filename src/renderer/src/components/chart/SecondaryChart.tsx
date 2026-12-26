@@ -2434,6 +2434,8 @@ export function SecondaryChart({
    */
   /** 已为哪个 focusSeq 完成定位（防 bars 更新导致重复定位） */
   const focusDoneRef = useRef(-1)
+  /** Q-7：每个 focusSeq 最多换窗一次，避免长单进出场无法同时在窗内而反复 jumpToTime */
+  const focusJumpedSeqRef = useRef(-1)
   useEffect(() => {
     const chart = chartRef.current
     const series = seriesRef.current
@@ -2448,11 +2450,16 @@ export function SecondaryChart({
       const t = trade.entryTime
       const tOut = trade.exitTime
       const last = list[list.length - 1].time
-      // Q-7：与主窗同口径——进出场任一端不在当前窗口内都先原子换窗
-      if (t < list[0].time || t > last || tOut < list[0].time || tOut > last) {
+      const entryIn = t >= list[0].time && t <= last
+      const exitIn = tOut >= list[0].time && tOut <= last
+      // Q-7：与主窗同口径——进出场任一端不在当前窗口内都先原子换窗，
+      // 但每个 focusSeq 最多跳一次：跨窗长单不可能双端同时在窗内，跳完后按 entry 落位
+      if ((!entryIn || !exitIn) && focusJumpedSeqRef.current !== focusSeq) {
+        focusJumpedSeqRef.current = focusSeq
         effectiveFocusOut(t)
         return // 不标记 done，等补数据后 bars 更新重跑本 effect
       }
+      if (!entryIn) return // 已跳过一次但入场仍未到位，等数据，不重复跳窗
     }
 
     const idxIn = indexAtTime(list, trade.entryTime)
@@ -2500,10 +2507,18 @@ export function SecondaryChart({
     if (recenterPaneId && paneId && recenterPaneId !== paneId) return
     // 三个窗口都收到同一个序号，但只有当前选中的那个负责动
     if (!active) return
-    // Q-6：先解除回看锁（分屏 setFollowLive / 浮窗 jumpToLatest），窗口才会切回最新
-    if (gridWindow) setGridFollowLive(true)
-    else onRecenterLatestRef.current?.()
-    pendingRecenterRef.current = true
+    // Q-6：只有「窗口本身已跟随最新」才直接按当前 bars 摆视野；
+    // 否则先解除回看锁触发换窗，保持 pending 等新 bars 到达后再摆，避免旧窗口瞬跳
+    const alreadyFollowing = gridWindow
+      ? gridWindowState.win?.following === true
+      : windowMetaRef.current?.hasNewer === false
+    if (!alreadyFollowing) {
+      if (gridWindow) setGridFollowLive(true)
+      else onRecenterLatestRef.current?.()
+      pendingRecenterRef.current = true
+      return
+    }
+    pendingRecenterRef.current = false
     const chart = chartRef.current
     const list = barsRef.current
     if (chart && list.length > 0) {
@@ -2512,7 +2527,6 @@ export function SecondaryChart({
       const next = latestLogicalRange(list.length - 1, span, latestRightPad(timeframe))
       muteRef.current.self = 0
       chart.timeScale().setVisibleLogicalRange(next)
-      pendingRecenterRef.current = false
     }
   }, [active, recenterSeq, timeframe, paneId, recenterPaneId, gridWindow, setGridFollowLive])
 
@@ -2812,6 +2826,7 @@ export function SecondaryChart({
       const r = ts.getVisibleLogicalRange()
       const span = r ? r.to - r.from : DEFAULT_VISIBLE_BARS
       pinLogicalRange(latestLogicalRange(bars.length - 1, span, latestRightPad(timeframe)))
+      return // 已归位到最新，避免同帧后续分支重复 pinLogicalRange
     }
 
     if (!prev || freshChart || datasetChanged) {

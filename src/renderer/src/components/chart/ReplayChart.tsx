@@ -787,7 +787,7 @@ export function ReplayChart({
    * 让窗口平移的延迟 rAF 不会覆盖期间发生的聚焦定位 / 归位 / 缩放复位（Q-1/Q-4）。
    */
   const rangeGenRef = useRef(0)
-  /** 聚焦定位跨渲染状态：换窗完成前不标记 done，避免过渡帧把视野钉到窗口左端 */
+  /** 聚焦定位跨渲染状态：记录当前 focusSeq 已发起过一次换窗（Q-7 单次跳窗守卫） */
   const focusPendingRef = useRef<number | null>(null)
   const focusDoneRef = useRef<number | null>(null)
   /** 归位信号消费：等窗口切回最新后再把视野摆到最新一根 */
@@ -3119,11 +3119,16 @@ export function ReplayChart({
       viewBars.length > 0 &&
       time >= viewBars[0].time &&
       time <= viewBars[viewBars.length - 1].time
-    if (!inView(focusedTrade.entryTime) || !inView(focusedTrade.exitTime)) {
+    const entryIn = inView(focusedTrade.entryTime)
+    const exitIn = inView(focusedTrade.exitTime)
+    // Q-7：每个 focusSeq 最多换窗一次；跨窗长单不可能双端同时在窗内，
+    // 跳窗后按 entryTime 落位，避免 viewBars 更新反复触发 jumpToTime
+    if ((!entryIn || !exitIn) && focusPendingRef.current !== seq) {
       focusPendingRef.current = seq
       jumpToTime(focusedTrade.entryTime)
       return
     }
+    if (!entryIn) return // 已跳过一次但入场仍未到位，等数据，不重复跳窗
     focusPendingRef.current = null
     focusDoneRef.current = seq
     const range = focusLogicalRange({
