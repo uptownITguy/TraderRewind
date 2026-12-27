@@ -485,7 +485,8 @@ export async function checkForUpdate(
       installable: app.isPackaged,
       channel: best.channel.id,
       channelLabel: best.channel.label,
-      channelSummary: summary || null
+      // 单通道时没有「比速度」的意义，留空让设置页不渲染重复的线路行（如「走 GitHub · GitHub」）
+      channelSummary: CHANNELS.length > 1 ? summary || null : null
     }
 
     if (compareVersions(latest, app.getVersion()) <= 0) {
