@@ -43,7 +43,7 @@ issue 和其他贡献，并在适当时说明理由。
 ## 举报
 
 遇到滥用、骚扰或其他不可接受的行为，请通过 GitHub 私信联系维护者
-（[@liudosen](https://github.com/liudosen)）。所有投诉都会被及时、公正地审查和调查。
+（[@uptownITguy](https://github.com/uptownITguy)）。所有投诉都会被及时、公正地审查和调查。
 
 维护者有义务尊重事件举报人的隐私和安全。
 

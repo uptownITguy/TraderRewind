@@ -38,8 +38,7 @@ Runs entirely offline. No account, no connection to any broker. All data stays o
 
 ## Download and install
 
-Grab the file you need from [GitHub Releases](https://github.com/liudosen/TraderRewind/releases)
-or [Gitee Releases](https://gitee.com/DS_IT/TraderRewind/releases).
+Grab the file you need from [GitHub Releases](https://github.com/uptownITguy/TraderRewind/releases).
 No Node, no toolchain, nothing to configure.
 
 | File | Who it's for | How to use |
@@ -621,7 +620,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for more.
 Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first —
 it covers branch naming, commit conventions, code style and what to verify locally.
 
-- Report a bug: [open an issue](https://github.com/liudosen/TraderRewind/issues/new/choose)
+- Report a bug: [open an issue](https://github.com/uptownITguy/TraderRewind/issues/new/choose)
 - Security: do **not** open a public issue — follow [SECURITY.md](SECURITY.md)
 - Architecture notes: [docs/architecture.md](docs/architecture.md) *(Chinese)*
 
@@ -630,6 +629,7 @@ it covers branch naming, commit conventions, code style and what to verify local
 Released under the [Apache License 2.0](LICENSE).
 
 ```
+Copyright 2026 uptownITguy
 Copyright 2026 liudosen
 
 Licensed under the Apache License, Version 2.0 (the "License");

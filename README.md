@@ -38,8 +38,7 @@
 
 ## 下载与安装
 
-到 [GitHub Releases](https://github.com/liudosen/TraderRewind/releases) 或
-[码云 Releases](https://gitee.com/DS_IT/TraderRewind/releases) 下载对应文件，
+到 [GitHub Releases](https://github.com/uptownITguy/TraderRewind/releases) 下载对应文件，
 不需要装 Node、不需要配环境。
 
 | 文件 | 适用场景 | 怎么用 |
@@ -593,7 +592,7 @@ npm run icons         # 由 build/logo.svg 重新生成各尺寸图标
 欢迎提 Issue 和 PR。动手前请先看 [贡献指南](CONTRIBUTING.md)，
 里面有分支命名、提交信息规范、代码风格和本地验证要求。
 
-- 报告问题：[新建 Issue](https://github.com/liudosen/TraderRewind/issues/new/choose)
+- 报告问题：[新建 Issue](https://github.com/uptownITguy/TraderRewind/issues/new/choose)
 - 安全问题：请不要公开提 Issue，按 [安全策略](SECURITY.md) 私下联系
 - 架构说明：[docs/architecture.md](docs/architecture.md)
 
@@ -602,6 +601,7 @@ npm run icons         # 由 build/logo.svg 重新生成各尺寸图标
 本项目采用 [Apache License 2.0](LICENSE) 授权。
 
 ```
+Copyright 2026 uptownITguy
 Copyright 2026 liudosen
 
 Licensed under the Apache License, Version 2.0 (the "License");

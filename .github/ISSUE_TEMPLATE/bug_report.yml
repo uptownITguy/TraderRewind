@@ -9,7 +9,7 @@ body:
         感谢反馈。请尽量把信息填全 —— 缺 OS 版本和复现步骤的报告，基本没法定位。
 
         **如果是安全问题（能读到不该读的数据、能执行任意代码），请不要在这里提**，
-        请按 [安全策略](https://github.com/liudosen/TraderRewind/blob/main/SECURITY.md) 私下联系。
+        请按 [安全策略](https://github.com/uptownITguy/TraderRewind/blob/main/SECURITY.md) 私下联系。
 
   - type: checkboxes
     id: preflight

@@ -16,8 +16,8 @@ TraderRewind 目前处于 `0.x` 阶段，只对**最新发布版本**提供安�
 
 请通过以下任一方式私下联系维护者：
 
-- GitHub 安全公告（推荐）：<https://github.com/liudosen/TraderRewind/security/advisories/new>
-- GitHub 私信：[@liudosen](https://github.com/liudosen)
+- GitHub 安全公告（推荐）：<https://github.com/uptownITguy/TraderRewind/security/advisories/new>
+- GitHub 私信：[@uptownITguy](https://github.com/uptownITguy)
 
 报告里请尽量包含：
 

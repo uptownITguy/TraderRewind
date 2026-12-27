@@ -889,9 +889,9 @@
 - OKX 与 Binance 的接口在中国大陆直连需要代理
 - 加密数据源的 1 分钟历史深度受交易所限制，越久远的区间越容易抓空
 
-[Unreleased]: https://github.com/liudosen/TraderRewind/compare/v0.2.3...HEAD
-[0.2.3]: https://github.com/liudosen/TraderRewind/compare/v0.2.2...v0.2.3
-[0.2.2]: https://github.com/liudosen/TraderRewind/compare/v0.2.1...v0.2.2
-[0.2.1]: https://github.com/liudosen/TraderRewind/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/liudosen/TraderRewind/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/liudosen/TraderRewind/releases/tag/v0.1.0
+[Unreleased]: https://github.com/uptownITguy/TraderRewind/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/uptownITguy/TraderRewind/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/uptownITguy/TraderRewind/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/uptownITguy/TraderRewind/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/uptownITguy/TraderRewind/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/uptownITguy/TraderRewind/releases/tag/v0.1.0

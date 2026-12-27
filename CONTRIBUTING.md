@@ -29,7 +29,7 @@
 | 编译工具 | `better-sqlite3` 是原生模块，需要 C++ 编译链；装 `npm install` 时由 `postinstall` 自动 `electron-rebuild` |
 
 ```bash
-git clone https://github.com/liudosen/TraderRewind.git
+git clone https://github.com/uptownITguy/TraderRewind.git
 cd TraderRewind
 npm install
 npm run dev

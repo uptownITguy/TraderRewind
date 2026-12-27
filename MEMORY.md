@@ -11,22 +11,19 @@
 
 - 桌面应用：Electron 33 + React 18 + TypeScript + better-sqlite3 + lightweight-charts
 - 许可证：Apache-2.0
-- 作者 / 维护者：**liudosen**（本项目就是开发者本人维护的，没有外部团队）
+- 作者 / 维护者：**uptownITguy**（基于 `liudosen/TraderRewind` fork 并独立维护，Apache-2.0）
 
-## 仓库（双仓库，同时维护）
-
-本项目在**两个平台各有一份仓库，代码同步、一起发版**：
+## 仓库（自有单仓库）
 
 | 平台 | 仓库地址 | 本地 remote | 备注 |
 | --- | --- | --- | --- |
-| GitHub | https://github.com/liudosen/TraderRewind | 默认 `liudosen/TraderRewind` | 海外用户 / 国际发布主站 |
-| 码云 Gitee | https://gitee.com/DS_IT/TraderRewind | `origin`（`git@gitee.com:DS_IT/TraderRewind.git`） | 国内用户下载主站 |
+| GitHub | https://github.com/uptownITguy/TraderRewind | `origin`（HTTPS） | 唯一发布主站 |
 
 关键点：
 
-- **本地仓库的 `origin` 指向码云**（SSH 地址），不是 GitHub。
-- GitHub 是 `liudosen/TraderRewind`，码云是 `DS_IT/TraderRewind`，**owner 名不一样**，别搞混。
-- 两边的 `README.md` / `CHANGELOG.md` / 功能代码保持一致（README 里明确写了两个 Releases 下载地址）。
+- 应用内检查更新与发版脚本均指向自有仓库 `uptownITguy/TraderRewind`。
+- 码云通道预留但未启用：`src/main/services/updater.ts` 中 `ENABLE_GITEE_CHANNEL = false`，
+  创建自有码云仓库后改 `GITEE_OWNER` 并打开开关即可恢复双通道测速与故障切换。
 
 ## 发版流程（核心记忆）
 
@@ -35,29 +32,31 @@
 1. **升版本号**：改 `package.json` 的 `version`，并遵循语义化版本。
 2. **写更新日志**：在 `CHANGELOG.md` 顶部加一节 `## [<版本>] - <日期>`（Keep a Changelog 格式）。
    发版脚本会直接从 CHANGELOG 里抠这一节作为 Release 正文。
-3. **打安装包**：`npm run package:win`，产物落在 `release-<version>/` 下：
-   - `TraderRewind-<版本>-setup.exe` —— 安装程序（NSIS）
-   - `TraderRewind-<版本>-x64.zip` —— 免安装包
-4. **双平台发版**（两个脚本，都要跑）：
-   - `npm run release:gh` —— 发布到 GitHub Release（脚本 `scripts/release-gh.mjs`）
-   - `npm run release:gitee` —— 发布到码云 Release（脚本 `scripts/release-gitee.mjs`）
-   - 两个脚本都会：建 / 更新对应 `v<版本>` tag 的 Release，并上传安装包 + 免安装包。
-   - 都支持 `-- --dry` 先预览。
+3. **打安装包**：`npm run package:win`，产物落在 `release/` 下：
+   - `TraderRewind-<版本>-setup.exe` —— NSIS 安装程序（Release 只上传这个）
+   - `TraderRewind-<版本>-x64.zip` —— 免安装包（留本地）
+4. **复制发布目录**：`electron-builder.yml` 输出 `release/`，而 `scripts/release-gh.mjs` 读取
+   `release-<version>/`，需把 `setup.exe`（及 `.blockmap` / `.zip`）复制到 `release-<version>/`。
+5. **发布到 GitHub**：`npm run release:gh`（支持 `-- --dry` 先预览），建 / 更新 `v<版本>` tag 的
+   Release 并上传 `setup.exe`，正文来自 CHANGELOG。
 
-**发布用本机的 SSH key**：
+**凭据与环境备忘**：
 
-- 代码推送到远端（`git push`）走 SSH：码云是 `git@gitee.com:...`，GitHub 也是 `git@github.com:...`。
-- Release 接口本身走 token，但 token 的来源是「本机已配好的凭据」：
-  - GitHub：脚本用 `git credential fill` 从本机 git 凭据里读带 `repo` 权限的 token（或环境变量 `GITHUB_TOKEN`），**不落盘、不打印**。
-  - 码云：脚本读环境变量 `GITEE_TOKEN`（码云 → 设置 → 私人令牌，勾选 `projects` 权限）。
+- 代码推送走本机 HTTPS 凭据；若 `git push` 报 `schannel: server closed abruptly`，
+  加 `-c http.sslBackend=openssl` 即可直连 github.com。
+- Release 脚本用 `git credential fill` 从本机 git 凭据读带 `repo` 权限的 token
+  （或环境变量 `GITHUB_TOKEN`），**不落盘、不打印**，走 `api.github.com`。
+- 首次打包若 `winCodeSign-2.6.0.7z` 解压报「无法创建符号链接」（darwin 的 dylib），
+  用 `7za x -bd -y <7z> -o"%LOCALAPPDATA%\electron-builder\Cache\winCodeSign\winCodeSign-2.6.0" "-xr!darwin/*"`
+  手动解压一次缓存后重跑 `package:win` 即可。
 
-> 一句话：**代码推送靠本机 SSH key，Release 发布靠本机已配好的 GitHub 凭据 + `GITEE_TOKEN` 环境变量。**
+## 检查更新约定
 
-## 双仓库同步的约定
-
-- 应用内自动更新会**同时查 GitHub 与码云两边的 Release**，各测一段速度，哪边快从哪边下，
-  断了自动切另一条（见 `src/main/services/updater.ts`）。国内直连 GitHub 慢，基本落到码云。
-- 所以两边 Release **必须同时发、版本号对齐**，否则国内 / 海外用户会拿到不同版本。
+- 应用内检查更新只查自有 GitHub `uptownITguy/TraderRewind` 的 `releases/latest`
+  （见 `src/main/services/updater.ts`），单通道时不渲染重复线路行。
+- 从原仓库旧版迁移时，需先手动安装一次自有仓库的首个 Release，之后才会走自有仓库自动更新。
+- 码云通道以 `ENABLE_GITEE_CHANNEL = false` 开关预留，启用步骤见
+  `G:\GeminiWorks\TraderRewind-检查更新定向自有仓库修改方案-V1.md` 第五节。
 
 ## 常用命令速查
 
@@ -65,10 +64,11 @@
 | --- | --- |
 | `npm run dev` | 开发环境（渲染进程热更新；主进程/preload/schema 改动要完全重启） |
 | `npm run typecheck` | 类型检查，提交前必跑 |
+| `npm test` | Vitest 核心窗口逻辑单测 |
 | `npm run build` | 构建到 `out/` |
-| `npm run package:win` | 打 Windows 安装包（setup.exe + x64.zip） |
-| `npm run release:gh` | 发布 GitHub Release |
-| `npm run release:gitee` | 发布码云 Release |
+| `npm run package:win` | 打 Windows 安装包（setup.exe + x64.zip，输出到 `release/`） |
+| `npm run release:gh` | 发布 GitHub Release（读取 `release-<version>/`） |
+| `npm run release:gitee` | 码云发版脚本（码云未启用，暂不使用） |
 | `npm run icons` | 由 `build/logo.svg` 重生成各尺寸图标 |
 
 ## 需要记住的硬约束
