@@ -80,3 +80,9 @@
   改名 `*.migrated`，**不要手动删**。
 - 提交信息走 Conventional Commits（英文 type + 中文描述），合并用 Squash merge，只维护 `main` 分支。
 - 新增 IPC 通道要同步改三处：`shared/constants/ipc.ts`、`preload/index.ts`、`shared/types`。
+- **AI 编码防错规范见 [AGENTS.md](AGENTS.md)**：五条硬红线、数据边界与翻页铁律、二分契约法、三端一致性清单、提交前 6 步门禁。
+
+## 发版前核对与迁移提醒
+
+- 发版前依次核对：版本号已递增 → `CHANGELOG.md` 已加新节 → `release/` 资产已复制到 `release-<version>/` → 相关文档链接（README / 模板 / 元数据）已同步。
+- 从原仓库（`liudosen/TraderRewind`）旧版迁移到自有仓库时，用户**需先手动下载安装一次自有仓库的首个 Release**，之后才会走自有仓库自动检查更新。
