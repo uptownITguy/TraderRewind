@@ -24,7 +24,7 @@
 
 - 代码风格：见 [docs/CONVENTIONS.md](docs/CONVENTIONS.md)
 - 提交前必须运行：`npm run typecheck`、`npm test`、`npm run build`，全部通过
-- 新增依赖 / 工具 / 约定：记录到 `docs/DECISIONS.md`（批次 4 建立）
+- 新增依赖 / 工具 / 约定：记录到 `docs/DECISIONS.md`
 - **两份规范文档的职责边界**：
   - `docs/CONVENTIONS.md`：**编码规范唯一事实来源**，负责代码风格、命名、测试要求、代码审查中的技术标准。
   - `CONTRIBUTING.md`：负责贡献流程——如何报告 bug、如何提交 PR、分支策略、行为准则、开发环境搭建步骤；其中编码规范相关内容仅为指向 `docs/CONVENTIONS.md` 的链接，不构成独立规则。
@@ -43,16 +43,19 @@
 | 编码规范（唯一来源） | `docs/CONVENTIONS.md` |
 | 贡献流程 | `CONTRIBUTING.md` |
 | 本地 MCP 接口 | `docs/mcp.md` |
-| 当前状态 | `docs/STATE.md`（批次 4 建立） |
-| 任务队列 | `docs/ROADMAP.md`（批次 4 建立） |
-| 决策记录 | `docs/DECISIONS.md`（批次 4 建立） |
-| 数据库 / IPC / 部署 | `docs/DATABASE.md`、`docs/API.md`、`docs/DEPLOYMENT.md`（批次 5 建立） |
+| 当前状态 | `docs/STATE.md` |
+| 任务队列 | `docs/ROADMAP.md` |
+| 决策记录 | `docs/DECISIONS.md` |
+| 数据库 / IPC / 部署 | `docs/DATABASE.md`、`docs/API.md`、`docs/DEPLOYMENT.md` |
+| 人工目录索引 | `docs/INDEX.md` |
+| AI 文档发现索引 | `llms.txt` |
+| Claude Code 兼容入口 | `CLAUDE.md` |
 | 仓库事实与环境记忆 | `MEMORY.md` |
 | 对外变更历史 | `CHANGELOG.md` |
 
 ## 会话工作流
 
-1. 会话开始：先读取 `docs/STATE.md`、`docs/ROADMAP.md`、`docs/DECISIONS.md`（上述文件尚未建立时以 `MEMORY.md` 与本节为准）。
+1. 会话开始：先读取 `docs/STATE.md`、`docs/ROADMAP.md`、`docs/DECISIONS.md`。
 2. 任务中：按文档路由按需加载专项文档，不要一次性读取全部文档；改代码前后对照下方一～六节。
 3. 会话结束：更新 `docs/STATE.md`、`docs/ROADMAP.md`；如有对外变更更新 `CHANGELOG.md`，如有新决策记录到 `docs/DECISIONS.md`。
 
