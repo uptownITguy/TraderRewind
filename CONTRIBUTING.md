@@ -11,7 +11,7 @@
 - [目录结构导读](#目录结构导读)
 - [分支规范](#分支规范)
 - [提交信息规范](#提交信息规范)
-- [代码风格](#代码风格)
+- [编码规范](#编码规范)
 - [提交 PR 之前](#提交-pr-之前)
 - [几个容易踩的坑](#几个容易踩的坑)
 
@@ -52,9 +52,12 @@ npm i -D @rollup/rollup-win32-x64-msvc @esbuild/win32-x64
 |---|---|
 | `npm run dev` | 启动开发环境（渲染进程热更新） |
 | `npm run typecheck` | `tsc --noEmit`，**提交前必跑** |
-| `npm run build` | 构建到 `out/` |
+| `npm test` | Vitest 窗口逻辑单测，**提交前必跑** |
+| `npm run build` | 构建到 `out/`，**提交前必跑** |
 | `npm run package:win` | 打 Windows 安装包（NSIS） |
 | `npm run package:mac` | 打 macOS dmg |
+| `npm run release:gh` | 发布 GitHub Release（读取 `release-<version>/`） |
+| `npm run release:gitee` | 码云发版脚本（码云通道未启用，暂不使用） |
 | `npm run icons` | 由 `build/logo.svg` 生成 ico / icns / png 图标 |
 | `npm run rebuild` | 重编 `better-sqlite3` |
 
@@ -67,13 +70,6 @@ src/
   preload/     contextBridge，向渲染进程暴露受控 API
   renderer/    React 界面
 ```
-
-三条硬规矩：
-
-1. **`shared/` 里不要 import Electron 或 React**，它被两边同时引用。
-2. **渲染进程不允许直接碰 Node / 数据库**，一切走 `preload` 暴露的 `window.api`。
-3. **新增 IPC 通道要同时改三处**：`shared/constants/ipc.ts` 的通道名、
-   `preload/index.ts` 的桥接方法、`shared/types` 里的入参/返回类型。
 
 ## 分支规范
 
@@ -132,16 +128,9 @@ feat(download): 支持 OKX / Binance 加密 K 线数据源
 - 一个提交里混入无关改动（比如顺手重构了别的文件）
 - 提交里带 `console.log`、调试用的临时文件
 
-## 代码风格
+## 编码规范
 
-没有强制 linter，但请**跟随周围代码的写法**，别在一个文件里混两种风格：
-
-- 2 空格缩进、**不加分号**、字符串用单引号、多行结构留尾逗号
-- TypeScript `strict` 已开启，**不要用 `any` 绕过**；确实需要时写 `unknown` 再收窄
-- 组件用函数式 + hooks；跨组件状态放 `zustand` store，不要层层传 props
-- 注释写**为什么**，不写**是什么**。`// i++` 这种没有信息量的注释不要留
-- 中文注释里中英文之间加空格，标点用中文标点
-- 提交前跑 `npm run typecheck`，**零错误**是底线
+本项目遵循 [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md) 中定义的编码规范。请在提交 PR 前阅读并遵守。
 
 ## 提交 PR 之前
 

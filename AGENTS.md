@@ -1,8 +1,60 @@
 # TraderRewind AI 编码防错规范
 
-> **用途**：项目级 AI 编码指令，每次改动代码前后逐条对照。  
-> **分工**：本文件管「编码防错与自检门禁」；仓库坐标、发版流程、常用命令与环境事实见 [MEMORY.md](MEMORY.md)。  
+> **用途**：项目级 AI 核心入口，每次改动代码前后逐条对照。  
+> **分工**：本文件管「AI 协作入口与编码防错门禁」；编码规范唯一来源见 [docs/CONVENTIONS.md](docs/CONVENTIONS.md)，仓库坐标、发版流程与环境事实见 [MEMORY.md](MEMORY.md)。  
 > **来源**：基于 2026-12-25～27 开发过程结构化复盘与 `G:\GeminiWorks\TraderRewind-AI编码规范与防错记忆-V1.md`。
+
+## 项目概述
+
+- 项目名称：TraderRewind（自有主仓库 `uptownITguy/TraderRewind`）
+- 一句话说明：完全本地运行的历史行情回放与交易训练桌面工具（Electron 33 + React 18 + TypeScript + SQLite + lightweight-charts）
+- 主要场景：个人交易者逐根回放历史 K 线、模拟下单与复盘统计；无账号体系、不连接交易服务器
+
+## 快速命令
+
+- 安装依赖：`npm install`（`postinstall` 自动编译 `better-sqlite3` 匹配 Electron ABI）
+- 开发启动：`npm run dev`（仅渲染层热更新；主进程 / preload / schema 改动需完全重启）
+- 单测：`npm test`
+- 静态检查：`npm run typecheck`
+- 构建：`npm run build`
+- 打 Windows 安装包：`npm run package:win`
+- 更多命令与发版流程见 [MEMORY.md](MEMORY.md)
+
+## 代码与协作规则
+
+- 代码风格：见 [docs/CONVENTIONS.md](docs/CONVENTIONS.md)
+- 提交前必须运行：`npm run typecheck`、`npm test`、`npm run build`，全部通过
+- 新增依赖 / 工具 / 约定：记录到 `docs/DECISIONS.md`（批次 4 建立）
+- **两份规范文档的职责边界**：
+  - `docs/CONVENTIONS.md`：**编码规范唯一事实来源**，负责代码风格、命名、测试要求、代码审查中的技术标准。
+  - `CONTRIBUTING.md`：负责贡献流程——如何报告 bug、如何提交 PR、分支策略、行为准则、开发环境搭建步骤；其中编码规范相关内容仅为指向 `docs/CONVENTIONS.md` 的链接，不构成独立规则。
+
+## 硬性禁令
+
+- 代码级硬性禁令见下方「一、五条硬红线」，不得绕过。
+- 不要提交 `out/`、`release*/`、`node_modules/`、本地数据库文件与临时探针。
+- 不要修改用户本地数据文件；不要跳过 `typecheck` / `test` / `build` 门禁就报告「已完成」。
+
+## 文档路由
+
+| 用途 | 路径 |
+|---|---|
+| 当前架构 | `docs/ARCHITECTURE.md` |
+| 编码规范（唯一来源） | `docs/CONVENTIONS.md` |
+| 贡献流程 | `CONTRIBUTING.md` |
+| 本地 MCP 接口 | `docs/mcp.md` |
+| 当前状态 | `docs/STATE.md`（批次 4 建立） |
+| 任务队列 | `docs/ROADMAP.md`（批次 4 建立） |
+| 决策记录 | `docs/DECISIONS.md`（批次 4 建立） |
+| 数据库 / IPC / 部署 | `docs/DATABASE.md`、`docs/API.md`、`docs/DEPLOYMENT.md`（批次 5 建立） |
+| 仓库事实与环境记忆 | `MEMORY.md` |
+| 对外变更历史 | `CHANGELOG.md` |
+
+## 会话工作流
+
+1. 会话开始：先读取 `docs/STATE.md`、`docs/ROADMAP.md`、`docs/DECISIONS.md`（上述文件尚未建立时以 `MEMORY.md` 与本节为准）。
+2. 任务中：按文档路由按需加载专项文档，不要一次性读取全部文档；改代码前后对照下方一～六节。
+3. 会话结束：更新 `docs/STATE.md`、`docs/ROADMAP.md`；如有对外变更更新 `CHANGELOG.md`，如有新决策记录到 `docs/DECISIONS.md`。
 
 ---
 
@@ -89,6 +141,8 @@ requestAnimationFrame(() => {
 
 若用户拍板某端不改，必须在结果文档中明确标注「拍板保留差异」。
 
+**已授权差异（不违反一致性铁律）**：主图 / 浮窗用 `GroupedDrawingToolbar` 13 组竖排条；主窗内分屏格子用 `DrawingToolbar compact` 精简条。新增或扩大差异仍须先征得用户确认。
+
 ---
 
 ## 五、提交前机械自检（6 步强制门禁）
@@ -104,3 +158,15 @@ requestAnimationFrame(() => {
 4. **单通道/边界文案检查**：若改动了分支数量或配置（如双源→单源），同步搜并修正关联的错误提示与摘要文案。
 5. **临时探针清零**：用 `grep` 确认代码中无临时日志、探针或调试标记残留；实机测试遗留的测试画线/状态已清除。
 6. **发版前额外 5 项**：版本号已递增 → `CHANGELOG` 已加新节 → 打包输出目录与发布脚本一致 → 相关文档链接同步 → 如为旧仓库迁移，明确提示用户「需手动覆盖安装一次」。
+
+---
+
+## 六、性能与交互防错（项目红线）
+
+### 1. 8GB 内存基线
+
+避免全量行情载入、多份大副本常驻、无上限缓存；按需查询 + LRU（参考 `candle-cache.ts`）+ transferable ArrayBuffer + 卸载清理；方案写明内存影响。
+
+### 2. 缩放锁死（`handleScale` 合并语义）
+
+lightweight-charts 的 `applyOptions({ handleScale:false })` 会把子项全部置 false，之后只写部分子项不会恢复，导致滚轮 / 触摸缩放永久失效。所有「恢复缩放」分支统一使用完整常量 `HANDLE_SCALE_NORMAL`（`src/renderer/src/components/chart/chart-scale-options.ts`）：含 `axisDoubleClickReset:{time:false,price:true}`、`mouseWheel/pinch/axisPressedMouseMove:true`。

@@ -13,6 +13,7 @@ Fixes #
 <!-- 别只写「编译通过」。写清楚你点开了哪个页面、做了什么操作、看到什么结果 -->
 
 - [ ] `npm run typecheck` 通过
+- [ ] `npm test` 通过
 - [ ] `npm run build` 通过
 - [ ] 手动跑过受影响的界面（涉及主进程 / preload / schema 的改动已重启验证）
 
@@ -24,6 +25,5 @@ Fixes #
 
 - [ ] 没有提交 `out/`、`release*/`、`node_modules/`、本地数据库文件
 - [ ] 新增界面文案中英文都加了（`src/renderer/src/i18n/messages.ts`）
-- [ ] 代码风格跟随了周围文件（2 空格、无分号、单引号）
-- [ ] 注释写的是「为什么」，没有留下调试代码
+- [ ] 已阅读并遵守 [`../docs/CONVENTIONS.md`](../docs/CONVENTIONS.md) 中定义的编码规范
 - [ ] 一个 PR 只做一件事，没有夹带无关改动

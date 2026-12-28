@@ -29,7 +29,7 @@ If the port is taken, change it there. Keep the app running.
 
 ```powershell
 cd $env:USERPROFILE\.dsh\profiles\desktop
-pnpm add file:E:\workspace\TraderRewind\integrations\dsh-mcp
+pnpm add file:<TraderRewind 仓库绝对路径>\integrations\dsh-mcp
 ```
 
 Then add `@local/traderrewind-mcp` to the profile's `package.json`:

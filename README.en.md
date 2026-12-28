@@ -34,6 +34,7 @@ Runs entirely offline. No account, no connection to any broker. All data stays o
 - [Where the data comes from](#where-the-data-comes-from)
 - [Build and run](#build-and-run)
 - [Contributing](#contributing)
+- [Documentation](#documentation)
 - [License](#license)
 
 ## Download and install
@@ -52,10 +53,10 @@ No Node, no toolchain, nothing to configure.
 The binaries are not code-signed, so Windows SmartScreen may show "Windows protected your PC"
 on first launch. Click **More info → Run anyway**.
 
-**In-app updates pick the faster route automatically**: both the GitHub and Gitee releases are
-queried, a small sample is downloaded from each candidate installer to measure throughput, and the
-winner gets the real download. If one route dies mid-transfer the other takes over. Settings shows
-which route was used and how fast each one was.
+**In-app updates come from our own GitHub repository** (`uptownITguy/TraderRewind` Releases).
+The Gitee route is currently disabled behind the `ENABLE_GITEE_CHANNEL` flag and kept as a
+reserved option for dual-channel speed testing and failover; in single-channel mode Settings does
+not show duplicate route rows.
 
 ## The problem it solves
 
@@ -618,11 +619,24 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for more.
 ## Contributing
 
 Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first —
-it covers branch naming, commit conventions, code style and what to verify locally.
+it covers branch naming, commit conventions, the contribution workflow and what to verify locally.
 
 - Report a bug: [open an issue](https://github.com/uptownITguy/TraderRewind/issues/new/choose)
 - Security: do **not** open a public issue — follow [SECURITY.md](SECURITY.md)
-- Architecture notes: [docs/architecture.md](docs/architecture.md) *(Chinese)*
+
+## Documentation
+
+- `AGENTS.md`: AI entry point and coding guardrails
+- `docs/ARCHITECTURE.md`: current system architecture *(Chinese)*
+- `docs/STATE.md`: current state snapshot
+- `docs/ROADMAP.md`: task queue
+- `docs/DECISIONS.md`: decision log
+- `docs/CONVENTIONS.md`: single source of truth for coding conventions
+- `CONTRIBUTING.md`: contribution workflow
+- `docs/DATABASE.md` / `docs/API.md` / `docs/DEPLOYMENT.md`: data, API and release
+- `docs/mcp.md`: local read-only MCP service
+- `llms.txt`: AI document discovery index
+- `MEMORY.md`: repository coordinates and environment notes
 
 ## License
 

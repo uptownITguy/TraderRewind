@@ -34,6 +34,7 @@
 - [行情数据来源](#行情数据来源)
 - [开发与构建](#开发与构建)
 - [参与贡献](#参与贡献)
+- [文档](#文档)
 - [许可证](#许可证)
 
 ## 下载与安装
@@ -52,9 +53,9 @@
 安装包未做代码签名，首次运行时 Windows SmartScreen 可能提示「已保护你的电脑」，
 点「更多信息 → 仍要运行」即可。
 
-**应用内更新会自动选快的线路**：同时查 GitHub 与码云两边的发布信息，各测一段速度，
-哪边快从哪边下；某条线中途断了会自动换另一条。设置页会显示这次走的是哪条线、
-两边各多快。国内直连 GitHub 常常只有几十 KB/s，这条路径基本都会落到码云上。
+**应用内更新从自有 GitHub 仓库获取**（`uptownITguy/TraderRewind` 的 Releases）。
+码云测速线路暂未启用，通过 `ENABLE_GITEE_CHANNEL` 开关预留，日后可恢复双通道测速与故障切换；
+单通道下设置页不会显示重复的线路行。
 
 ## 它解决什么问题
 
@@ -590,11 +591,24 @@ npm run icons         # 由 build/logo.svg 重新生成各尺寸图标
 ## 参与贡献
 
 欢迎提 Issue 和 PR。动手前请先看 [贡献指南](CONTRIBUTING.md)，
-里面有分支命名、提交信息规范、代码风格和本地验证要求。
+里面有分支命名、提交信息规范、贡献流程和本地验证要求。
 
 - 报告问题：[新建 Issue](https://github.com/uptownITguy/TraderRewind/issues/new/choose)
 - 安全问题：请不要公开提 Issue，按 [安全策略](SECURITY.md) 私下联系
-- 架构说明：[docs/architecture.md](docs/architecture.md)
+
+## 文档
+
+- `AGENTS.md`：AI 协作入口与编码防错门禁
+- `docs/ARCHITECTURE.md`：当前系统架构
+- `docs/STATE.md`：当前状态快照
+- `docs/ROADMAP.md`：任务队列
+- `docs/DECISIONS.md`：决策记录
+- `docs/CONVENTIONS.md`：编码规范（唯一事实来源）
+- `CONTRIBUTING.md`：贡献流程
+- `docs/DATABASE.md` / `docs/API.md` / `docs/DEPLOYMENT.md`：数据、接口与发版
+- `docs/mcp.md`：本地只读 MCP 服务
+- `llms.txt`：给 AI 的文档发现索引
+- `MEMORY.md`：仓库坐标与环境记忆
 
 ## 许可证
 

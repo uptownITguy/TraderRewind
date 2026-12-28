@@ -1,0 +1,47 @@
+# llms.txt
+# 给 AI 的文档发现索引（TraderRewind v0.10.9）
+
+## 核心入口与状态
+
+- AGENTS.md：AI 核心入口与文档路由、编码防错五条硬红线、6 步提交门禁、会话工作流
+- CLAUDE.md：Claude Code 兼容入口，仅指向 AGENTS.md，不重复规则
+- docs/STATE.md：当前状态快照（会话开始读取、结束更新）
+- docs/ROADMAP.md：任务队列（进行中 / 排队中 / 近期交付）
+- docs/DECISIONS.md：关键决策记录、备选方案与 TODO 清单
+
+## 规范与流程
+
+- docs/CONVENTIONS.md：编码规范唯一事实来源（代码风格、命名、测试要求、代码审查技术标准）
+- CONTRIBUTING.md：贡献流程（报告 bug、提交 PR、分支策略、行为准则、开发环境搭建）
+- MEMORY.md：仓库坐标、发版流程、检查更新约定、常用命令与环境记忆
+- CHANGELOG.md：按版本记录的对外变更历史
+- SECURITY.md：安全支持版本、漏洞报告渠道与安全边界
+- CODE_OF_CONDUCT.md：行为准则
+- .github/PULL_REQUEST_TEMPLATE.md：PR 描述与提交前自查模板
+
+## 架构与接口
+
+- README.md：人类入口（项目简介、功能、快速开始、目录结构）
+- README.en.md：英文入口
+- docs/ARCHITECTURE.md：当前系统架构（组件、数据流、模块边界、关键约束、目录映射）
+- docs/DATABASE.md：双库数据模型、迁移策略、关键表关系与缓存边界
+- docs/API.md：IPC 接口契约、三段式中继与本地 MCP 索引
+- docs/mcp.md：本地只读 MCP 服务的完整工具参数、R 口径、时间口径与故障排查
+
+## 部署与操作指南
+
+- docs/DEPLOYMENT.md：环境拓扑、打包发布流程、回滚与迁移提醒（监控告警不适用）
+- docs/guides/add-ipc-channel.md：新增 IPC 通道的四处同步步骤
+- docs/guides/add-indicator-worker.md：新增指标与扩展 Worker 递推
+- docs/guides/release.md：发版操作与预演验证
+
+## 附属资料
+
+- analysis/README.md：基于 MCP 的复盘分析流水线
+- integrations/dsh-mcp/README.md：DeepSeek Harness 接入 bundle
+
+## 不适用 / 未生成
+
+- docs/roles/*.md：当前无角色专项补充规则，不生成。
+- .cursor/rules/*.mdc：核心规则以 AGENTS.md 为准，当前无 Cursor 专属补充，不生成。
+- 云端部署、外部 HTTP 业务 API、服务端监控告警：本项目为完全本地运行的桌面应用，不适用。

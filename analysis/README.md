@@ -12,7 +12,7 @@
 5. `whatif_all.py` / `whatif_tp.py` — 规则回放（时间止损、近端固定止盈）。
 6. `charts.py` — 用 Pillow 生成 7 张图到 `analysis/output/figures/`。
 7. `report_facts.py` — 汇总报告引用到的所有数字到 `analysis/output/report_facts.json`。
-8. `make_report.py` — 生成 `reports/TraderRewind_交易复盘_2026-11-09.md` 和 `.html`。
+8. `make_report.py` — 生成 `reports/TraderRewind_交易复盘_2026-11-09.md` 和 `.html`（`reports/` 为本地生成产物，已在 `.gitignore` 忽略，需运行脚本后产生）。
 
 ## 运行
 
